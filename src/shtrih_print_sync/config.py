@@ -1,0 +1,206 @@
+"""Настройки технического запуска; секреты передаются через окружение."""
+
+import os
+import tomllib
+from collections.abc import Mapping
+from dataclasses import dataclass
+from enum import StrEnum
+from ipaddress import IPv4Address
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from .catalog import bounded_integer
+
+
+@dataclass(frozen=True)
+class Source:
+    server: str
+    publication: str
+    username_env: str
+    password_env: str
+
+
+@dataclass(frozen=True)
+class Prices:
+    entity: str
+    product_key: str
+    value: str
+    filter: str | None
+
+
+@dataclass(frozen=True)
+class Profile:
+    entity: str
+    filter: str
+    plu: str
+    code: str
+    name: str
+    price: str | None
+    product_key: str | None
+    prices: Prices | None
+
+
+class ScaleTransport(StrEnum):
+    UDP = "udp"
+    DRIVER = "driver"
+
+
+@dataclass(frozen=True)
+class Scale:
+    name: str
+    host: str
+    port: int
+    local_port: int
+    password_env: str
+    profile: str
+    transport: ScaleTransport = ScaleTransport.UDP
+
+
+@dataclass(frozen=True)
+class Settings:
+    source: Source
+    profiles: dict[str, Profile]
+    scales: dict[str, Scale]
+
+
+def required(table: Mapping[str, object], key: str) -> str:
+    value = table.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"Укажите настройку «{key}».")
+    return value.strip()
+
+
+def identifier(table: Mapping[str, object], key: str) -> str:
+    value = required(table, key)
+    if not value.isidentifier():
+        raise ValueError(
+            f"«{key}»: ожидается имя ресурса, поля или переменной окружения."
+        )
+    return value
+
+
+def section(value: object, label: str) -> dict[str, object]:
+    if not isinstance(value, dict):
+        raise ValueError(f"Укажите раздел «{label}».")
+    return value
+
+
+def secret(variable: str) -> str:
+    value = os.environ.get(variable)
+    if not value:
+        raise ValueError(f"Не задана переменная окружения {variable}.")
+    return value
+
+
+def load_source(table: Mapping[str, object]) -> Source:
+    url = urlsplit(required(table, "url"))
+    publication = url.path.strip("/").removesuffix("/odata/standard.odata")
+    if (
+        not url.hostname
+        or url.username is not None
+        or url.query
+        or url.fragment
+        or not publication
+        or publication == "odata/standard.odata"
+        or (
+            url.scheme != "https"
+            and not (
+                url.scheme == "http"
+                and url.hostname in {"127.0.0.1", "localhost", "::1"}
+            )
+        )
+    ):
+        raise ValueError(
+            "Укажите HTTPS-адрес приложения 1С без логина, пароля и параметров."
+        )
+    return Source(
+        f"{url.scheme}://{url.netloc}",
+        publication,
+        identifier(table, "username_env"),
+        identifier(table, "password_env"),
+    )
+
+
+def load_profile(table: Mapping[str, object]) -> Profile:
+    prices = None
+    price = None
+    product_key = None
+    if "prices" in table:
+        if "price" in table:
+            raise ValueError("Выберите поле цены в товаре или отдельный источник цен.")
+        data = section(table["prices"], "prices")
+        product_key = identifier(table, "product_key")
+        prices = Prices(
+            identifier(data, "entity"),
+            identifier(data, "product_key"),
+            identifier(data, "value"),
+            required(data, "filter") if "filter" in data else None,
+        )
+    else:
+        price = identifier(table, "price")
+    return Profile(
+        identifier(table, "entity"),
+        required(table, "filter"),
+        identifier(table, "plu"),
+        identifier(table, "code"),
+        identifier(table, "name"),
+        price,
+        product_key,
+        prices,
+    )
+
+
+def load_settings(path: Path) -> Settings:
+    with path.open("rb") as file:
+        return parse_settings(tomllib.load(file))
+
+
+def parse_settings(data: Mapping[str, object]) -> Settings:
+    source = load_source(section(data.get("source"), "source"))
+    profiles = {
+        key: load_profile(section(value, key))
+        for key, value in section(data.get("profiles"), "profiles").items()
+    }
+    scales: dict[str, Scale] = {}
+    endpoints: set[tuple[str, int]] = set()
+    for key, value in section(data.get("scales", {}), "scales").items():
+        scale = section(value, key)
+        enabled = scale.get("enabled", True)
+        if not isinstance(enabled, bool):
+            raise ValueError(f"Весы «{key}»: enabled должно быть true или false.")
+        if not enabled:
+            continue
+        profile = required(scale, "profile")
+        if profile not in profiles:
+            raise ValueError(f"Весы «{key}»: профиль «{profile}» не найден.")
+        address = IPv4Address(required(scale, "host"))
+        if (
+            address.is_unspecified
+            or address.is_multicast
+            or address == IPv4Address("255.255.255.255")
+        ):
+            raise ValueError(f"Весы «{key}»: укажите индивидуальный IPv4-адрес.")
+        endpoint = (
+            str(address),
+            bounded_integer(scale.get("port", 1111), "port", 65535),
+        )
+        if endpoint in endpoints:
+            raise ValueError(
+                f"Весы «{key}»: этот адрес уже назначен другому устройству."
+            )
+        endpoints.add(endpoint)
+        try:
+            transport = ScaleTransport(scale.get("transport", ScaleTransport.UDP))
+        except ValueError:
+            raise ValueError(
+                f"Весы «{key}»: способ связи должен быть udp или driver."
+            ) from None
+        scales[key] = Scale(
+            required(scale, "name"),
+            *endpoint,
+            bounded_integer(scale.get("local_port", 0), "local_port", 65535, minimum=0),
+            identifier(scale, "password_env"),
+            profile,
+            transport,
+        )
+    return Settings(source, profiles, scales)

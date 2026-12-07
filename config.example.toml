@@ -1,0 +1,33 @@
+# Все имена наборов и полей ниже условные. Подставьте имена из $metadata.
+[source]
+url = "https://example.com/a/sbm/12345"
+username_env = "SHTRIH_ODATA_USER"
+password_env = "SHTRIH_ODATA_PASSWORD"
+
+[profiles.retail]
+entity = "Catalog_Товары"
+filter = "Весовой eq true and DeletionMark eq false"
+plu = "ПЛУ"
+code = "КодДляЭтикетки"
+name = "Description"
+price = "ЦенаЗаКг"
+
+# Если цена публикуется отдельно, удалите price и укажите product_key
+# в [profiles.retail] и блок [profiles.retail.prices]. Например:
+# product_key = "Ref_Key"
+#
+# [profiles.retail.prices]
+# entity = "InformationRegister_АктуальныеЦены"
+# product_key = "Номенклатура_Key"
+# value = "Цена"
+# filter = "ВидЦены_Key eq guid'00000000-0000-0000-0000-000000000001'"
+
+[scales.counter]
+name = "Прилавок"
+host = "127.0.0.1"
+port = 1111
+transport = "udp" # "driver" для официального DrvLP
+password_env = "SHTRIH_COUNTER_PASSWORD"
+profile = "retail"
+# local_port = 0 # автоматически
+# enabled = true

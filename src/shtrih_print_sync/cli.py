@@ -1,0 +1,114 @@
+"""Технический интерфейс для настройки и испытаний."""
+
+import argparse
+import asyncio
+import sys
+from pathlib import Path
+
+from filelock import Timeout
+
+from .config import Settings, Source, load_settings, secret
+from .jobs import (
+    SOURCE_ERRORS,
+    Outcome,
+    describe_error,
+    open_source,
+    preview_catalog,
+    run_scales,
+)
+
+
+async def show_metadata(source: Source, entity: str | None) -> None:
+    try:
+        async with open_source(source, secret) as infobase:
+            names = [entity] if entity else await infobase.entity_sets()
+            for name in names:
+                info = await infobase.entity_type_for_set(name)
+                print(name)
+                for field in info.properties:
+                    print(f"  {field.name}: {field.type}")
+    except AssertionError:
+        raise ValueError("1С не вернула корректные метаданные OData.") from None
+
+
+def select_scales(settings: Settings, target: str | None) -> list[str]:
+    if not settings.scales:
+        raise ValueError("В настройках нет включённых весов.")
+    if target is None:
+        return list(settings.scales)
+    if target not in settings.scales:
+        raise ValueError(f"Включённые весы «{target}» не найдены.")
+    return [target]
+
+
+def run(args: argparse.Namespace) -> int:
+    settings = load_settings(args.config)
+    if args.command == "metadata":
+        asyncio.run(show_metadata(settings.source, args.target))
+        return 0
+    if args.command == "preview":
+        profile = settings.profiles.get(args.target)
+        if profile is None:
+            raise ValueError(f"Профиль «{args.target}» не найден.")
+
+        products = asyncio.run(preview_catalog(settings.source, profile, secret))
+        print("ПЛУ\tКод\tЦена за кг\tНазвание")
+        for item in products:
+            rubles, kopecks = divmod(item.price_kopecks, 100)
+            print(f"{item.plu}\t{item.code}\t{rubles}.{kopecks:02d}\t{item.name}")
+        print(f"Всего: {len(products)}")
+        return 0
+
+    failed = False
+
+    def show_result(outcome: Outcome) -> None:
+        print(
+            f"{outcome.name}: {outcome.message}",
+            file=sys.stdout if outcome.ok else sys.stderr,
+        )
+        nonlocal failed
+        if not outcome.ok:
+            failed = True
+
+    run_scales(
+        settings,
+        select_scales(settings, args.target),
+        args.command,
+        secret,
+        lambda _progress: None,
+        show_result,
+    )
+    return int(failed)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Выгрузка товаров в весы ШТРИХ-ПРИНТ.")
+    parser.add_argument(
+        "--config", type=Path, default=Path("config.toml"), help="Файл настроек"
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+    metadata = commands.add_parser(
+        "metadata", help="Показать опубликованные ресурсы 1С"
+    )
+    metadata.add_argument("target", nargs="?", help="Имя набора")
+    preview = commands.add_parser(
+        "preview", help="Проверить товары без обращения к весам"
+    )
+    preview.add_argument("target", help="Идентификатор профиля")
+    check = commands.add_parser(
+        "check", help="Проверить соединение с весами без записи"
+    )
+    check.add_argument("target", nargs="?", help="Идентификатор весов")
+    sync = commands.add_parser("sync", help="Выгрузить товары")
+    sync.add_argument("target", nargs="?", help="Идентификатор весов")
+    try:
+        return run(parser.parse_args())
+    except Timeout:
+        print("Другая выгрузка или проверка весов уже выполняется.", file=sys.stderr)
+        return 1
+    except SOURCE_ERRORS as error:
+        print(describe_error(error), file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("Операция прервана.", file=sys.stderr)
+        return 130

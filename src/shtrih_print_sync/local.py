@@ -1,0 +1,176 @@
+"""Локальные настройки, учётные данные Windows и журнал операций."""
+
+import hashlib
+import hmac
+import json
+import secrets
+import sqlite3
+from collections.abc import Mapping
+from contextlib import closing
+from datetime import UTC, datetime
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+from keyring.backends.Windows import WinVaultKeyring
+
+from .config import parse_settings, section
+from .jobs import Action, Outcome
+
+VAULT_SERVICE = "shtrih-print-sync"
+
+
+def write_json(path: Path, data: Mapping[str, object]) -> None:
+    file = NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False)
+    temporary = Path(file.name)
+    try:
+        with file:
+            json.dump(data, file, ensure_ascii=False, indent=2)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def password_hash(password: str, salt: bytes) -> str:
+    return hashlib.scrypt(
+        password.encode("utf-8"), salt=salt, n=2**15, r=8, p=1, maxmem=64 * 1024**2
+    ).hex()
+
+
+def credential_refs(data: Mapping[str, object]) -> set[str]:
+    source = section(data.get("source"), "source")
+    scales = section(data.get("scales"), "scales")
+    refs = [source.get("username_env"), source.get("password_env")]
+    refs.extend(
+        section(scale, key).get("password_env") for key, scale in scales.items()
+    )
+    return {ref for ref in refs if isinstance(ref, str) and ref}
+
+
+class LocalSettings:
+    def __init__(self, directory: Path) -> None:
+        directory.mkdir(parents=True, exist_ok=True)
+        self.path = directory / "settings.json"
+        self.admin_path = directory / "admin.json"
+        self.vault = WinVaultKeyring()
+
+    def read(self) -> dict[str, object]:
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {"source": {}, "profiles": {}, "scales": {}}
+        if not isinstance(data, dict):
+            raise ValueError("Локальный файл настроек повреждён.")
+        return data
+
+    def get_secret(self, key: str) -> str:
+        try:
+            value = self.vault.get_password(f"{VAULT_SERVICE}:{key}", "local")
+        except Exception:
+            raise ValueError("Не удалось прочитать учётные данные Windows.") from None
+        if not value:
+            raise ValueError(
+                "Учётные данные не сохранены. Обратитесь к администратору."
+            )
+        return value
+
+    def save(self, data: Mapping[str, object], pending: Mapping[str, str]) -> None:
+        parse_settings(data)
+        required = credential_refs(data)
+        previous = credential_refs(self.read())
+        if previous.intersection(pending):
+            raise ValueError("Для новых учётных данных требуется новый идентификатор.")
+        for key in required - pending.keys():
+            self.get_secret(key)
+        created: list[str] = []
+        try:
+            for key in required.intersection(pending):
+                try:
+                    self.vault.set_password(
+                        f"{VAULT_SERVICE}:{key}", "local", pending[key]
+                    )
+                except Exception:
+                    raise ValueError(
+                        "Не удалось сохранить учётные данные Windows."
+                    ) from None
+                created.append(key)
+            write_json(self.path, data)
+        except (OSError, ValueError):
+            for key in created:
+                self.remove_secret(key)
+            raise
+        for key in previous - required:
+            self.remove_secret(key)
+
+    def remove_secret(self, key: str) -> None:
+        try:
+            self.vault.delete_password(f"{VAULT_SERVICE}:{key}", "local")
+        except Exception:
+            pass
+
+    def set_admin_password(self, password: str) -> None:
+        if len(password) < 8 or len(password) > 128:
+            raise ValueError("Пароль настройки должен содержать от 8 до 128 символов.")
+        salt = secrets.token_bytes(16)
+        write_json(
+            self.admin_path, {"salt": salt.hex(), "hash": password_hash(password, salt)}
+        )
+
+    def check_admin_password(self, password: str) -> bool:
+        data = json.loads(self.admin_path.read_text(encoding="utf-8"))
+        return len(password) <= 128 and hmac.compare_digest(
+            password_hash(password, bytes.fromhex(data["salt"])), data["hash"]
+        )
+
+
+class History:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        with closing(sqlite3.connect(path)) as database, database:
+            database.execute("""
+                CREATE TABLE IF NOT EXISTS results (
+                    id INTEGER PRIMARY KEY,
+                    completed_at TEXT NOT NULL,
+                    target TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    ok INTEGER NOT NULL,
+                    message TEXT NOT NULL
+                )
+                """)
+
+    def record(self, action: Action, outcome: Outcome, target: str) -> None:
+        completed_at = datetime.now(UTC).isoformat(timespec="seconds")
+        with closing(sqlite3.connect(self.path)) as database, database:
+            database.execute(
+                "INSERT INTO results (completed_at, target, name, action, ok, message) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    completed_at,
+                    target,
+                    outcome.name,
+                    action,
+                    int(outcome.ok),
+                    outcome.message,
+                ),
+            )
+            database.execute(
+                "DELETE FROM results WHERE id <= last_insert_rowid() - 1000"
+            )
+
+    def last_successes(self) -> dict[str, str]:
+        with closing(sqlite3.connect(self.path)) as database:
+            return dict(
+                database.execute(
+                    "SELECT target, MAX(completed_at) FROM results "
+                    "WHERE action = 'sync' AND ok = 1 GROUP BY target"
+                )
+            )
+
+    def recent(self) -> list[tuple[str, str, str, int, str]]:
+        with closing(sqlite3.connect(self.path)) as database:
+            return list(
+                database.execute(
+                    "SELECT completed_at, name, action, ok, message "
+                    "FROM results ORDER BY id DESC LIMIT 100"
+                )
+            )
