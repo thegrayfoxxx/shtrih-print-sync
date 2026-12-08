@@ -189,12 +189,15 @@ def test_retry_selects_only_failed_scales(
         page._cancel_scale()
         page._open_scale_form("front")
         page._scale_transport.setCurrentIndex(page._scale_transport.findData("driver"))
+        page._scale_edits["timeout"].setText("2.5")
         page._save_scale()
         assert page._scales["front"]["transport"] == "driver"
+        assert page._scales["front"]["timeout"] == 2.5
         assert (
             parse_settings(storage.read()).scales["front"].transport
             is ScaleTransport.DRIVER
         )
+        assert parse_settings(storage.read()).scales["front"].timeout == 2.5
         page._scale_diagnose.click()
         assert page._scale_diagnostics.isVisible()
         page._diagnostic_plu.setText("42")

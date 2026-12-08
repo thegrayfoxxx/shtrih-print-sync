@@ -78,6 +78,7 @@ SCALE_FIELDS = (
     ("host", "IPv4-адрес весов"),
     ("port", "Порт весов"),
     ("local_port", "Локальный порт (0 — автоматически)"),
+    ("timeout", "Таймаут ответа весов (сек.)"),
 )
 SCALE_TRANSPORT_NAMES = {
     ScaleTransport.UDP.value: "Прямой UDP",
@@ -1028,6 +1029,7 @@ class SettingsPage(QWidget):
         values: dict[str, Any] = {
             "port": 1111,
             "local_port": 0,
+            "timeout": 1.0,
             "transport": ScaleTransport.UDP.value,
             "profile": next(iter(self._profiles)) if len(self._profiles) == 1 else "",
             **old,
@@ -1088,10 +1090,22 @@ class SettingsPage(QWidget):
                 raise ValueError(
                     "Пароль весов должен содержать от одной до четырёх цифр."
                 )
+            timeout_text = raw.get("timeout", "").strip() or "1.0"
+            try:
+                timeout = float(timeout_text)
+            except ValueError:
+                raise ValueError(
+                    "Таймаут ответа весов должен быть числом секунд."
+                ) from None
+            if not 0.001 <= timeout <= 65.535:
+                raise ValueError(
+                    "Таймаут ответа весов должен быть от 0.001 до 65.535 секунд."
+                )
             entry: dict[str, Any] = {
                 **old,
                 **raw,
                 "transport": transport,
+                "timeout": timeout,
                 "enabled": raw["enabled"] == "Да",
                 "password_env": self._secret_ref(password, old.get("password_env")),
             }

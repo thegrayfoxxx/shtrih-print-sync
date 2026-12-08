@@ -62,6 +62,7 @@ class Scale:
     password_env: str
     profile: str
     transport: ScaleTransport = ScaleTransport.UDP
+    timeout: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -250,6 +251,17 @@ def parse_settings(data: Mapping[str, object]) -> Settings:
             raise ValueError(
                 f"Весы «{key}»: способ связи должен быть udp или driver."
             ) from None
+        timeout_text = str(scale.get("timeout", 1.0))
+        try:
+            timeout = float(timeout_text)
+        except (TypeError, ValueError):
+            raise ValueError(
+                f"Весы «{key}»: таймаут должен быть числом секунд."
+            ) from None
+        if not 0.001 <= timeout <= 65.535:
+            raise ValueError(
+                f"Весы «{key}»: таймаут должен быть от 0.001 до 65.535 секунд."
+            )
         scales[key] = Scale(
             required(scale, "name"),
             *endpoint,
@@ -257,5 +269,6 @@ def parse_settings(data: Mapping[str, object]) -> Settings:
             identifier(scale, "password_env"),
             profile,
             transport,
+            timeout,
         )
     return Settings(source, profiles, scales)

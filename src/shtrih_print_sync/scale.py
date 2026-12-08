@@ -2,7 +2,7 @@
 
 import os
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 
 from shtrih_print_sdk import (
@@ -45,6 +45,7 @@ def open_scale(scale: Scale, password: str) -> ScaleClient:
             port=scale.port,
             local_port=scale.local_port,
             admin_password=password.zfill(4),
+            timeout=scale.timeout,
         )
     )
 
@@ -202,6 +203,34 @@ def planned_product(product: Product) -> ExtendedPlu:
     )
 
 
+def open_checked_scale(
+    session: ExitStack,
+    scale: Scale,
+    password: str,
+    records: list[ExtendedPlu],
+    trace: Trace | None,
+) -> ScaleClient:
+    client = session.enter_context(open_scale(scale, password))
+    try:
+        with step(trace, "Проверка перед записью"):
+            preflight(client, records, trace)
+        return client
+    except ScaleError as error:
+        if scale.transport is not ScaleTransport.UDP or not isinstance(
+            error.__cause__, ResponseTimeoutError
+        ):
+            raise
+    # После таймаута SDK закрывает UDP-сеанс. Выгрузка ещё не началась:
+    # можно заново выполнить проверку, но нельзя повторять так запись.
+    session.close()
+    if trace:
+        trace.note("Таймаут чтения. Один повтор проверки в новом UDP-сеансе.")
+    client = session.enter_context(open_scale(scale, password))
+    with step(trace, "Повторная проверка перед записью"):
+        preflight(client, records, trace)
+    return client
+
+
 def write_failure(entry: CatalogEntryResult) -> str:
     match entry.status:
         case CatalogEntryStatus.UNKNOWN:
@@ -226,9 +255,8 @@ def upload_scale(
     confirmed = written = 0
     writing = False
     try:
-        with open_scale(scale, password) as client:
-            with step(trace, "Проверка перед записью"):
-                preflight(client, records, trace)
+        with ExitStack() as session:
+            client = open_checked_scale(session, scale, password, records, trace)
             for record in records:
                 with scale_step(
                     trace,
