@@ -1,8 +1,9 @@
 """Встроенный мастер сопоставления товаров УНФ."""
 
 from collections.abc import Iterable
+from uuid import UUID
 
-from PySide6.QtCore import QSignalBlocker, Signal
+from PySide6.QtCore import QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -12,18 +13,23 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
-from .catalog import Product
+from .catalog import LABEL_NAME_LENGTH, CatalogResult, Product
+from .odata import UNF_CATALOG, UNF_PRICES, UNF_SKU
 from .profile_discovery import (
     BOOLEAN,
     CATALOG_NAMES,
     LINK,
+    NUMBER,
     NUMBER_OR_TEXT,
     PRICE_REGISTER_NAMES,
     ROLE_FIELDS,
@@ -35,6 +41,26 @@ from .profile_discovery import (
 )
 
 type DraftProfile = tuple[str, dict[str, object]]
+
+_OWN_PROFILE_FIELDS = frozenset(
+    {
+        "entity",
+        "filter",
+        "name",
+        "plu",
+        "code",
+        "price",
+        "product_key",
+        "prices",
+        "code_source",
+        "exchange_rule",
+        "long_names",
+        "selected_products",
+    }
+)
+_OWN_PRICE_FIELDS = frozenset(
+    {"entity", "product_key", "value", "filter", "period", "missing_kg_price"}
+)
 
 
 def product_table() -> QTableWidget:
@@ -50,10 +76,9 @@ def product_table() -> QTableWidget:
     return table
 
 
-def fill_product_table(table: QTableWidget, products: list[Product]) -> str:
-    sample = products[:10]
-    table.setRowCount(len(sample))
-    for row, product in enumerate(sample):
+def fill_product_table(table: QTableWidget, products: list[Product]) -> None:
+    table.setRowCount(len(products))
+    for row, product in enumerate(products):
         rubles, kopecks = divmod(product.price_kopecks, 100)
         values = (
             str(product.plu),
@@ -66,10 +91,58 @@ def fill_product_table(table: QTableWidget, products: list[Product]) -> str:
             item.setToolTip(value)
             table.setItem(row, column, item)
     table.setFixedHeight(
-        min(180, 39 + sum(table.rowHeight(row) for row in range(len(sample))))
+        min(220, 48 + sum(table.rowHeight(row) for row in range(min(8, len(products)))))
     )
-    table.show()
-    return f"Проверено товаров: {len(products)}. Показано: {len(sample)}."
+
+
+class CatalogPreview(QWidget):
+    """Таблица проверенных товаров и отдельная вкладка пропущенных."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.summary = QLabel()
+        self.summary.setWordWrap(True)
+        layout.addWidget(self.summary)
+        self.tabs = QTabWidget()
+        products_page = QWidget()
+        products_layout = QVBoxLayout(products_page)
+        products_layout.setContentsMargins(0, 0, 0, 0)
+        self.table = product_table()
+        products_layout.addWidget(self.table)
+        self.tabs.addTab(products_page, "Товары")
+        skipped_page = QWidget()
+        skipped_layout = QVBoxLayout(skipped_page)
+        skipped_layout.setContentsMargins(0, 0, 0, 0)
+        self.skipped_hint = QLabel()
+        self.skipped_hint.setWordWrap(True)
+        skipped_layout.addWidget(self.skipped_hint)
+        self.skipped = QListWidget()
+        self.skipped.setAlternatingRowColors(True)
+        self.skipped.setFixedHeight(180)
+        skipped_layout.addWidget(self.skipped)
+        self.tabs.addTab(skipped_page, "Пропущено")
+        layout.addWidget(self.tabs)
+
+    def show_catalog(self, catalog: CatalogResult) -> None:
+        fill_product_table(self.table, catalog.products)
+        summary = (
+            f"К выгрузке: {len(catalog.products)}. Пропущено: {len(catalog.skipped)}."
+        )
+        self.skipped.clear()
+        self.skipped.addItems(catalog.skipped)
+        self.skipped.setVisible(bool(catalog.skipped))
+        self.skipped_hint.setText(
+            f"Пропущено товаров: {len(catalog.skipped)}. "
+            "Их прежние данные на весах сохранятся."
+            if catalog.skipped
+            else "Пропущенных товаров нет."
+        )
+        self.tabs.setTabText(0, f"К выгрузке ({len(catalog.products)})")
+        self.tabs.setTabText(1, f"Пропущено ({len(catalog.skipped)})")
+        self.tabs.setCurrentIndex(0)
+        self.summary.setText(summary)
 
 
 def set_options(
@@ -90,12 +163,17 @@ def selected(combo: QComboBox) -> str:
 
 class ProfileWizard(QWidget):
     preview_requested = Signal()
+    products_requested = Signal()
     profile_confirmed = Signal()
     cancelled = Signal()
 
     def __init__(self) -> None:
         super().__init__()
         self._schema = PublishedSchema({}, {})
+        self._existing: dict[str, object] = {}
+        self._products: list[tuple[str, str]] = []
+        self._selected_products: set[str] = set()
+        self._products_loaded = False
         self.reviewed: DraftProfile | None = None
         stages = QVBoxLayout(self)
         stages.setContentsMargins(0, 0, 0, 0)
@@ -104,8 +182,7 @@ class ProfileWizard(QWidget):
         layout = QVBoxLayout(self.mapping)
         layout.setContentsMargins(0, 0, 0, 0)
         intro = QLabel(
-            "1. Проверьте сопоставление. Поля предложены по метаданным 1С. "
-            "Выберите значения там, где подсказки нет."
+            "Выберите товары и вид цены. Перед сохранением проверьте результат."
         )
         intro.setWordWrap(True)
         layout.addWidget(intro)
@@ -113,12 +190,22 @@ class ProfileWizard(QWidget):
         self.profile_name = QLineEdit()
         self.catalog = QComboBox()
         self.goods: dict[str, QComboBox] = {}
-        form.addRow("Имя профиля", self.profile_name)
-        form.addRow("Справочник товаров", self.catalog)
+        form.addRow("Название ассортимента", self.profile_name)
         layout.addLayout(form)
+        technical = QWidget()
+        technical_layout = QVBoxLayout(technical)
+        technical_layout.setContentsMargins(0, 0, 0, 0)
+        technical_form = self._form()
+        technical_form.addRow("Справочник товаров", self.catalog)
+        self.use_sku = QCheckBox("Брать ПЛУ и код этикетки из SKU УНФ")
+        technical_form.addRow(self.use_sku)
+        technical_layout.addLayout(technical_form)
+        self.sku_hint = QLabel("ПЛУ и код этикетки берутся из SKU УНФ.")
+        self.sku_hint.setWordWrap(True)
+        self.sku_hint.setObjectName("subtitle")
         self.goods_mapping = QPushButton("Поля товара")
         self.goods_mapping.setCheckable(True)
-        layout.addWidget(self.goods_mapping)
+        technical_layout.addWidget(self.goods_mapping)
         goods = QWidget()
         goods_form = self._form(goods)
         for key, title in (
@@ -132,7 +219,37 @@ class ProfileWizard(QWidget):
             goods_form.addRow(title, combo)
         self.goods_mapping.toggled.connect(goods.setVisible)
         goods.hide()
-        layout.addWidget(goods)
+        technical_layout.addWidget(goods)
+        assortment_form = self._form()
+        self.assortment_mode = QComboBox()
+        self.assortment_mode.addItem("Все подходящие весовые товары", "all")
+        self.assortment_mode.addItem("Только выбранные товары", "specific")
+        assortment_form.addRow("Что выгружать", self.assortment_mode)
+        layout.addLayout(assortment_form)
+        self.assortment_hint = QLabel()
+        self.assortment_hint.setWordWrap(True)
+        layout.addWidget(self.assortment_hint)
+        self.assortment_panel = QWidget()
+        panel = QVBoxLayout(self.assortment_panel)
+        panel.setContentsMargins(0, 0, 0, 0)
+        search_row = QHBoxLayout()
+        self.product_search = QLineEdit()
+        self.product_search.setPlaceholderText("Поиск по названию товара")
+        self.load_products = QPushButton("Загрузить товары")
+        self.load_products.clicked.connect(self._request_products)
+        search_row.addWidget(self.product_search, 1)
+        search_row.addWidget(self.load_products)
+        panel.addLayout(search_row)
+        self.product_list = QListWidget()
+        self.product_list.setAlternatingRowColors(True)
+        self.product_list.setFixedHeight(220)
+        self.product_list.itemChanged.connect(self._product_checked)
+        panel.addWidget(self.product_list)
+        self.product_count = QLabel()
+        self.product_count.setWordWrap(True)
+        panel.addWidget(self.product_count)
+        self.assortment_panel.hide()
+        layout.addWidget(self.assortment_panel)
 
         price_source = self._form()
         self.price_mode = QComboBox()
@@ -155,9 +272,20 @@ class ProfileWizard(QWidget):
         self.kind_hint = QLabel()
         self.kind_hint.setWordWrap(True)
         external.addRow(self.kind_hint)
+        self.latest_price = QCheckBox("Брать последнюю цену на текущую дату")
+        external.addRow(self.latest_price)
+        self.skip_without_kg_price = QCheckBox("Пропускать товары без цены за кг")
+        self.skip_without_kg_price.setToolTip(
+            "Пропускать, если цена не найдена или УНФ указала другую единицу. "
+            "Ранее записанные на весы данные этих товаров сохранятся."
+        )
+        external.addRow(self.skip_without_kg_price)
+        self.price_technical = QWidget()
+        price_settings = QVBoxLayout(self.price_technical)
+        price_settings.setContentsMargins(0, 0, 0, 0)
         self.price_mapping = QPushButton("Поля набора цен")
         self.price_mapping.setCheckable(True)
-        external.addRow(self.price_mapping)
+        price_settings.addWidget(self.price_mapping)
         price_fields = QWidget()
         external_fields = self._form(price_fields)
         for key, title in (
@@ -168,21 +296,35 @@ class ProfileWizard(QWidget):
             combo = QComboBox()
             self.external[key] = combo
             external_fields.addRow(title, combo)
-        external.addRow(price_fields)
+        price_settings.addWidget(price_fields)
         self.price_mapping.toggled.connect(price_fields.setVisible)
         price_fields.hide()
+        technical_layout.addWidget(self.price_technical)
         layout.addWidget(self.separate)
 
+        self.shorten_names = QCheckBox(
+            f"Сокращать названия длиннее {LABEL_NAME_LENGTH} символов для этикеток"
+        )
+        layout.addWidget(self.shorten_names)
+        layout.addWidget(self.sku_hint)
         self.advanced_button = QPushButton("Расширенные настройки")
         self.advanced_button.setCheckable(True)
         layout.addWidget(self.advanced_button)
         self.advanced = QWidget()
-        advanced = self._form(self.advanced)
+        advanced_layout = QVBoxLayout(self.advanced)
+        advanced_layout.setContentsMargins(0, 0, 0, 0)
+        advanced_layout.addWidget(technical)
+        advanced = self._form()
+        advanced_layout.addLayout(advanced)
         self.custom_goods = QLineEdit()
         self.custom_goods.setPlaceholderText("Вместо автоматического отбора")
         advanced.addRow("Отбор товаров OData", self.custom_goods)
         self.custom_prices = QLineEdit()
         advanced.addRow("Дополнительный отбор цен OData", self.custom_prices)
+        self.exchange_rule = QLineEdit()
+        self.exchange_rule.setPlaceholderText("UUID правила обмена для старых профилей")
+        self.exchange_rule_label = QLabel("Правило обмена УНФ")
+        advanced.addRow(self.exchange_rule_label, self.exchange_rule)
         layout.addWidget(self.advanced)
         self.advanced.hide()
         self.advanced_button.toggled.connect(self.advanced.setVisible)
@@ -190,37 +332,39 @@ class ProfileWizard(QWidget):
         self.navigation = QWidget()
         controls = QHBoxLayout(self.navigation)
         controls.setContentsMargins(0, 0, 0, 0)
-        preview = QPushButton("Проверить и посмотреть товары")
+        preview = QPushButton("Проверить ассортимент")
         preview.setObjectName("primaryButton")
         preview.clicked.connect(self.preview_requested.emit)
         self.next = preview
         controls.addWidget(preview)
 
-        self.confirm = QPushButton("Добавить профиль")
+        self.confirm = QPushButton("Сохранить ассортимент")
         self.confirm.setObjectName("primaryButton")
         self.confirm.setEnabled(False)
         self.confirm.clicked.connect(self.profile_confirmed.emit)
         self.confirm.hide()
         controls.addWidget(self.confirm)
-        self.back = QPushButton("Назад к полям")
+        self.back = QPushButton("Назад")
         self.back.clicked.connect(self.invalidate)
         self.back.hide()
         controls.addWidget(self.back)
-        cancel = QPushButton("Отменить мастер")
+        cancel = QPushButton("Отмена")
         cancel.clicked.connect(self.cancelled.emit)
         controls.addWidget(cancel)
 
         self.result = QWidget()
         results = QVBoxLayout(self.result)
         results.setContentsMargins(0, 0, 0, 0)
-        heading = QLabel("2. Сверьте результат со штатной выгрузкой УНФ")
+        heading = QLabel("Сверьте ПЛУ, код для этикетки и цену за кг")
         heading.setWordWrap(True)
         results.addWidget(heading)
-        self.summary = QLabel()
-        self.summary.setWordWrap(True)
-        results.addWidget(self.summary)
-        self.table = product_table()
-        results.addWidget(self.table)
+        self.preview = CatalogPreview()
+        self.summary = self.preview.summary
+        self.table = self.preview.table
+        self.skipped_hint = self.preview.skipped_hint
+        self.skipped = self.preview.skipped
+        self.preview_tabs = self.preview.tabs
+        results.addWidget(self.preview)
         self.agreed = QCheckBox("ПЛУ, код для этикетки и цена совпадают")
         results.addWidget(self.agreed)
         self.agreed.toggled.connect(self.confirm.setEnabled)
@@ -230,6 +374,13 @@ class ProfileWizard(QWidget):
         self.catalog.currentIndexChanged.connect(self._catalog_changed)
         self.register.currentIndexChanged.connect(self._register_changed)
         self.price_mode.currentIndexChanged.connect(self._mode_changed)
+        self.assortment_mode.currentIndexChanged.connect(self._assortment_changed)
+        self.product_search.textChanged.connect(self._render_products)
+        self.use_sku.toggled.connect(self._sku_changed)
+        self.exchange_rule.textChanged.connect(self._sku_changed)
+        self.latest_price.toggled.connect(self.invalidate)
+        self.skip_without_kg_price.toggled.connect(self.invalidate)
+        self.shorten_names.toggled.connect(self.invalidate)
         for combo in (
             *self.goods.values(),
             *self.external.values(),
@@ -247,29 +398,169 @@ class ProfileWizard(QWidget):
         form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         return form
 
-    def begin(self, schema: PublishedSchema, name: str) -> None:
+    @staticmethod
+    def _text(value: object) -> str:
+        return value.strip() if isinstance(value, str) else ""
+
+    @staticmethod
+    def _choose(combo: QComboBox, value: object) -> None:
+        text = ProfileWizard._text(value)
+        if not text:
+            return
+        index = combo.findData(text)
+        if index >= 0:
+            combo.setCurrentIndex(index)
+
+    def _existing_prices(self) -> dict[str, object]:
+        value = self._existing.get("prices")
+        return value if isinstance(value, dict) else {}
+
+    def _specific(self) -> bool:
+        return self.assortment_mode.currentData() == "specific"
+
+    def begin(
+        self,
+        schema: PublishedSchema,
+        name: str,
+        *,
+        existing: dict[str, object] | None = None,
+    ) -> None:
         self._schema = schema
+        self._existing = dict(existing) if existing else {}
+        legacy = bool(self._existing.get("exchange_rule"))
+        self.exchange_rule.setVisible(legacy)
+        self.exchange_rule_label.setVisible(legacy)
+        self._products = []
+        self._selected_products = set()
+        self._products_loaded = False
         self.profile_name.setText(name)
         self.custom_goods.clear()
         self.custom_prices.clear()
+        self.exchange_rule.clear()
+        self.shorten_names.setChecked(False)
+        self.skip_without_kg_price.setChecked(False)
         self.advanced_button.setChecked(False)
+        self.product_search.clear()
+        self.product_list.clear()
+        self.product_count.clear()
+        self.assortment_mode.setCurrentIndex(0)
+        self._assortment_changed()
+        entity = self._text(self._existing.get("entity"))
+        register = self._text(self._existing_prices().get("entity"))
         set_options(
             self.catalog,
-            ((key, key) for key in sorted(schema.catalogs)),
-            unambiguous(CATALOG_NAMES, schema.catalogs)
+            (
+                (key, "Номенклатура" if key == UNF_CATALOG else key)
+                for key in sorted(schema.catalogs)
+            ),
+            entity
+            or unambiguous(CATALOG_NAMES, schema.catalogs)
             or (next(iter(schema.catalogs)) if len(schema.catalogs) == 1 else ""),
         )
         set_options(
             self.register,
-            ((key, key) for key in sorted(schema.registers)),
-            unambiguous(PRICE_REGISTER_NAMES, schema.registers),
+            (
+                (key, "Цены номенклатуры" if key == UNF_PRICES else key)
+                for key in sorted(schema.registers)
+            ),
+            register
+            or (
+                UNF_PRICES
+                if UNF_SKU in schema.registers and UNF_PRICES in schema.registers
+                else unambiguous(PRICE_REGISTER_NAMES, schema.registers)
+            ),
         )
         self._catalog_changed()
         self._register_changed()
-        self.price_mode.setCurrentIndex(
-            int(not selected(self.inline_price) and bool(selected(self.register)))
-        )
+        if self._existing:
+            self._apply_existing()
+        else:
+            self.price_mode.setCurrentIndex(
+                int(
+                    bool(selected(self.register))
+                    and (self.use_sku.isChecked() or not selected(self.inline_price))
+                )
+            )
+            self._mode_changed()
+        self.invalidate()
+        if (
+            not selected(self.catalog)
+            or self.goods_mapping.isChecked()
+            or (self.price_mode.currentIndex() == 1 and self.price_mapping.isChecked())
+        ):
+            self.advanced_button.setChecked(True)
+        if self._selected_products:
+            QTimer.singleShot(0, lambda: self.products_requested.emit())
+
+    def _apply_existing(self) -> None:
+        existing = self._existing
+        self._choose(self.goods["name"], existing.get("name"))
+        use_sku = existing.get("code_source") == "unf_sku"
+        self.use_sku.setChecked(use_sku)
+        if use_sku:
+            self.use_sku.setVisible(True)
+        else:
+            for role in ("plu", "code"):
+                self._choose(self.goods[role], existing.get(role))
+        self.custom_goods.setText(self._text(existing.get("filter")))
+        self.shorten_names.setChecked(existing.get("long_names") == "shorten")
+        rule = self._text(existing.get("exchange_rule"))
+        if rule:
+            self.exchange_rule.setText(rule)
+        prices = self._existing_prices()
+        if prices:
+            self.price_mode.setCurrentIndex(1)
+            self._choose(self.register, prices.get("entity"))
+            self._register_changed()
+            self._choose(self.external["product_key"], existing.get("product_key"))
+            self._choose(self.external["price_product_key"], prices.get("product_key"))
+            self._choose(self.external["price_value"], prices.get("value"))
+            self._apply_price_filter(prices.get("filter"))
+            self.latest_price.setChecked(bool(self._text(prices.get("period"))))
+            self.skip_without_kg_price.setChecked(
+                prices.get("missing_kg_price") == "skip"
+            )
+        else:
+            self.price_mode.setCurrentIndex(0)
+            self._choose(self.inline_price, existing.get("price"))
         self._mode_changed()
+        selection = existing.get("selected_products")
+        if isinstance(selection, (list, tuple)):
+            self._selected_products = {
+                str(key) for key in selection if isinstance(key, str)
+            }
+        self.assortment_mode.setCurrentIndex(1 if self._selected_products else 0)
+        self._assortment_changed()
+
+    def _apply_price_filter(self, value: object) -> None:
+        filt = self._text(value)
+        if not filt:
+            self.price_kind.setCurrentIndex(0)
+            self.custom_prices.clear()
+            return
+        fields = self._schema.registers.get(selected(self.register), {})
+        kind_fields = [
+            field
+            for field in ROLE_FIELDS["price_kind"]
+            if fields.get(field) == "Edm.Guid"
+        ]
+        for kind in self._schema.price_kinds:
+            index = self.price_kind.findData(kind.key)
+            if index < 0:
+                continue
+            for field in kind_fields:
+                predicate = f"{field} eq guid'{kind.key}'"
+                if filt.casefold() == predicate.casefold():
+                    self.price_kind.setCurrentIndex(index)
+                    self.custom_prices.clear()
+                    return
+                prefix = f"{predicate} and ("
+                if filt.casefold().startswith(prefix.casefold()) and filt.endswith(")"):
+                    self.price_kind.setCurrentIndex(index)
+                    self.custom_prices.setText(filt[len(prefix) : -1])
+                    return
+        self.price_kind.setCurrentIndex(0)
+        self.custom_prices.setText(filt)
 
     def invalidate(self) -> None:
         self.reviewed = None
@@ -293,9 +584,19 @@ class ProfileWizard(QWidget):
             self._field_options(combo, fields, role, types)
         self._field_options(self.inline_price, fields, "price", NUMBER_OR_TEXT)
         self._field_options(self.external["product_key"], fields, "product_key", LINK)
-        self.goods_mapping.setChecked(
-            not all(selected(combo) for combo in self.goods.values())
+        sku_fields = self._schema.registers.get(UNF_SKU, {})
+        can_use_sku = (
+            selected(self.catalog) == UNF_CATALOG
+            and fields.get("Ref_Key") == "Edm.Guid"
+            and sku_fields.get("SKU") in NUMBER
+            and all(
+                sku_fields.get(field) == "Edm.Guid"
+                for field in ("Номенклатура_Key", "Характеристика_Key", "Партия_Key")
+            )
         )
+        self.use_sku.setVisible(can_use_sku)
+        self.use_sku.setChecked(can_use_sku)
+        self._sku_changed()
         self.price_mapping.setChecked(
             not all(selected(combo) for combo in self.external.values())
         )
@@ -318,8 +619,19 @@ class ProfileWizard(QWidget):
             if fields.get(field) == "Edm.Guid"
         ]
         kinds = self._schema.price_kinds if len(kind_fields) == 1 else ()
-        set_options(self.price_kind, ((kind.key, kind.title) for kind in kinds))
+        retail = [
+            kind.key for kind in kinds if kind.title.casefold() == "розничная цена"
+        ]
+        unf = selected(self.register) == UNF_PRICES
+        set_options(
+            self.price_kind,
+            ((kind.key, kind.title) for kind in kinds),
+            retail[0] if unf and len(retail) == 1 else "",
+        )
         self.price_kind.setEnabled(bool(kinds))
+        supports_period = fields.get("Period") in {"Edm.DateTime", "Edm.DateTimeOffset"}
+        self.latest_price.setVisible(supports_period)
+        self.latest_price.setChecked(supports_period and unf)
         if kinds:
             self.kind_hint.setText("Выберите нужный вид цены, например розничный.")
         elif kind_fields:
@@ -330,6 +642,28 @@ class ProfileWizard(QWidget):
             self.kind_hint.setText(
                 "Набор должен возвращать одну актуальную цену за кг на товар."
             )
+        self.invalidate()
+
+    def _sku_changed(self) -> None:
+        rule = bool(self.exchange_rule.text().strip())
+        self.use_sku.setEnabled(not rule)
+        use_sku = self.use_sku.isChecked() and not rule
+        self.sku_hint.setText(
+            "В этом сохранённом ассортименте ПЛУ берётся из правила УНФ."
+            if rule
+            else "ПЛУ и код этикетки берутся из SKU УНФ."
+        )
+        self.sku_hint.setVisible(use_sku or rule)
+        self.external["product_key"].setEnabled(not use_sku)
+        for role in ("plu", "code"):
+            self.goods[role].setEnabled(not use_sku and not rule)
+        self.goods_mapping.setChecked(
+            not all(
+                selected(combo)
+                for role, combo in self.goods.items()
+                if not (use_sku or rule) or role not in {"plu", "code"}
+            )
+        )
         self.invalidate()
 
     @staticmethod
@@ -347,40 +681,187 @@ class ProfileWizard(QWidget):
         external = self.price_mode.currentIndex() == 1
         self.inline.setVisible(not external)
         self.separate.setVisible(external)
+        self.price_technical.setVisible(external)
         self.custom_prices.setEnabled(external)
         self.invalidate()
 
-    def proposal(self) -> DraftProfile:
+    def _assortment_changed(self) -> None:
+        specific = self._specific()
+        self.assortment_panel.setVisible(specific)
+        self.assortment_hint.setText(
+            "Отметьте товары в списке. Выбор сохраняется при поиске и обновлении."
+            if specific
+            else "В выгрузку войдут все товары, подходящие под отбор профиля."
+        )
+        if specific:
+            self._render_products()
+        self.invalidate()
+
+    def _request_products(self) -> None:
+        if self._specific():
+            self.products_requested.emit()
+
+    def show_products(self, products: list[tuple[str, str]]) -> None:
+        unique: dict[str, str] = {}
+        for key, name in products:
+            text = str(key).strip()
+            if text:
+                unique.setdefault(text, str(name).strip())
+        self._products = list(unique.items())
+        self._products_loaded = True
+        self._render_products()
+
+    @staticmethod
+    def _matches(key: str, name: str, query: str) -> bool:
+        return not query or query in name.casefold() or query in key.casefold()
+
+    def _render_products(self, *_args: object) -> None:
+        query = self.product_search.text().strip().casefold()
+        shown = [
+            (key, name)
+            for key, name in self._products
+            if self._matches(key, name, query)
+        ]
+        available = {key for key, _ in self._products}
+        missing = sorted(self._selected_products - available)
+        with QSignalBlocker(self.product_list):
+            self.product_list.clear()
+            for key, name in shown:
+                self._add_product_item(key, name)
+            for key in missing:
+                self._add_product_item(
+                    key,
+                    "Товар больше не доступен",
+                    tooltip=f"{key}\nТовар не найден в текущем отборе.",
+                )
+        self._update_product_count()
+
+    def _add_product_item(self, key: str, name: str, *, tooltip: str = "") -> None:
+        item = QListWidgetItem(name)
+        item.setData(Qt.ItemDataRole.UserRole, key)
+        item.setFlags(
+            Qt.ItemFlag.ItemIsEnabled
+            | Qt.ItemFlag.ItemIsSelectable
+            | Qt.ItemFlag.ItemIsUserCheckable
+        )
+        item.setCheckState(
+            Qt.CheckState.Checked
+            if key in self._selected_products
+            else Qt.CheckState.Unchecked
+        )
+        item.setToolTip(tooltip or f"{name}\n{key}")
+        self.product_list.addItem(item)
+
+    def _update_product_count(self) -> None:
+        query = self.product_search.text().strip().casefold()
+        total = len(self._products)
+        shown = sum(
+            1 for key, name in self._products if self._matches(key, name, query)
+        )
+        chosen = len(self._selected_products)
+        missing = len(self._selected_products - {key for key, _ in self._products})
+        parts: list[str] = []
+        if not self._products_loaded:
+            parts.append("Список товаров ещё не загружен.")
+            if chosen:
+                parts.append(f"Выбрано: {chosen}.")
+        elif not total and not missing:
+            parts.append("Подходящих товаров не найдено.")
+        else:
+            parts.append(f"Выбрано: {chosen} из {total + missing}.")
+            if total:
+                parts.append(f"Доступно в списке: {total}.")
+            if shown != total:
+                parts.append(f"Показано: {shown}.")
+            if missing:
+                parts.append(f"Нет в текущем списке: {missing}.")
+        self.product_count.setText(" ".join(parts))
+
+    def _product_checked(self, item: QListWidgetItem) -> None:
+        key = item.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(key, str):
+            return
+        if item.checkState() == Qt.CheckState.Checked:
+            self._selected_products.add(key)
+        else:
+            self._selected_products.discard(key)
+        available = {item_key for item_key, _ in self._products}
+        if key not in available:
+            QTimer.singleShot(0, self._render_products)
+        else:
+            self._update_product_count()
+
+    def product_query(self) -> tuple[str, str, str]:
         entity = selected(self.catalog)
         if not entity:
             raise ValueError("Выберите справочник товаров.")
-        product_fields = {
-            role: selected(self.goods[role]) for role in ("plu", "code", "name")
-        }
-        if not all(product_fields.values()):
-            raise ValueError("Выберите поля для ПЛУ, кода этикетки и названия.")
+        name = selected(self.goods["name"])
+        if not name:
+            raise ValueError("Выберите поле с названием товара.")
+        product_filter = weight_filter(
+            self._schema.catalogs.get(entity, {}),
+            selected(self.goods["weight"]),
+            self.custom_goods.text().strip(),
+        )
+        return entity, name, product_filter
+
+    def proposal(self, require_selection: bool = True) -> DraftProfile:
+        entity, name, product_filter = self.product_query()
         candidate: dict[str, object] = {
-            "entity": entity,
-            "filter": weight_filter(
-                self._schema.catalogs[entity],
-                selected(self.goods["weight"]),
-                self.custom_goods.text().strip(),
-            ),
-            **product_fields,
+            key: value
+            for key, value in self._existing.items()
+            if key not in _OWN_PROFILE_FIELDS
         }
+        candidate.update(entity=entity, filter=product_filter, name=name)
+        rule = self.exchange_rule.text().strip()
+        if rule:
+            try:
+                rule = str(UUID(rule))
+            except ValueError:
+                raise ValueError(
+                    "Правило обмена УНФ: укажите идентификатор (UUID)."
+                ) from None
+            product_key = self._text(self._existing.get("product_key")) or "Ref_Key"
+            candidate.update(exchange_rule=rule, product_key=product_key)
+        elif self.use_sku.isChecked():
+            candidate.update(code_source="unf_sku", product_key="Ref_Key")
+        else:
+            product_fields = {
+                role: selected(self.goods[role]) for role in ("plu", "code")
+            }
+            if not all(product_fields.values()):
+                raise ValueError("Выберите поля для ПЛУ и кода этикетки.")
+            candidate.update(product_fields)
+        if self.shorten_names.isChecked():
+            candidate["long_names"] = "shorten"
         if self.price_mode.currentIndex() == 0:
             price = selected(self.inline_price)
             if not price:
                 raise ValueError("Выберите в карточке поле с актуальной ценой за кг.")
             candidate["price"] = price
         else:
-            candidate.update(self._separate_prices())
+            if rule:
+                product_key = self._text(self._existing.get("product_key")) or "Ref_Key"
+            elif self.use_sku.isChecked():
+                product_key = "Ref_Key"
+            else:
+                product_key = None
+            candidate.update(self._separate_prices(product_key))
+        if self._specific() and require_selection:
+            if not self._selected_products:
+                raise ValueError(
+                    "Отметьте хотя бы один товар или выберите весь ассортимент по отбору."
+                )
+            candidate["selected_products"] = sorted(self._selected_products)
         return self.profile_name.text().strip(), candidate
 
-    def _separate_prices(self) -> dict[str, object]:
+    def _separate_prices(self, product_key: str | None = None) -> dict[str, object]:
         register = selected(self.register)
         keys = {role: selected(combo) for role, combo in self.external.items()}
-        if not register or not all(keys.values()):
+        link_key = product_key or keys["product_key"]
+        if not register or not all(
+            (keys["price_product_key"], keys["price_value"], link_key)
+        ):
             raise ValueError("Выберите набор цен, ключи для связи и поле с ценой.")
         fields = self._schema.registers[register]
         kind_fields = [
@@ -394,22 +875,35 @@ class ProfileWizard(QWidget):
             raise ValueError(
                 "Выберите вид цены или добавьте отбор цен в расширенных настройках."
             )
-        prices = {
-            "entity": register,
-            "product_key": keys["price_product_key"],
-            "value": keys["price_value"],
+        source = self._existing_prices()
+        prices: dict[str, object] = {
+            key: value for key, value in source.items() if key not in _OWN_PRICE_FIELDS
         }
+        prices.update(
+            entity=register,
+            product_key=keys["price_product_key"],
+            value=keys["price_value"],
+        )
+        if self.latest_price.isChecked():
+            period = "Period"
+            if self._text(source.get("entity")) == register and self._text(
+                source.get("period")
+            ):
+                period = self._text(source.get("period"))
+            prices["period"] = period
+        if self.skip_without_kg_price.isChecked():
+            prices["missing_kg_price"] = "skip"
         if kind:
             predicate = f"{kind_fields[0]} eq guid'{kind}'"
             prices["filter"] = f"{predicate} and ({custom})" if custom else predicate
         elif custom:
             prices["filter"] = custom
-        return {"product_key": keys["product_key"], "prices": prices}
+        return {"product_key": link_key, "prices": prices}
 
-    def show_review(self, draft: DraftProfile, products: list[Product]) -> None:
+    def show_review(self, draft: DraftProfile, catalog: CatalogResult) -> None:
         self.reviewed = draft
         self.agreed.setChecked(False)
-        self.summary.setText(fill_product_table(self.table, products))
+        self.preview.show_catalog(catalog)
         self.mapping.hide()
         self.next.hide()
         self.confirm.show()

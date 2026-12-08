@@ -1,15 +1,33 @@
 """Чтение опубликованного ассортимента и цен из 1С."""
 
 from collections.abc import Mapping, Sequence
+from datetime import datetime
+from itertools import batched
+from uuid import UUID
 
 from python_1c_odata import Infobase
 
-from .catalog import Product, bounded_integer, price_to_kopecks, validate_catalog
-from .config import Profile
+from .catalog import (
+    LABEL_NAME_LENGTH,
+    CatalogResult,
+    Product,
+    bounded_integer,
+    price_to_kopecks,
+    validate_catalog,
+)
+from .config import Prices, Profile
 
 type Row = Mapping[str, object]
 
 PAGE_SIZE = 200
+UNF_CATALOG = "Catalog_Номенклатура"
+UNF_PRICES = "InformationRegister_ЦеныНоменклатуры"
+UNF_RULES = "Catalog_ПравилаОбменаСПодключаемымОборудованиемOffline"
+UNF_SKU = "InformationRegister_КодыТоваровSKU"
+UNF_PLU = "InformationRegister_КодыТоваровPLUНаОборудовании"
+UNIT_CATALOG = "Catalog_КлассификаторЕдиницИзмерения"
+SCALE_RULE_TYPE = "ВесыСПечатьюЭтикеток"
+EMPTY_GUID = str(UUID(int=0))
 
 
 async def read_rows(
@@ -72,46 +90,305 @@ async def read_rows(
 
 def product_key(value: object) -> str:
     if not isinstance(value, str) or not value:
-        raise ValueError("Пустой ключ товара для привязки цены.")
+        raise ValueError("Пустой ключ товара для связи с регистрами.")
     return value
 
 
-async def read_catalog(infobase: Infobase, profile: Profile) -> list[Product]:
-    product_fields = [profile.plu, profile.code, profile.name]
-    if profile.price:
-        product_fields.append(profile.price)
-    if profile.product_key:
-        product_fields.append(profile.product_key)
-    rows = await read_rows(infobase, profile.entity, product_fields, profile.filter)
-    prices: dict[str, object] = {}
-    if profile.prices and profile.product_key:
-        source = profile.prices
-        product_keys = {product_key(row[profile.product_key]) for row in rows}
-        price_rows = await read_rows(
-            infobase, source.entity, [source.product_key, source.value], source.filter
+async def read_matching_rows(
+    infobase: Infobase,
+    entity: str,
+    fields: Sequence[str],
+    odata_filter: str | None,
+    matches: Sequence[str],
+) -> list[Row]:
+    rows: list[Row] = []
+    for batch in batched(matches, 15):
+        condition = " or ".join(batch)
+        if odata_filter:
+            condition = f"({odata_filter}) and ({condition})"
+        rows.extend(await read_rows(infobase, entity, fields, condition))
+    return rows
+
+
+async def read_scale_rules(infobase: Infobase, rule: str) -> list[Row]:
+    condition = f"DeletionMark eq false and Ref_Key eq guid'{UUID(rule)}'"
+    rows = await read_rows(
+        infobase,
+        UNF_RULES,
+        ["Ref_Key", "Description", "ТипПодключаемогоОборудования"],
+        condition,
+    )
+    return [
+        row for row in rows if row["ТипПодключаемогоОборудования"] == SCALE_RULE_TYPE
+    ]
+
+
+async def read_unf_skus(infobase: Infobase, product_keys: Sequence[str]) -> list[Row]:
+    return await read_matching_rows(
+        infobase,
+        UNF_SKU,
+        ["SKU", "Номенклатура_Key", "Характеристика_Key", "Партия_Key"],
+        None,
+        [f"Номенклатура_Key eq guid'{UUID(key)}'" for key in product_keys],
+    )
+
+
+def sku_codes(skus: Sequence[Row]) -> dict[str, tuple[int, int]]:
+    codes: dict[str, tuple[int, int]] = {}
+    for row in skus:
+        if row["Характеристика_Key"] != EMPTY_GUID or row["Партия_Key"] != EMPTY_GUID:
+            continue
+        key = str(UUID(product_key(row["Номенклатура_Key"])))
+        if key in codes:
+            raise ValueError(
+                "Для одного товара найдено несколько SKU без характеристики и партии."
+            )
+        sku = bounded_integer(row["SKU"], "SKU для номера ПЛУ", 65535)
+        codes[key] = (sku, sku)
+    return codes
+
+
+async def read_unf_codes(
+    infobase: Infobase, product_keys: Sequence[str], rule: str
+) -> dict[str, tuple[int, int]]:
+    if not await read_scale_rules(infobase, rule):
+        raise ValueError("Выбранное правило обмена для весов не найдено или удалено.")
+    skus = await read_unf_skus(infobase, product_keys)
+    by_sku = {int(str(row["SKU"])): row for row in skus}
+    assignments = await read_matching_rows(
+        infobase,
+        UNF_PLU,
+        ["КодТовараSKU", "КодТовараPLU"],
+        f"ПравилоОбмена_Key eq guid'{UUID(rule)}'",
+        [f"КодТовараSKU eq {sku}" for sku in by_sku],
+    )
+    codes: dict[str, tuple[int, int]] = {}
+    for row in assignments:
+        sku = bounded_integer(row["КодТовараSKU"], "SKU", 999999)
+        variant = by_sku.get(sku)
+        if variant is None:
+            raise ValueError("УНФ вернула ПЛУ для незапрошенного SKU.")
+        key = str(UUID(product_key(variant["Номенклатура_Key"])))
+        if key in codes:
+            raise ValueError(
+                "В выбранном правиле УНФ у товара несколько назначений ПЛУ."
+            )
+        if any(
+            variant[field] != EMPTY_GUID
+            for field in ("Характеристика_Key", "Партия_Key")
+        ):
+            raise ValueError(
+                "В выбранном правиле найден SKU с характеристикой или партией."
+            )
+        codes[key] = (bounded_integer(row["КодТовараPLU"], "ПЛУ", 65535), sku)
+    if not codes:
+        raise ValueError("В выбранном правиле обмена нет ПЛУ для товаров из отбора.")
+    return codes
+
+
+def price_period(value: object) -> datetime:
+    if not isinstance(value, str):
+        raise ValueError("1С не вернула дату записи цены.")
+    try:
+        period = datetime.fromisoformat(value)
+    except ValueError:
+        raise ValueError("1С вернула некорректную дату записи цены.") from None
+    if period.tzinfo is not None:
+        period = period.astimezone().replace(tzinfo=None)
+    return period
+
+
+async def read_prices(
+    infobase: Infobase, source: Prices, names: Mapping[str, object]
+) -> tuple[dict[str, object], set[str]]:
+    fields = [source.product_key, source.value]
+    unf = source.entity == UNF_PRICES and source.period is not None
+    if source.period:
+        fields.append(source.period)
+    if unf:
+        fields.extend(
+            ("Характеристика_Key", "ЕдиницаИзмерения", "ЕдиницаИзмерения_Type")
         )
-        for row in price_rows:
-            key = row[source.product_key]
-            if not isinstance(key, str) or key not in product_keys:
+        rows = await read_matching_rows(
+            infobase,
+            source.entity,
+            fields,
+            source.filter,
+            [f"{source.product_key} eq guid'{UUID(key)}'" for key in sorted(names)],
+        )
+    else:
+        rows = await read_rows(infobase, source.entity, fields, source.filter)
+
+    latest: dict[str, Row] = {}
+    periods: dict[str, datetime] = {}
+    ties: set[str] = set()
+    now = datetime.now()
+    for row in rows:
+        key = row[source.product_key]
+        if not isinstance(key, str):
+            continue
+        if unf:
+            if row["Характеристика_Key"] != EMPTY_GUID:
                 continue
-            if key in prices:
+            key = str(UUID(key))
+        if key not in names:
+            continue
+        if not source.period:
+            if key in latest:
                 raise ValueError(
                     "Для одного товара найдено несколько цен. Проверьте отбор цен."
                 )
-            prices[key] = row[source.value]
+        else:
+            period = price_period(row[source.period])
+            if period > now or (key in periods and period < periods[key]):
+                continue
+            if periods.get(key) == period:
+                ties.add(key)
+                continue
+            ties.discard(key)
+            periods[key] = period
+        latest[key] = row
+    if ties:
+        raise ValueError(
+            "На последнюю дату у товара несколько цен. Проверьте отбор цен."
+        )
+    wrong_units: set[str] = set()
+    if unf and latest:
+        units = await read_rows(infobase, UNIT_CATALOG, ["Ref_Key"], "Code eq '166'")
+        kilos = {str(row["Ref_Key"]).lower() for row in units}
+        if not kilos:
+            raise ValueError(
+                "В классификаторе УНФ не найдена единица «килограмм» (166)."
+            )
+        wrong_units = {
+            key
+            for key, row in latest.items()
+            if row["ЕдиницаИзмерения_Type"] != f"StandardODATA.{UNIT_CATALOG}"
+            or str(row["ЕдиницаИзмерения"]).lower() not in kilos
+        }
+        if wrong_units and not source.skip_without_kg_price:
+            examples = ", ".join(sorted(str(names[key]) for key in wrong_units)[:5])
+            raise ValueError(
+                f"Последняя цена указана не за килограмм у товаров "
+                f"({len(wrong_units)}): {examples}."
+            )
+    return {key: row[source.value] for key, row in latest.items()}, wrong_units
+
+
+async def read_catalog(infobase: Infobase, profile: Profile) -> CatalogResult:
+    product_fields = [
+        field
+        for field in (
+            profile.plu,
+            profile.code,
+            profile.name,
+            profile.price,
+            profile.product_key,
+        )
+        if field
+    ]
+    if profile.selected_products is not None:
+        selection = set(profile.selected_products)
+        rows = await read_matching_rows(
+            infobase,
+            profile.entity,
+            [*product_fields, "Ref_Key"],
+            profile.filter,
+            [f"Ref_Key eq guid'{key}'" for key in profile.selected_products],
+        )
+        found = {str(UUID(product_key(row["Ref_Key"]))) for row in rows}
+        if found - selection:
+            raise ValueError("1С вернула товары вне сохранённого выбора.")
+        if missing := selection - found:
+            raise ValueError(
+                f"Не найдены выбранные товары: {len(missing)}. "
+                "Откройте ассортимент и обновите список."
+            )
+    else:
+        rows = await read_rows(infobase, profile.entity, product_fields, profile.filter)
+    entries: list[tuple[str, Row]] = []
+    unf_price = (
+        profile.prices is not None
+        and profile.prices.period is not None
+        and profile.prices.entity == UNF_PRICES
+    )
+    if profile.product_key:
+        for row in rows:
+            key = product_key(row[profile.product_key])
+            if profile.exchange_rule or profile.sku_as_plu or unf_price:
+                key = str(UUID(key))
+            entries.append((key, row))
+    else:
+        entries = [("", row) for row in rows]
+    codes: dict[str, tuple[int, int]] = {}
+    if profile.sku_as_plu:
+        codes = sku_codes(
+            await read_unf_skus(
+                infobase, list(dict.fromkeys(key for key, _ in entries))
+            )
+        )
+    elif profile.exchange_rule:
+        codes = await read_unf_codes(
+            infobase,
+            list(dict.fromkeys(key for key, _ in entries)),
+            profile.exchange_rule,
+        )
+        if profile.selected_products is not None and any(
+            key not in codes for key, _ in entries
+        ):
+            raise ValueError(
+                "У выбранных товаров нет ПЛУ в правиле УНФ этого старого ассортимента."
+            )
+        entries = [(key, row) for key, row in entries if key in codes]
+    prices: dict[str, object] = {}
+    wrong_units: set[str] = set()
+    if profile.prices and entries:
+        prices, wrong_units = await read_prices(
+            infobase, profile.prices, {key: row[profile.name] for key, row in entries}
+        )
 
     products: list[Product] = []
-    for number, row in enumerate(rows, start=1):
+    skipped: list[str] = []
+    for number, (key, row) in enumerate(entries, start=1):
+        name = row[profile.name]
         try:
-            plu = bounded_integer(row[profile.plu], "ПЛУ", 65535)
-            code = bounded_integer(row[profile.code], "Код товара", 999999)
-            name = row[profile.name]
             if not isinstance(name, str) or not name.strip():
                 raise ValueError("Не указано наименование.")
-            price = row[profile.price] if profile.price else None
-            if profile.product_key:
-                price = prices.get(product_key(row[profile.product_key]))
-            products.append(Product(plu, code, name.strip(), price_to_kopecks(price)))
+            if profile.plu and profile.code:
+                plu = bounded_integer(row[profile.plu], "ПЛУ", 65535)
+                code = bounded_integer(row[profile.code], "Код товара", 999999)
+            else:
+                if key not in codes:
+                    raise ValueError("Не найден SKU без характеристики и партии.")
+                plu, code = codes[key]
+            if profile.prices:
+                if key in wrong_units or key not in prices or prices[key] is None:
+                    reason = (
+                        "цена указана не за килограмм"
+                        if key in wrong_units
+                        else "не найдена цена по выбранному виду и отбору"
+                    )
+                    if profile.prices.skip_without_kg_price:
+                        skipped.append(f"ПЛУ {plu} «{name.strip()}»: {reason}")
+                        continue
+                    raise ValueError(f"{reason.capitalize()}.")
+                price = prices[key]
+            else:
+                price = row[profile.price] if profile.price else None
+            label_name = name.strip()
+            if profile.shorten_names and len(label_name) > LABEL_NAME_LENGTH:
+                label_name = label_name[: LABEL_NAME_LENGTH - 3].rstrip() + "..."
+            products.append(Product(plu, code, label_name, price_to_kopecks(price)))
         except ValueError as error:
-            raise ValueError(f"Товар №{number} в выборке: {error}") from None
-    return validate_catalog(products)
+            label = (
+                f"«{name.strip()}»"
+                if isinstance(name, str) and name.strip()
+                else f"№{number}"
+            )
+            raise ValueError(f"Товар {label}: {error}") from None
+    if not products and skipped:
+        raise ValueError(
+            "Нет товаров с ценой за кг. "
+            + CatalogResult(products, skipped).skip_summary()
+        )
+    return CatalogResult(validate_catalog(products), skipped)

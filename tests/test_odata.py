@@ -3,10 +3,12 @@ import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 from urllib.parse import parse_qs, urlsplit
+from uuid import UUID
 
 import pytest
 from python_1c_odata import Infobase
 
+from shtrih_print_sync import odata
 from shtrih_print_sync.config import load_profile
 from shtrih_print_sync.odata import read_catalog
 
@@ -79,7 +81,7 @@ def test_catalog_does_not_stop_on_short_page(send_second: bool) -> None:
 
         try:
             if send_second:
-                products = asyncio.run(fetch_catalog())
+                products = asyncio.run(fetch_catalog()).products
                 assert [
                     (product.plu, product.price_kopecks) for product in products
                 ] == [
@@ -93,3 +95,218 @@ def test_catalog_does_not_stop_on_short_page(send_second: bool) -> None:
             server.shutdown()
             worker.join()
     assert offsets == [0, 1]
+
+
+@pytest.mark.parametrize(
+    "price_issue",
+    [
+        None,
+        "missing",
+        "unit",
+        "tie",
+        "long_name",
+        "skip_missing",
+        "skip_unit",
+        "skip_all",
+    ],
+)
+def test_unf_rule_loads_assigned_plu_sku_and_latest_price(monkeypatch, price_issue):
+    product, other_product, rule, kilo, other_unit, kind = (
+        str(UUID(int=n)) for n in range(1, 7)
+    )
+    base_price = {
+        "Номенклатура_Key": product,
+        "Характеристика_Key": odata.EMPTY_GUID,
+        "ЕдиницаИзмерения": kilo,
+        "ЕдиницаИзмерения_Type": f"StandardODATA.{odata.UNIT_CATALOG}",
+    }
+    older = dict(base_price, Period="2020-01-01T00:00:00", Цена=80)
+    latest = dict(base_price, Period="2021-01-01T00:00:00", Цена=110)
+    future = dict(base_price, Period="2999-01-01T00:00:00", Цена=140)
+    variant = dict(
+        base_price, Характеристика_Key=other_unit, Period="2022-01-01T00:00:00", Цена=12
+    )
+    name = "Я" * 60 if price_issue == "long_name" else "Яблоки"
+    skip = bool(price_issue and price_issue.startswith("skip_"))
+    include_other = price_issue in {"skip_missing", "skip_unit"}
+    prices = [future, variant]
+    if price_issue not in {"missing", "skip_missing", "skip_all"}:
+        if price_issue in {"unit", "skip_unit"}:
+            latest["ЕдиницаИзмерения"] = other_unit
+        prices.extend([latest, older])
+        if price_issue == "tie":
+            prices.append(dict(latest, Цена=120))
+    if include_other:
+        prices.append(dict(older, Номенклатура_Key=other_product))
+
+    async def read_rows(infobase, entity, fields, condition):
+        match entity:
+            case odata.UNF_CATALOG:
+                return [
+                    {"Ref_Key": product, "Description": name},
+                    {"Ref_Key": other_product, "Description": "Груши"},
+                ]
+            case odata.UNF_RULES:
+                assert f"Ref_Key eq guid'{rule}'" in condition
+                return [{"ТипПодключаемогоОборудования": odata.SCALE_RULE_TYPE}]
+            case odata.UNF_SKU:
+                return [
+                    {
+                        "SKU": "501",
+                        "Номенклатура_Key": product,
+                        "Характеристика_Key": odata.EMPTY_GUID,
+                        "Партия_Key": odata.EMPTY_GUID,
+                    },
+                    {
+                        "SKU": "502",
+                        "Номенклатура_Key": other_product,
+                        "Характеристика_Key": odata.EMPTY_GUID,
+                        "Партия_Key": odata.EMPTY_GUID,
+                    },
+                ]
+            case odata.UNF_PLU:
+                assert f"ПравилоОбмена_Key eq guid'{rule}'" in condition
+                assert "КодТовараSKU eq 501" in condition
+                assignments = [{"КодТовараSKU": "501", "КодТовараPLU": "7"}]
+                if include_other:
+                    assignments.append({"КодТовараSKU": "502", "КодТовараPLU": "8"})
+                return assignments
+            case odata.UNF_PRICES:
+                assert f"ВидЦен_Key eq guid'{kind}'" in condition
+                assert f"Номенклатура_Key eq guid'{product}'" in condition
+                assert (other_product in condition) == include_other
+                return prices
+            case odata.UNIT_CATALOG:
+                assert condition == "Code eq '166'"
+                return [{"Ref_Key": kilo}]
+        pytest.fail(f"Unexpected entity {entity}")
+
+    monkeypatch.setattr(odata, "read_rows", read_rows)
+    profile = load_profile(
+        {
+            "entity": odata.UNF_CATALOG,
+            "filter": "Весовой eq true",
+            "name": "Description",
+            "product_key": "Ref_Key",
+            "exchange_rule": rule,
+            **({"long_names": "shorten"} if price_issue == "long_name" else {}),
+            "prices": {
+                "entity": odata.UNF_PRICES,
+                "product_key": "Номенклатура_Key",
+                "value": "Цена",
+                "period": "Period",
+                "filter": f"ВидЦен_Key eq guid'{kind}'",
+                **({"missing_kg_price": "skip"} if skip else {}),
+            },
+        }
+    )
+    infobase = Infobase("http://127.0.0.1", "test", "u", "p")
+    errors = {
+        "missing": "Яблоки.*Не найдена цена",
+        "unit": "не за килограмм.*Яблоки",
+        "tie": "несколько цен",
+        "skip_all": "Нет товаров с ценой за кг.*Пропущено товаров: 1",
+    }
+    if price_issue in errors:
+        message = errors[price_issue]
+        with pytest.raises(ValueError, match=message):
+            asyncio.run(read_catalog(infobase, profile))
+    elif include_other:
+        result = asyncio.run(read_catalog(infobase, profile))
+        assert result.products == [odata.Product(8, 502, "Груши", 8000)]
+        reason = (
+            "цена указана не за килограмм"
+            if price_issue == "skip_unit"
+            else "не найдена цена по выбранному виду и отбору"
+        )
+        assert result.skipped == [f"ПЛУ 7 «Яблоки»: {reason}"]
+    else:
+        label = "Я" * 53 + "..." if price_issue == "long_name" else name
+        result = asyncio.run(read_catalog(infobase, profile))
+        assert result.products == [odata.Product(7, 501, label, 11000)]
+        assert result.skipped == []
+
+
+@pytest.mark.parametrize("base_sku_count", [0, 1, 2])
+def test_sku_mode_uses_only_profile_assortment(monkeypatch, base_sku_count):
+    product = str(UUID(int=1))
+    condition = "Весовой eq true and Description eq 'Яблоки'"
+
+    async def read_rows(infobase, entity, fields, odata_filter):
+        if entity == odata.UNF_CATALOG:
+            assert odata_filter == condition
+            return [{"Ref_Key": product, "Description": "Яблоки", "Price": "30"}]
+        assert entity == odata.UNF_SKU
+        assert odata_filter == f"Номенклатура_Key eq guid'{product}'"
+        row = {
+            "Номенклатура_Key": product,
+            "Характеристика_Key": odata.EMPTY_GUID,
+            "Партия_Key": odata.EMPTY_GUID,
+        }
+        return [
+            dict(row, SKU="999", Характеристика_Key=str(UUID(int=2))),
+            *(dict(row, SKU=str(10 + n)) for n in range(base_sku_count)),
+        ]
+
+    monkeypatch.setattr(odata, "read_rows", read_rows)
+    profile = load_profile(
+        {
+            "entity": odata.UNF_CATALOG,
+            "filter": condition,
+            "name": "Description",
+            "product_key": "Ref_Key",
+            "price": "Price",
+            "code_source": "unf_sku",
+        }
+    )
+    infobase = Infobase("http://127.0.0.1", "test", "u", "p")
+    if base_sku_count == 1:
+        result = asyncio.run(read_catalog(infobase, profile))
+        assert result.products == [odata.Product(10, 10, "Яблоки", 3000)]
+    else:
+        error = "Яблоки.*Не найден SKU" if not base_sku_count else "несколько SKU"
+        with pytest.raises(ValueError, match=error):
+            asyncio.run(read_catalog(infobase, profile))
+
+
+@pytest.mark.parametrize("found", [True, False])
+def test_saved_product_selection_is_applied_before_validation(monkeypatch, found):
+    key = str(UUID(int=1))
+    condition = "IsWeighted eq true"
+
+    async def read_rows(infobase, entity, fields, odata_filter):
+        assert entity == "Catalog_Goods"
+        assert odata_filter == f"({condition}) and (Ref_Key eq guid'{key}')"
+        assert "Ref_Key" in fields
+        if not found:
+            return []
+        return [
+            {
+                "Ref_Key": key,
+                "PLU": 5,
+                "Code": 12,
+                "Price": "8.00",
+                "Description": "Яблоки",
+            }
+        ]
+
+    monkeypatch.setattr(odata, "read_rows", read_rows)
+    profile = load_profile(
+        {
+            "entity": "Catalog_Goods",
+            "filter": condition,
+            "plu": "PLU",
+            "code": "Code",
+            "name": "Description",
+            "price": "Price",
+            "selected_products": [key],
+        }
+    )
+    infobase = Infobase("http://127.0.0.1", "test", "u", "p")
+    if found:
+        assert asyncio.run(read_catalog(infobase, profile)).products == [
+            odata.Product(5, 12, "Яблоки", 800)
+        ]
+    else:
+        with pytest.raises(ValueError, match="Не найдены выбранные товары"):
+            asyncio.run(read_catalog(infobase, profile))

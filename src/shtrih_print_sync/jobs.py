@@ -6,14 +6,15 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
+from uuid import UUID
 
 from aiohttp import ClientError
 from filelock import FileLock
 from python_1c_odata import Infobase, ODataError
 
-from .catalog import Product
+from .catalog import CatalogResult
 from .config import Profile, Settings, Source
-from .odata import read_catalog
+from .odata import product_key, read_catalog, read_rows
 from .scale import ScaleError, check_scale, upload_scale
 
 type SecretReader = Callable[[str], str]
@@ -69,15 +70,30 @@ def describe_error(error: Exception) -> str:
 
 async def preview_catalog(
     source: Source, profile: Profile, get_secret: SecretReader
-) -> list[Product]:
+) -> CatalogResult:
     async with open_source(source, get_secret) as infobase:
         return await read_catalog(infobase, profile)
 
 
+async def list_products(
+    source: Source,
+    entity: str,
+    name: str,
+    odata_filter: str,
+    get_secret: SecretReader,
+) -> list[tuple[str, str]]:
+    async with open_source(source, get_secret) as infobase:
+        rows = await read_rows(infobase, entity, ["Ref_Key", name], odata_filter)
+    return sorted(
+        ((str(UUID(product_key(row["Ref_Key"]))), str(row[name])) for row in rows),
+        key=lambda item: (item[1].casefold(), item[0]),
+    )
+
+
 async def prepare_profiles(
     settings: Settings, keys: Iterable[str], get_secret: SecretReader
-) -> dict[str, list[Product] | str]:
-    catalogs: dict[str, list[Product] | str] = {}
+) -> dict[str, CatalogResult | str]:
+    catalogs: dict[str, CatalogResult | str] = {}
     async with open_source(settings.source, get_secret) as infobase:
         for key in dict.fromkeys(keys):
             try:
@@ -87,6 +103,16 @@ async def prepare_profiles(
     return catalogs
 
 
+async def prepare_upload(
+    settings: Settings, keys: Iterable[str], get_secret: SecretReader
+) -> dict[str, CatalogResult | str]:
+    profiles = [settings.scales[key].profile for key in keys]
+    try:
+        return await prepare_profiles(settings, profiles, get_secret)
+    except SOURCE_ERRORS as error:
+        return dict.fromkeys(profiles, describe_error(error))
+
+
 def run_scales(
     settings: Settings,
     keys: list[str],
@@ -94,16 +120,17 @@ def run_scales(
     get_secret: SecretReader,
     on_progress: Callable[[str], None],
     on_result: Callable[[Outcome], None],
+    *,
+    prepared: dict[str, CatalogResult | str] | None = None,
 ) -> None:
     with operation_lock("exchange"):
-        catalogs: dict[str, list[Product] | str] = {}
+        catalogs: dict[str, CatalogResult | str] = {}
         if action == "sync":
-            on_progress("Чтение товаров и цен из 1С…")
-            profiles = [settings.scales[key].profile for key in keys]
-            try:
-                catalogs = asyncio.run(prepare_profiles(settings, profiles, get_secret))
-            except SOURCE_ERRORS as error:
-                catalogs = dict.fromkeys(profiles, describe_error(error))
+            if prepared is None:
+                on_progress("Чтение товаров и цен из 1С…")
+                catalogs = asyncio.run(prepare_upload(settings, keys, get_secret))
+            else:
+                catalogs = prepared
         for key in keys:
             scale = settings.scales[key]
             on_progress(
@@ -114,15 +141,18 @@ def run_scales(
                     capacity = check_scale(scale, get_secret(scale.password_env))
                     message = f"На связи, вместимость — {capacity} ПЛУ."
                 else:
-                    catalog = catalogs[scale.profile]
+                    catalog = catalogs.get(scale.profile, "Ассортимент не подготовлен.")
                     if isinstance(catalog, str):
                         raise ValueError(catalog)
                     result = upload_scale(
-                        scale, get_secret(scale.password_env), catalog
+                        scale, get_secret(scale.password_env), catalog.products
                     )
                     message = (
                         f"Подтверждено {result.confirmed}, записано {result.written}."
                     )
+                    if catalog.skipped:
+                        message += f" Пропущено товаров: {len(catalog.skipped)}."
+                        message += "\n\n" + "\n".join(catalog.skipped)
                 outcome = Outcome(key, scale.name, True, message)
             except (OSError, ValueError, ScaleError) as error:
                 outcome = Outcome(key, scale.name, False, describe_error(error))

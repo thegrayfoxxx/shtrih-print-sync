@@ -1,16 +1,27 @@
 """Единое окно кассира и администратора."""
 
+import asyncio
 import os
 import sqlite3
 import sys
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import UTC, datetime
-from importlib.resources import files
+from pathlib import Path
 from queue import Empty, SimpleQueue
+from typing import Any
 
 from filelock import Timeout
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QCloseEvent, QColor, QFont
+from PySide6.QtGui import (
+    QCloseEvent,
+    QColor,
+    QFont,
+    QIcon,
+    QPainter,
+    QPen,
+    QPixmap,
+)
+from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -22,9 +33,11 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QPlainTextEdit,
     QProgressBar,
+    QProxyStyle,
     QPushButton,
     QSplitter,
     QStackedWidget,
+    QStyle,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -32,11 +45,88 @@ from PySide6.QtWidgets import (
 )
 
 from .admin import SettingsPage
+from .catalog import CatalogResult
 from .config import Scale, Settings, parse_settings
-from .jobs import Action, Outcome, data_dir, describe_error, operation_lock, run_scales
+from .jobs import (
+    Action,
+    Outcome,
+    data_dir,
+    describe_error,
+    operation_lock,
+    prepare_upload,
+    run_scales,
+)
 from .local import History, LocalSettings
 
 TITLE = "Выгрузка в весы ШТРИХ-ПРИНТ"
+
+# Цветовая палитра по кругу Иттен: основной — приглушённая сосна-бирюза,
+# дополняющий — глина/терракота, ошибка — тёплая глина.
+PRIMARY_COLOR = QColor("#457B6D")
+PRIMARY_DARK = QColor("#2E534B")
+ERROR_COLOR = QColor("#A84E44")
+OK_COLOR = QColor("#457B6D")
+RESULT_COLOR = QColor("#6E6053")
+WHITE = QColor("#FFFFFF")
+
+
+class CheckBoxStyle(QProxyStyle):
+    """Рисует чекбокс с видимой галочкой в цвете бренда вместо синего."""
+
+    def drawPrimitive(self, element, option, painter, widget=None):
+        if element != QStyle.PrimitiveElement.PE_IndicatorCheckBox:
+            super().drawPrimitive(element, option, painter, widget)
+            return
+        enabled = bool(option.state & QStyle.StateFlag.State_Enabled)
+        rect = option.rect.adjusted(1, 1, -1, -1)
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if option.state & QStyle.StateFlag.State_On:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(PRIMARY_COLOR)
+            painter.drawRoundedRect(rect, 4, 4)
+            inner = rect.adjusted(4, 4, -4, -4)
+            pen = QPen(WHITE, 2.2)
+            painter.setPen(pen)
+            cx = inner.center()
+            painter.drawLine(inner.left(), cx.y(), cx.x(), inner.bottom())
+            painter.drawLine(cx.x(), inner.bottom(), inner.right(), inner.top())
+        else:
+            frame = PRIMARY_COLOR if enabled else QColor("#A89C8E")
+            pen = QPen(frame, 1.6 if enabled else 1.2)
+            painter.setPen(pen)
+            painter.setBrush(WHITE)
+            painter.drawRoundedRect(rect, 4, 4)
+        painter.restore()
+
+
+def _package_dir() -> Path:
+    """Каталог пакета: в режиме разработки — исходный, в собранном exe — _MEIPASS."""
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            return Path(meipass) / "shtrih_print_sync"
+    return Path(__file__).resolve().parent
+
+
+def app_icon() -> QIcon:
+    """Иконка окна из нарисованной SVG-графики (масштабируется под задачу)."""
+    icon = QIcon()
+    candidates = [
+        _package_dir() / "assets" / "icon.svg",
+    ]
+    for path in candidates:
+        if path.is_file():
+            renderer = QSvgRenderer(str(path))
+            for size in (16, 24, 32, 48, 64, 128, 256):
+                pixmap = QPixmap(size, size)
+                pixmap.fill(Qt.GlobalColor.transparent)
+                painter = QPainter(pixmap)
+                renderer.render(painter)
+                painter.end()
+                icon.addPixmap(pixmap, QIcon.Mode.Normal, QIcon.State.Off)
+            return icon
+    return icon
 
 
 def local_time(value: str) -> str:
@@ -45,6 +135,16 @@ def local_time(value: str) -> str:
 
 def journal_target(key: str, scale: Scale) -> str:
     return f"{key}@{scale.host}:{scale.port}"
+
+
+def first_line(text: str) -> str:
+    lines = text.strip().splitlines()
+    return lines[0] if lines else ""
+
+
+def profile_title(settings: Settings, key: str) -> str:
+    profile = settings.profiles.get(key)
+    return (profile.title if profile is not None else None) or key
 
 
 def label(text: str, role: str = "") -> QLabel:
@@ -89,6 +189,7 @@ def table(columns: list[str], stretch_column: int) -> QTableWidget:
 
 class ExchangePage(QWidget):
     busy_changed = Signal(bool)
+    settings_requested = Signal(str)
 
     def __init__(self, storage: LocalSettings, history: History):
         super().__init__()
@@ -97,37 +198,88 @@ class ExchangePage(QWidget):
         self.executor = ThreadPoolExecutor(max_workers=1)
         self.settings: Settings | None = None
         self.last_success = history.last_successes()
+        self.prepared: dict[str, CatalogResult | str] | None = None
+        self.prepared_keys: list[str] = []
+        self.prepared_results: dict[str, CatalogResult | str] = {}
         self.retry_keys: list[str] = []
         self.active_keys: list[str] = []
         self.rows: dict[str, int] = {}
         self.outcomes: dict[str, Outcome] = {}
+        self.details_text: dict[str, str] = {}
         self.events: SimpleQueue[str | Outcome] = SimpleQueue()
-        self.job: Future[None] | None = None
+        self.job: Future[Any] | None = None
+        self.job_action = ""
         self.action: Action = "sync"
         self.history_failed = False
+        self.loading = False
+        self.updating = False
+        self.setup_section: str | None = None
 
         layout = page_layout(self, "Выгрузка", "Весовые товары из 1С:УНФ → ШТРИХ-ПРИНТ")
         controls = QHBoxLayout()
         controls.setSpacing(8)
-        self.upload_button = button("Выгрузить на все весы", "primaryButton")
-        self.upload_button.clicked.connect(lambda: self.start("sync"))
-        self.retry_button = button("Повторить неудачные", "secondaryButton")
-        self.retry_button.setToolTip("Повторить выгрузку только на весах с ошибками")
-        self.retry_button.clicked.connect(lambda: self.start("sync", retry=True))
+        self.prepare_button = button("Подготовить выгрузку", "secondaryButton")
+        self.prepare_button.setToolTip(
+            "Прочитать товары и цены из 1С. Весы при этом не изменяются."
+        )
+        self.prepare_button.clicked.connect(self.prepare)
+        self.upload_button = button("Выгрузить на выбранные весы", "primaryButton")
+        self.upload_button.setToolTip(
+            "Записать на выбранные весы ровно тот ассортимент, который подготовлен."
+        )
+        self.upload_button.clicked.connect(self.upload)
+        self.retry_button = button("Повторить на весах с ошибками", "secondaryButton")
+        self.retry_button.setToolTip(
+            "Повторить на неудачных весах с тем же подготовленным ассортиментом. "
+            "Для нового чтения из 1С нажмите «Подготовить выгрузку»."
+        )
+        self.retry_button.clicked.connect(self.retry)
         self.check_button = button("Проверить связь", "secondaryButton")
-        self.check_button.clicked.connect(lambda: self.start("check"))
-        for control in (self.upload_button, self.retry_button, self.check_button):
+        self.check_button.clicked.connect(self.check)
+        self.settings_button = button("Перейти в настройки", "primaryButton")
+        self.settings_button.clicked.connect(self.open_settings)
+        for control in (
+            self.prepare_button,
+            self.upload_button,
+            self.retry_button,
+            self.check_button,
+        ):
             controls.addWidget(control)
         controls.addStretch()
+        controls.addWidget(self.settings_button)
+        self.settings_button.hide()
         layout.addLayout(controls)
 
-        self.scales = table(["Весы", "Результат", "Последняя выгрузка"], 1)
-        self.scales.setColumnWidth(0, 170)
-        self.scales.setColumnWidth(2, 155)
+        self.selection_bar = QWidget()
+        selection = QHBoxLayout(self.selection_bar)
+        selection.setContentsMargins(0, 0, 0, 0)
+        selection.setSpacing(8)
+        selection.addWidget(label("Весы для выгрузки", "subtitle"))
+        selection.addStretch()
+        self.select_all_button = button("Отметить все", "secondaryButton")
+        self.select_all_button.clicked.connect(self.select_all)
+        self.clear_selection_button = button("Снять отметки", "secondaryButton")
+        self.clear_selection_button.clicked.connect(self.clear_selection)
+        selection.addWidget(self.select_all_button)
+        selection.addWidget(self.clear_selection_button)
+        layout.addWidget(self.selection_bar)
+
+        self.scales = table(
+            ["", "Весы", "Ассортимент", "Результат", "Последняя выгрузка"], 3
+        )
+        self.scales.horizontalHeader().setMinimumSectionSize(32)
+        self.scales.setColumnWidth(0, 34)
+        self.scales.setColumnWidth(1, 150)
+        self.scales.setColumnWidth(2, 170)
+        self.scales.setColumnWidth(4, 155)
+        self.scales.itemChanged.connect(self.check_changed)
         self.scales.itemSelectionChanged.connect(self.show_details)
         layout.addWidget(self.scales, 1)
 
-        self.details = label("", "detail")
+        self.details = QPlainTextEdit()
+        self.details.setReadOnly(True)
+        self.details.setPlaceholderText("Выберите весы, чтобы увидеть подробности.")
+        self.details.setMaximumHeight(120)
         self.details.hide()
         layout.addWidget(self.details)
         self.status = label("", "status")
@@ -143,72 +295,367 @@ class ExchangePage(QWidget):
         self.reload_settings()
 
     def reload_settings(self) -> None:
-        self.scales.setRowCount(0)
-        self.details.hide()
-        self.rows.clear()
-        self.outcomes.clear()
-        self.retry_keys.clear()
-        self.settings = None
-        if not self.storage.path.exists():
-            self.status.setText(
-                "Первый запуск. Добавьте источник 1С и весы в настройках."
-            )
-        else:
-            try:
-                self.settings = parse_settings(self.storage.read())
-            except (OSError, ValueError) as error:
-                self.status.setText(f"Настройки не загружены: {describe_error(error)}")
+        self.loading = True
+        try:
+            self.scales.setRowCount(0)
+            self.rows.clear()
+            self.outcomes.clear()
+            self.details_text.clear()
+            self.prepared = None
+            self.prepared_keys.clear()
+            self.prepared_results.clear()
+            self.retry_keys.clear()
+            self.active_keys.clear()
+            self.details.hide()
+            self.settings = None
+            if not self.storage.path.exists():
+                self.setup_section = "source"
+                self.status.setText("Начните с подключения к 1С.")
             else:
-                for key, scale in self.settings.scales.items():
-                    row = self.scales.rowCount()
-                    self.rows[key] = row
-                    self.scales.insertRow(row)
-                    last = self.last_success.get(journal_target(key, scale))
-                    for column, text in enumerate(
-                        (
-                            scale.name,
-                            "Готово к работе",
-                            local_time(last) if last else "—",
+                try:
+                    self.settings = parse_settings(self.storage.read())
+                except (OSError, ValueError) as error:
+                    self.setup_section = self._setup_section() or "source"
+                    self.status.setText(
+                        f"Настройки не загружены: {describe_error(error)}"
+                    )
+                else:
+                    self.setup_section = self._setup_section()
+                    for key, scale in self.settings.scales.items():
+                        row = self.scales.rowCount()
+                        self.rows[key] = row
+                        self.scales.insertRow(row)
+                        chosen = QTableWidgetItem()
+                        chosen.setFlags(
+                            Qt.ItemFlag.ItemIsEnabled
+                            | Qt.ItemFlag.ItemIsUserCheckable
+                            | Qt.ItemFlag.ItemIsSelectable
                         )
-                    ):
-                        self.scales.setItem(row, column, QTableWidgetItem(text))
-                self.status.setText(
-                    f"Включено устройств: {len(self.rows)}."
-                    if self.rows
-                    else "Нет включённых весов."
-                )
+                        chosen.setCheckState(
+                            Qt.CheckState.Checked
+                            if len(self.settings.scales) == 1
+                            else Qt.CheckState.Unchecked
+                        )
+                        chosen.setData(Qt.ItemDataRole.UserRole, key)
+                        self.scales.setItem(row, 0, chosen)
+                        self.scales.setItem(row, 1, QTableWidgetItem(scale.name))
+                        self.scales.setItem(
+                            row,
+                            2,
+                            QTableWidgetItem(
+                                profile_title(self.settings, scale.profile)
+                            ),
+                        )
+                        self.set_result(
+                            key,
+                            "Не подготовлено",
+                            detail="Весы ещё не подготовлены.",
+                        )
+                        last = self.last_success.get(journal_target(key, scale))
+                        self.scales.setItem(
+                            row,
+                            4,
+                            QTableWidgetItem(local_time(last) if last else "—"),
+                        )
+                    self._show_ready_status()
+        finally:
+            self.loading = False
         self.update_buttons()
 
-    def update_buttons(self) -> None:
-        ready = self.job is None and bool(self.rows)
-        self.upload_button.setEnabled(ready)
-        self.check_button.setEnabled(ready)
-        self.retry_button.setEnabled(ready and bool(self.retry_keys))
+    def _setup_section(self) -> str | None:
+        try:
+            data = self.storage.read()
+        except (OSError, ValueError):
+            return "source"
+        source = data.get("source")
+        profiles = data.get("profiles")
+        scales = data.get("scales")
+        if not isinstance(source, dict) or not source:
+            return "source"
+        if not isinstance(profiles, dict) or not profiles:
+            return "profiles"
+        if not isinstance(scales, dict) or not scales:
+            return "scales"
+        for entry in scales.values():
+            if isinstance(entry, dict) and entry.get("enabled", True):
+                return None
+        return "scales"
 
-    def start(self, action: Action, *, retry: bool = False) -> None:
+    def _show_ready_status(self) -> None:
+        if self.rows:
+            self.status.setText(
+                f"Включено устройств: {len(self.rows)}. "
+                "Отметьте весы и нажмите «Подготовить выгрузку»."
+            )
+        elif self.setup_section == "profiles":
+            self.status.setText(
+                "Подключение сохранено. Создайте ассортимент для весов."
+            )
+        elif self.setup_section == "scales":
+            self.status.setText(
+                "Нет включённых весов. Добавьте или включите весы в настройках."
+            )
+
+    def selected_keys(self) -> list[str]:
+        return [
+            key
+            for key, row in sorted(self.rows.items(), key=lambda entry: entry[1])
+            if self._checked(row)
+        ]
+
+    def _checked(self, row: int) -> bool:
+        item = self.scales.item(row, 0)
+        return item is not None and item.checkState() == Qt.CheckState.Checked
+
+    def _catalog_for(self, key: str) -> CatalogResult | str | None:
+        if self.settings is None or self.prepared is None:
+            return None
+        return self.prepared.get(self.settings.scales[key].profile)
+
+    def upload_keys(self) -> list[str]:
+        if not self.prepared:
+            return []
+        selected = set(self.selected_keys())
+        return [
+            key
+            for key in self.prepared_keys
+            if key in self.rows
+            and key in selected
+            and isinstance(self._catalog_for(key), CatalogResult)
+        ]
+
+    def _retry_ready(self) -> list[str]:
+        selected = set(self.selected_keys())
+        return [
+            key
+            for key in self.retry_keys
+            if key in selected and isinstance(self._catalog_for(key), CatalogResult)
+        ]
+
+    def update_buttons(self) -> None:
+        busy = self.job is not None
+        selected = self.selected_keys()
+        ready = bool(self.upload_keys())
+        retry = bool(self._retry_ready())
+        role = "secondaryButton" if ready else "primaryButton"
+        if self.prepare_button.objectName() != role:
+            self.prepare_button.setObjectName(role)
+            style = self.prepare_button.style()
+            style.unpolish(self.prepare_button)
+            style.polish(self.prepare_button)
+        self.prepare_button.setVisible(bool(self.rows))
+        self.upload_button.setVisible(ready or (self.job_action == "upload" and busy))
+        self.retry_button.setVisible(bool(self.retry_keys) and not ready)
+        self.check_button.setVisible(bool(self.rows) and not ready)
+        self.scales.setVisible(bool(self.rows))
+        self.selection_bar.setVisible(bool(self.rows))
+        self.select_all_button.setVisible(len(self.rows) > 1)
+        self.clear_selection_button.setVisible(len(self.rows) > 1)
+        self.prepare_button.setEnabled(
+            not busy and self.settings is not None and bool(selected)
+        )
+        self.upload_button.setEnabled(not busy and ready)
+        self.retry_button.setEnabled(not busy and retry)
+        self.check_button.setEnabled(
+            not busy and self.settings is not None and bool(selected)
+        )
+        self.settings_button.setVisible(self.setup_section is not None)
+        if self.setup_section:
+            self.settings_button.setText(
+                {
+                    "source": "Настроить подключение к 1С…",
+                    "profiles": "Создать ассортимент…",
+                    "scales": "Настроить весы…",
+                }[self.setup_section]
+            )
+        self.settings_button.setEnabled(not busy)
+        self.select_all_button.setEnabled(not busy and bool(self.rows))
+        self.clear_selection_button.setEnabled(not busy and bool(self.rows))
+        self._set_checks_enabled(not busy)
+
+    def _set_checks_enabled(self, enabled: bool) -> None:
+        self.updating = True
+        try:
+            for row in range(self.scales.rowCount()):
+                item = self.scales.item(row, 0)
+                if item is None:
+                    continue
+                flags = item.flags()
+                if enabled:
+                    flags |= Qt.ItemFlag.ItemIsUserCheckable
+                else:
+                    flags &= ~Qt.ItemFlag.ItemIsUserCheckable
+                item.setFlags(flags)
+        finally:
+            self.updating = False
+
+    def check_changed(self, item: QTableWidgetItem) -> None:
+        if self.loading or self.updating or item.column() != 0:
+            return
+        if self.prepared_keys:
+            self.invalidate_prepare("Выбор весов изменён. Подготовьте данные заново.")
+        self.update_buttons()
+
+    def select_all(self) -> None:
+        self._set_all_checked(True)
+
+    def clear_selection(self) -> None:
+        self._set_all_checked(False)
+
+    def _set_all_checked(self, checked: bool) -> None:
+        if self.job is not None:
+            return
+        state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+        self.updating = True
+        try:
+            for row in range(self.scales.rowCount()):
+                item = self.scales.item(row, 0)
+                if item is not None:
+                    item.setCheckState(state)
+        finally:
+            self.updating = False
+        if self.prepared_keys:
+            self.invalidate_prepare("Выбор весов изменён. Подготовьте данные заново.")
+        else:
+            self.update_buttons()
+
+    def invalidate_prepare(self, message: str = "") -> None:
+        self.prepared = None
+        self.prepared_keys.clear()
+        self.prepared_results.clear()
+        self.retry_keys.clear()
+        self.outcomes.clear()
+        self.reset_results()
+        if message:
+            self.status.setText(message)
+        self.update_buttons()
+
+    def reset_results(self) -> None:
+        self.details_text.clear()
+        for key in self.rows:
+            self.set_result(key, "Не подготовлено", detail="Весы ещё не подготовлены.")
+        self.scales.clearSelection()
+        self.details.hide()
+
+    def prepare(self) -> None:
         settings = self.settings
         if settings is None or self.job is not None:
             return
-        keys = self.retry_keys.copy() if retry else list(self.rows)
+        keys = self.selected_keys()
         if not keys:
             return
-        if action == "sync":
-            self.retry_keys.clear()
-        self.action = action
+        self.prepared = None
+        self.prepared_keys.clear()
+        self.prepared_results.clear()
+        self.retry_keys.clear()
+        self.outcomes.clear()
+        self.history_failed = False
+        self.reset_results()
+        self.job_action = "prepare"
+        self.action = "sync"
+        self.active_keys = keys
+        for key in keys:
+            self.set_result(
+                key, "Подготовка…", detail="Идёт чтение товаров и цен из 1С."
+            )
+        self.status.setText("Подготовка: чтение товаров и цен из 1С…")
+        self.progress.show()
+        self.job = self.executor.submit(
+            self._prepare, settings, keys, self.storage.get_secret
+        )
+        self.update_buttons()
+        self.busy_changed.emit(True)
+        self.timer.start(80)
+
+    @staticmethod
+    def _prepare(
+        settings: Settings, keys: list[str], get_secret
+    ) -> dict[str, CatalogResult | str]:
+        return asyncio.run(prepare_upload(settings, keys, get_secret))
+
+    def upload(self) -> None:
+        """Выгрузить подготовленный снимок на выбранные весы."""
+        self._start_upload(self.upload_keys())
+
+    def retry(self) -> None:
+        """Повторить на неудачных весах, используя тот же подготовленный снимок.
+
+        Обычная повторная выгрузка на все весы требует нового «Подготовить
+        выгрузку», чтобы не отправить устаревший ассортимент.
+        """
+        self._start_upload(self._retry_ready())
+
+    def _start_upload(self, keys: list[str]) -> None:
+        settings = self.settings
+        if (
+            settings is None
+            or self.job is not None
+            or self.prepared is None
+            or not keys
+        ):
+            return
+        keys = [
+            key
+            for key in keys
+            if key in self.rows and isinstance(self._catalog_for(key), CatalogResult)
+        ]
+        if not keys:
+            return
+        self.job_action = "upload"
+        self.action = "sync"
+        self.active_keys = keys
+        self.retry_keys = [key for key in self.retry_keys if key not in keys]
+        self.history_failed = False
+        self.scales.clearSelection()
+        self.details.hide()
+        for key in keys:
+            self.outcomes.pop(key, None)
+            self.set_result(
+                key,
+                "Ожидание выгрузки",
+                detail="Подготовленный ассортимент будет записан на весы.",
+            )
+        self.status.setText("Выгрузка подготовленного ассортимента…")
+        self.progress.show()
+        self.job = self.executor.submit(
+            run_scales,
+            settings,
+            keys,
+            "sync",
+            self.storage.get_secret,
+            self.events.put,
+            self.events.put,
+            prepared=self.prepared,
+        )
+        self.update_buttons()
+        self.busy_changed.emit(True)
+        self.timer.start(80)
+
+    def check(self) -> None:
+        settings = self.settings
+        if settings is None or self.job is not None:
+            return
+        keys = self.selected_keys()
+        if not keys:
+            return
+        self.job_action = "check"
+        self.action = "check"
         self.active_keys = keys
         self.history_failed = False
         self.scales.clearSelection()
         self.details.hide()
         for key in keys:
             self.outcomes.pop(key, None)
-            self.set_result(key, "Ожидание")
-        self.status.setText("Подготовка…")
+            self.set_result(
+                key, "Ожидание проверки", detail="Проверка связи не меняет весы."
+            )
+        self.status.setText("Проверка связи с весами…")
         self.progress.show()
         self.job = self.executor.submit(
             run_scales,
             settings,
             keys,
-            action,
+            "check",
             self.storage.get_secret,
             self.events.put,
             self.events.put,
@@ -216,6 +663,14 @@ class ExchangePage(QWidget):
         self.update_buttons()
         self.busy_changed.emit(True)
         self.timer.start(80)
+
+    def start(self, action: Action, *, retry: bool = False) -> None:
+        if action == "check":
+            self.check()
+        elif retry:
+            self.retry()
+        else:
+            self.upload()
 
     def collect_results(self) -> None:
         job = self.job
@@ -233,39 +688,182 @@ class ExchangePage(QWidget):
                 self.show_outcome(event)
         if not finished:
             return
+        action = self.job_action
         self.timer.stop()
         self.progress.hide()
         self.job = None
         try:
-            job.result()
+            result = job.result()
         except Timeout:
-            self.mark_unfinished()
-            self.status.setText("Другая выгрузка или проверка весов уже выполняется.")
+            self.fail_job("Другая выгрузка или проверка весов уже выполняется.")
         except Exception:
-            self.mark_unfinished()
-            self.status.setText("Операция прервана. Обратитесь к администратору.")
+            self.fail_job("Операция прервана. Обратитесь к администратору.")
         else:
-            ok = sum(self.outcomes[key].ok for key in self.active_keys)
-            verb = "Выгрузка" if self.action == "sync" else "Проверка связи"
-            journal = " Журнал недоступен." if self.history_failed else ""
-            self.status.setText(
-                f"{verb}: успешно на {ok} из {len(self.active_keys)} устройств.{journal}"
-            )
+            if action == "prepare":
+                self.finish_prepare(result)
+            elif action == "upload":
+                self.finish_upload()
+            else:
+                self.finish_check()
         self.update_buttons()
         self.busy_changed.emit(False)
+
+    def fail_job(self, message: str) -> None:
+        if self.job_action == "prepare":
+            self.prepared = None
+            self.prepared_keys.clear()
+            self.prepared_results.clear()
+            self.retry_keys = []
+            for key in self.active_keys:
+                self.set_result(key, f"Ошибка подготовки · {message}", ERROR_COLOR)
+            self.status.setText(f"Подготовка не выполнена. {message}")
+            return
+        self.mark_unfinished()
+        if self.job_action == "upload":
+            self.prepared_keys.clear()
+            self.status.setText(
+                f"Выгрузка прервана. {message} "
+                "Повторите неудачные весы или подготовьте данные заново."
+            )
+        else:
+            self.status.setText(f"Проверка прервана. {message}")
 
     def mark_unfinished(self) -> None:
         for key in self.active_keys:
             if key not in self.outcomes:
-                self.set_result(key, "Не выполнено", "#a12a26")
+                self.set_result(key, "Не выполнено", ERROR_COLOR)
                 if self.action == "sync":
-                    self.retry_keys.append(key)
+                    self.add_retry(key)
 
-    def set_result(self, key: str, message: str, color: str = "#526176") -> None:
-        item = QTableWidgetItem(message)
-        item.setToolTip(message)
+    def add_retry(self, key: str) -> None:
+        if key not in self.retry_keys:
+            self.retry_keys.append(key)
+
+    def finish_prepare(self, prepared: dict[str, CatalogResult | str]) -> None:
+        settings = self.settings
+        if settings is None:
+            return
+        self.prepared = dict(prepared) if isinstance(prepared, dict) else {}
+        self.prepared_keys = list(self.active_keys)
+        self.prepared_results.clear()
+        ready = 0
+        failed = 0
+        for key in self.prepared_keys:
+            profile = settings.scales[key].profile
+            result = self.prepared.get(profile)
+            if result is None:
+                result = "Ассортимент не подготовлен."
+                self.prepared[profile] = result
+            self.prepared_results[key] = result
+            if isinstance(result, str):
+                failed += 1
+                self.set_result(
+                    key,
+                    f"Ошибка подготовки · {first_line(result)}",
+                    ERROR_COLOR,
+                    detail=result,
+                )
+            else:
+                ready += 1
+                message = f"Подготовлено · {len(result.products)} товаров"
+                if result.skipped:
+                    message += f" · пропущено {len(result.skipped)}"
+                detail = (
+                    f"Ассортимент: {profile_title(settings, profile)}.\n"
+                    f"Подготовлено товаров: {len(result.products)}."
+                )
+                if result.skipped:
+                    detail += (
+                        f"\n\nПропущено товаров: {len(result.skipped)}\n"
+                        + "\n".join(result.skipped)
+                    )
+                self.set_result(key, message, OK_COLOR, detail=detail)
+        if ready:
+            if failed:
+                self.status.setText(
+                    f"Подготовлено для {ready} из {len(self.prepared_keys)} весов. "
+                    "Исправьте ошибки и нажмите «Выгрузить на выбранные весы»."
+                )
+            else:
+                self.status.setText(
+                    f"Подготовлено для {ready} весов. "
+                    "Проверьте данные и нажмите «Выгрузить на выбранные весы»."
+                )
+        else:
+            self.status.setText("Подготовка не удалась. Исправьте ошибки и повторите.")
+        row = self._first_row(self._failed_keys())
+        if row is None:
+            row = self._first_row(self.prepared_keys)
+        if row is not None:
+            self.scales.selectRow(row)
+
+    def _failed_keys(self) -> list[str]:
+        return [
+            key
+            for key in self.prepared_keys
+            if isinstance(self.prepared_results.get(key), str)
+        ]
+
+    def _first_row(self, keys: list[str]) -> int | None:
+        for key in keys:
+            row = self.rows.get(key)
+            if row is not None:
+                return row
+        return None
+
+    def finish_upload(self) -> None:
+        self.mark_unfinished()
+        for key in self.active_keys:
+            if key not in self.outcomes or not self.outcomes[key].ok:
+                self.add_retry(key)
+        ok = sum(
+            1
+            for key in self.active_keys
+            if key in self.outcomes and self.outcomes[key].ok
+        )
+        journal = " Журнал недоступен." if self.history_failed else ""
+        if self.retry_keys:
+            self.status.setText(
+                f"Выгрузка: успешно на {ok} из {len(self.active_keys)} устройств. "
+                "Повторите на отмеченных весах с ошибками "
+                f"или подготовьте новую выгрузку.{journal}"
+            )
+        else:
+            self.status.setText(
+                f"Выгрузка: успешно на {ok} из {len(self.active_keys)} устройств. "
+                f"Для новой выгрузки нажмите «Подготовить выгрузку».{journal}"
+            )
+        self.prepared_keys.clear()
+
+    def finish_check(self) -> None:
+        self.mark_unfinished()
+        ok = sum(
+            1
+            for key in self.active_keys
+            if key in self.outcomes and self.outcomes[key].ok
+        )
+        journal = " Журнал недоступен." if self.history_failed else ""
+        self.status.setText(
+            f"Проверка связи: успешно на {ok} из {len(self.active_keys)} устройств."
+            f"{journal}"
+        )
+
+    def set_result(
+        self,
+        key: str,
+        message: str,
+        color: QColor = RESULT_COLOR,
+        *,
+        detail: str | None = None,
+    ) -> None:
+        row = self.rows.get(key)
+        if row is None:
+            return
+        item = QTableWidgetItem(first_line(message))
+        item.setToolTip(detail or message)
         item.setForeground(QColor(color))
-        self.scales.setItem(self.rows[key], 1, item)
+        self.scales.setItem(row, 3, item)
+        self.details_text[key] = detail if detail is not None else message
 
     def show_outcome(self, outcome: Outcome) -> None:
         assert self.settings is not None
@@ -277,14 +875,21 @@ class ExchangePage(QWidget):
                 now = datetime.now(UTC).isoformat(timespec="seconds")
                 self.last_success[target] = now
                 self.scales.setItem(
-                    self.rows[key], 2, QTableWidgetItem(local_time(now))
+                    self.rows[key], 4, QTableWidgetItem(local_time(now))
                 )
             else:
-                self.retry_keys.append(key)
+                self.add_retry(key)
         if outcome.ok:
-            self.set_result(key, outcome.message, "#167047")
+            self.set_result(
+                key, first_line(outcome.message), OK_COLOR, detail=outcome.message
+            )
         else:
-            self.set_result(key, f"Ошибка · {outcome.message}", "#a12a26")
+            self.set_result(
+                key,
+                f"Ошибка · {first_line(outcome.message)}",
+                ERROR_COLOR,
+                detail=outcome.message,
+            )
             if not self.scales.selectedItems():
                 self.scales.selectRow(self.rows[key])
         self.show_details()
@@ -295,16 +900,16 @@ class ExchangePage(QWidget):
 
     def show_details(self) -> None:
         selected = self.scales.selectedItems()
-        outcome = next(
-            (
-                self.outcomes.get(key)
-                for key, row in self.rows.items()
-                if selected and row == selected[0].row()
-            ),
-            None,
-        )
-        self.details.setText(f"{outcome.name}: {outcome.message}" if outcome else "")
-        self.details.setVisible(outcome is not None)
+        key = None
+        if selected:
+            row = selected[0].row()
+            key = next((key for key, value in self.rows.items() if value == row), None)
+        text = self.details_text.get(key, "") if key is not None else ""
+        self.details.setPlainText(text)
+        self.details.setVisible(bool(text))
+
+    def open_settings(self) -> None:
+        self.settings_requested.emit(self.setup_section or "source")
 
 
 class JournalPage(QWidget):
@@ -319,10 +924,17 @@ class JournalPage(QWidget):
         self.entries.setColumnWidth(3, 92)
         self.entries.itemSelectionChanged.connect(self.show_entry)
         body.addWidget(self.entries)
+        side = QWidget()
+        side_layout = QVBoxLayout(side)
+        side_layout.setContentsMargins(0, 0, 0, 0)
+        side_layout.setSpacing(6)
+        side_layout.addWidget(label("Подробности", "subtitle"))
         self.details = QPlainTextEdit()
         self.details.setReadOnly(True)
-        self.details.setMinimumWidth(140)
-        body.addWidget(self.details)
+        self.details.setPlaceholderText("Выберите операцию, чтобы увидеть подробности.")
+        self.details.setMinimumWidth(220)
+        side_layout.addWidget(self.details, 1)
+        body.addWidget(side)
         body.setStretchFactor(0, 3)
         body.setStretchFactor(1, 2)
         body.setCollapsible(0, False)
@@ -346,13 +958,16 @@ class JournalPage(QWidget):
             entry = QTableWidgetItem(status)
             entry.setData(
                 Qt.ItemDataRole.UserRole,
-                f"{name} · {verb}\n{local_time(date)}\n\n{result}",
+                f"{name}\n{verb} · {local_time(date)}\n\n{result}",
             )
-            entry.setForeground(QColor("#167047" if ok else "#a12a26"))
+            entry.setToolTip(first_line(result))
+            entry.setForeground(QColor(OK_COLOR if ok else ERROR_COLOR))
             self.entries.setItem(row, 3, entry)
         if rows:
             self.entries.selectRow(0)
+            self.show_entry()
         else:
+            self.entries.clearSelection()
             self.details.setPlainText("Операций пока нет.")
 
     def show_entry(self) -> None:
@@ -365,6 +980,7 @@ class OperatorWindow(QMainWindow):
     def __init__(self, storage: LocalSettings, history: History):
         super().__init__()
         self.setWindowTitle(TITLE)
+        self.setWindowIcon(app_icon())
         self.setMinimumSize(780, 460)
         screen = self.screen().availableGeometry()
         self.resize(min(1080, screen.width() - 48), min(680, screen.height() - 48))
@@ -433,6 +1049,7 @@ class OperatorWindow(QMainWindow):
         self.settings.saved.connect(self.exchange.reload_settings)
         self.settings.busy_changed.connect(self.settings_busy_changed)
         self.exchange.busy_changed.connect(self.exchange_busy_changed)
+        self.exchange.settings_requested.connect(self.open_settings_section)
         self.settings_busy = False
         self.discard_confirmed = False
 
@@ -443,10 +1060,15 @@ class OperatorWindow(QMainWindow):
         if self.pages.currentWidget() is self.settings:
             self.settings.leave()
         self.pages.setCurrentIndex(index)
+        self.nav_buttons[index].setChecked(True)
         if index == 1:
             self.journal.reload()
         if index == 2:
             self.settings.open()
+
+    def open_settings_section(self, section: str) -> None:
+        self.navigate(2)
+        self.settings.open_section(section)
 
     def settings_busy_changed(self, busy: bool) -> None:
         self.settings_busy = busy
@@ -483,10 +1105,11 @@ class OperatorWindow(QMainWindow):
 
 def initialize_style(app: QApplication) -> None:
     app.setStyle("Fusion")
+    app.setStyle(CheckBoxStyle())
     app.setFont(QFont("Segoe UI", 10))
-    app.setStyleSheet(
-        files("shtrih_print_sync").joinpath("theme.qss").read_text(encoding="utf-8")
-    )
+    app.setWindowIcon(app_icon())
+    theme = (_package_dir() / "theme.qss").read_text(encoding="utf-8")
+    app.setStyleSheet(theme)
 
 
 def startup_error(app: QApplication, message: str) -> int:

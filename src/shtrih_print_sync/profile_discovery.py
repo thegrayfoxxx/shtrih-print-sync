@@ -7,7 +7,7 @@ from uuid import UUID
 from aiohttp import ClientError
 from python_1c_odata import Infobase, ODataError
 
-from .odata import read_rows
+from .odata import Row, read_rows
 
 type Fields = dict[str, str | None]
 
@@ -60,7 +60,7 @@ ROLE_FIELDS = {
 
 
 @dataclass(frozen=True)
-class PriceKind:
+class NamedReference:
     key: str
     title: str
 
@@ -69,7 +69,7 @@ class PriceKind:
 class PublishedSchema:
     catalogs: dict[str, Fields]
     registers: dict[str, Fields]
-    price_kinds: tuple[PriceKind, ...] = ()
+    price_kinds: tuple[NamedReference, ...] = ()
 
 
 def unambiguous(names: tuple[str, ...], available: Collection[str]) -> str:
@@ -108,25 +108,13 @@ async def discover_schema(infobase: Infobase) -> PublishedSchema:
             "В OData не опубликованы справочники. Проверьте состав публикации и права пользователя."
         )
 
-    kinds: dict[str, PriceKind] = {}
+    kinds: dict[str, NamedReference] = {}
     for entity in kind_sets:
         try:
             rows = await read_rows(infobase, entity, ["Ref_Key", "Description"], None)
         except (ClientError, ODataError, OSError, ValueError):
             continue
-        for row in rows:
-            description, key = row["Description"], row["Ref_Key"]
-            if (
-                not isinstance(description, str)
-                or not description.strip()
-                or not isinstance(key, str)
-            ):
-                continue
-            try:
-                key = str(UUID(key))
-            except ValueError:
-                continue
-            kinds[key] = PriceKind(key, description.strip())
+        kinds.update((ref.key, ref) for ref in named_references(rows))
     return PublishedSchema(
         catalogs,
         registers,
@@ -134,6 +122,19 @@ async def discover_schema(infobase: Infobase) -> PublishedSchema:
             sorted(kinds.values(), key=lambda kind: (kind.title.casefold(), kind.key))
         ),
     )
+
+
+def named_references(rows: list[Row]) -> tuple[NamedReference, ...]:
+    references = []
+    for row in rows:
+        title, key = row["Description"], row["Ref_Key"]
+        if not isinstance(title, str) or not title.strip() or not isinstance(key, str):
+            continue
+        try:
+            references.append(NamedReference(str(UUID(key)), title.strip()))
+        except ValueError:
+            continue
+    return tuple(sorted(references, key=lambda ref: (ref.title.casefold(), ref.key)))
 
 
 def weight_filter(fields: Fields, marker: str, custom: str) -> str:
@@ -146,7 +147,7 @@ def weight_filter(fields: Fields, marker: str, custom: str) -> str:
     parts = [f"{marker} eq true"]
     parts.extend(
         f"{field} eq false"
-        for field in ("IsFolder", "DeletionMark")
+        for field in ("IsFolder", "DeletionMark", "Недействителен")
         if fields.get(field) in BOOLEAN
     )
     return " and ".join(parts)

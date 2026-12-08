@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
@@ -24,23 +25,24 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .catalog import Product
-from .config import ScaleTransport, load_profile, load_source, section
+from .catalog import CatalogResult
+from .config import ScaleTransport, load_profile, load_source, parse_settings, section
 from .jobs import (
     SOURCE_ERRORS,
     SecretReader,
     describe_error,
+    list_products,
     open_source,
     preview_catalog,
 )
 from .local import LocalSettings
 from .profile_discovery import PublishedSchema, discover_schema
 from .profile_wizard import (
+    CatalogPreview,
     DraftProfile,
     ProfileWizard,
-    fill_product_table,
-    product_table,
 )
+from .scale import ScaleError, check_scale
 
 PROFILE_FIELDS = (
     ("entity", "Набор весовых товаров"),
@@ -48,12 +50,17 @@ PROFILE_FIELDS = (
     ("plu", "Поле номера ПЛУ"),
     ("code", "Поле кода для этикетки"),
     ("name", "Поле наименования"),
+    ("long_names", "Длинные названия (shorten — разрешить сокращение)"),
     ("price", "Поле цены за кг (если в товаре)"),
-    ("product_key", "Ключ товара (если цены отдельно)"),
+    ("product_key", "Ключ товара (для отдельных регистров)"),
+    ("code_source", "Коды из регистра SKU (unf_sku)"),
+    ("exchange_rule", "Ключ правила УНФ (старые профили)"),
     ("prices_entity", "Отдельный набор актуальных цен"),
     ("prices_product_key", "Ключ товара в наборе цен"),
     ("prices_value", "Поле цены в наборе цен"),
     ("prices_filter", "Отбор цен OData (необязательно)"),
+    ("prices_period", "Поле периода (для выбора последней цены)"),
+    ("prices_missing_kg_price", "Нет цены за кг (skip — пропустить товар)"),
 )
 SCALE_FIELDS = (
     ("name", "Название на экране кассира"),
@@ -79,6 +86,8 @@ class SettingsPage(QWidget):
         )
         self._job: Future[Any] | None = None
         self._show_result: Callable[[Any], None] | None = None
+        self._job_error: QLabel | None = None
+        self._on_failure: Callable[[], None] | None = None
         self._timer = QTimer(self)
         self._timer.setInterval(100)
         self._timer.timeout.connect(self._poll)
@@ -88,10 +97,11 @@ class SettingsPage(QWidget):
         self._pending: dict[str, str] = {}
         self._loaded = False
         self._unlocked = False
-        self._dirty = False
         self._running = False
+        self._source_form_checked = False
         self._edited_forms: set[str] = set()
         self._editing_profile: str | None = None
+        self._wizard_profile: str | None = None
         self._editing_scale: str | None = None
         self._build()
         self._lock()
@@ -99,7 +109,16 @@ class SettingsPage(QWidget):
     @property
     def dirty(self) -> bool:
         """Есть ли несохранённые изменения настроек (пароль сюда не входит)."""
-        return self._dirty or bool(self._edited_forms) or not self._wizard.isHidden()
+        return bool(self._edited_forms) or not self._wizard.isHidden()
+
+    def open_section(self, section: str) -> None:
+        self._tabs.setCurrentIndex(
+            {
+                "source": self._source_tab,
+                "profiles": self._profiles_tab,
+                "scales": self._scales_tab,
+            }[section]
+        )
 
     def open(self) -> None:
         """Вызывается при входе на страницу; при необходимости снова просит пароль."""
@@ -118,9 +137,7 @@ class SettingsPage(QWidget):
 
         title = QLabel("Настройки выгрузки")
         title.setObjectName("pageTitle")
-        subtitle = QLabel(
-            "Источник 1С, профили товаров и весы. Настройки сохраняются локально."
-        )
+        subtitle = QLabel("Подключение к 1С, ассортимент и весы.")
         subtitle.setObjectName("subtitle")
         subtitle.setWordWrap(True)
         layout.addWidget(title)
@@ -140,8 +157,8 @@ class SettingsPage(QWidget):
         editor.setSpacing(12)
         self._tabs = QTabWidget()
         for title, panel in (
-            ("Источник 1С", self._build_source_panel()),
-            ("Профили товаров", self._build_profiles_panel()),
+            ("Подключение к 1С", self._build_source_panel()),
+            ("Ассортимент", self._build_profiles_panel()),
             ("Весы", self._build_scales_panel()),
             ("Доступ", self._build_password_panel()),
         ):
@@ -156,25 +173,21 @@ class SettingsPage(QWidget):
             scroll.setFrameShape(QFrame.Shape.NoFrame)
             scroll.setWidget(content)
             index = self._tabs.addTab(scroll, title)
-            if title == "Источник 1С":
+            if title == "Подключение к 1С":
                 self._source_tab = index
-            elif title == "Профили товаров":
+            elif title == "Ассортимент":
                 self._profiles_tab = index
                 self._profiles_scroll = scroll
+            elif title == "Весы":
+                self._scales_tab = index
         editor.addWidget(self._tabs, 1)
         self._operation_error = self._error_label()
         editor.addWidget(self._operation_error)
-        self._save_error = self._error_label()
-        editor.addWidget(self._save_error)
         footer = QHBoxLayout()
         self._status = QLabel()
         self._status.setTextFormat(Qt.TextFormat.PlainText)
         self._status.setWordWrap(True)
         footer.addWidget(self._status, 1)
-        self._save_button = QPushButton("Сохранить")
-        self._save_button.setObjectName("primaryButton")
-        self._save_button.clicked.connect(self._save)
-        footer.addWidget(self._save_button)
         footer.addWidget(self._wizard.navigation)
         self._wizard.navigation.hide()
         self._tabs.currentChanged.connect(self._sync_wizard_controls)
@@ -222,17 +235,21 @@ class SettingsPage(QWidget):
         return panel
 
     def _build_source_panel(self) -> QFrame:
-        panel, layout = self._panel("Источник 1С")
+        panel, layout = self._panel("Подключение к 1С")
         row = QHBoxLayout()
         self._source_label = QLabel()
         self._source_label.setTextFormat(Qt.TextFormat.PlainText)
         self._source_label.setWordWrap(True)
         row.addWidget(self._source_label, 1)
-        self._source_button = QPushButton("Настроить 1С…")
-        self._source_button.setObjectName("secondaryButton")
+        self._source_button = QPushButton("Подключить 1С…")
+        self._source_button.setObjectName("primaryButton")
         self._source_button.clicked.connect(self._open_source_form)
         row.addWidget(self._source_button)
         layout.addLayout(row)
+        self._connection_result = QLabel("Подключение ещё не проверялось.")
+        self._connection_result.setWordWrap(True)
+        self._connection_result.setObjectName("subtitle")
+        layout.addWidget(self._connection_result)
 
         self._source_form = QWidget()
         form = self._form(self._source_form)
@@ -241,22 +258,23 @@ class SettingsPage(QWidget):
         self._source_password = QLineEdit()
         self._source_password.setEchoMode(QLineEdit.EchoMode.Password)
         for field in (self._source_url, self._source_user, self._source_password):
-            field.textChanged.connect(lambda _text: self._mark_form_edited("source"))
+            field.textChanged.connect(self._source_edited)
         form.addRow("HTTPS-адрес приложения УНФ", self._source_url)
         form.addRow("Логин (пусто — оставить прежний)", self._source_user)
         form.addRow("Пароль (пусто — оставить прежний)", self._source_password)
         form.addRow(
-            self._form_buttons("Применить", self._save_source, self._cancel_source)
+            self._form_buttons(
+                "Сохранить подключение", self._save_source, self._cancel_source
+            )
         )
         self._source_error = self._error_label()
         layout.addWidget(self._source_form)
         layout.addWidget(self._source_error)
         self._source_form.hide()
 
-        self._connect_button = QPushButton("Подключить УНФ")
-        self._connect_button.setObjectName("primaryButton")
-        self._connect_button.clicked.connect(self._start_wizard)
-        layout.addWidget(self._connect_button)
+        self._source_check = QPushButton("Проверить подключение")
+        self._source_check.clicked.connect(self._check_source)
+        layout.addWidget(self._source_check)
 
         advanced_button = QPushButton("Расширенные настройки")
         advanced_button.setCheckable(True)
@@ -285,13 +303,18 @@ class SettingsPage(QWidget):
         return panel
 
     def _build_profiles_panel(self) -> QFrame:
-        panel, outer = self._panel("Профили товаров")
+        panel, outer = self._panel("Ассортимент")
         self._profile_standard = QWidget()
         layout = QVBoxLayout(self._profile_standard)
         layout.setContentsMargins(0, 0, 0, 0)
         outer.addWidget(self._profile_standard)
+        self._profile_hint = QLabel()
+        self._profile_hint.setWordWrap(True)
+        self._profile_hint.setObjectName("subtitle")
+        layout.addWidget(self._profile_hint)
         self._wizard = ProfileWizard()
         self._wizard.preview_requested.connect(self._review_wizard)
+        self._wizard.products_requested.connect(self._read_product_choices)
         self._wizard.profile_confirmed.connect(self._confirm_wizard)
         self._wizard.cancelled.connect(self._cancel_wizard)
         outer.addWidget(self._wizard)
@@ -301,10 +324,14 @@ class SettingsPage(QWidget):
         self._profile_list.setMinimumHeight(110)
         row.addWidget(self._profile_list, 1)
         side = QVBoxLayout()
-        self._profile_wizard_button = QPushButton("Подключить УНФ")
+        self._profile_wizard_button = QPushButton("Создать ассортимент…")
         self._profile_wizard_button.setObjectName("primaryButton")
-        self._profile_wizard_button.clicked.connect(self._start_wizard)
+        self._profile_wizard_button.clicked.connect(lambda: self._start_wizard())
         side.addWidget(self._profile_wizard_button)
+        self._profile_edit_button = QPushButton("Изменить ассортимент…")
+        self._profile_edit_button.clicked.connect(self._edit_profile)
+        side.addWidget(self._profile_edit_button)
+        self._profile_list.itemSelectionChanged.connect(self._update_actions_enabled)
         advanced_button = QPushButton("Расширенные настройки")
         advanced_button.setCheckable(True)
         side.addWidget(advanced_button)
@@ -317,9 +344,8 @@ class SettingsPage(QWidget):
         add = QPushButton("Добавить вручную…")
         add.setObjectName("secondaryButton")
         add.clicked.connect(lambda: self._open_profile_form(None))
-        edit = QPushButton("Изменить…")
-        edit.setObjectName("secondaryButton")
-        edit.clicked.connect(self._edit_profile)
+        edit = QPushButton("Изменить поля вручную…")
+        edit.clicked.connect(self._edit_profile_fields)
         remove = QPushButton("Убрать")
         remove.setObjectName("dangerButton")
         remove.clicked.connect(self._remove_profile)
@@ -343,7 +369,9 @@ class SettingsPage(QWidget):
         for field in (self._profile_id, *self._profile_edits.values()):
             field.textChanged.connect(lambda _text: self._mark_form_edited("profile"))
         form.addRow(
-            self._form_buttons("Применить", self._save_profile, self._cancel_profile)
+            self._form_buttons(
+                "Сохранить ассортимент", self._save_profile, self._cancel_profile
+            )
         )
         self._profile_error = self._error_label()
         layout.addWidget(self._profile_form)
@@ -352,34 +380,43 @@ class SettingsPage(QWidget):
 
         preview_row = QHBoxLayout()
         preview_row.addStretch(1)
-        self._preview_button = QPushButton("Проверить товары из 1С")
+        self._preview_button = QPushButton("Посмотреть товары")
         self._preview_button.setObjectName("secondaryButton")
         self._preview_button.clicked.connect(self._read_preview)
         preview_row.addWidget(self._preview_button)
         layout.addLayout(preview_row)
-        self._preview_box = product_table()
+        self._preview_box = CatalogPreview()
         self._preview_box.hide()
         layout.addWidget(self._preview_box)
+        self._profile_list.itemSelectionChanged.connect(self._preview_box.hide)
         return panel
 
     def _build_scales_panel(self) -> QFrame:
         panel, layout = self._panel("Весы")
+        self._scale_hint = QLabel()
+        self._scale_hint.setWordWrap(True)
+        self._scale_hint.setObjectName("subtitle")
+        layout.addWidget(self._scale_hint)
         row = QHBoxLayout()
         self._scale_list = QListWidget()
         self._scale_list.setMinimumHeight(110)
+        self._scale_list.itemSelectionChanged.connect(self._update_actions_enabled)
         row.addWidget(self._scale_list, 1)
         side = QVBoxLayout()
-        add = QPushButton("Добавить…")
-        add.setObjectName("secondaryButton")
-        add.clicked.connect(lambda: self._open_scale_form(None))
+        self._scale_add = QPushButton("Добавить весы…")
+        self._scale_add.setObjectName("primaryButton")
+        self._scale_add.clicked.connect(lambda: self._open_scale_form(None))
         edit = QPushButton("Изменить…")
         edit.setObjectName("secondaryButton")
         edit.clicked.connect(self._edit_scale)
         remove = QPushButton("Убрать")
         remove.setObjectName("dangerButton")
         remove.clicked.connect(self._remove_scale)
-        side.addWidget(add)
+        side.addWidget(self._scale_add)
         side.addWidget(edit)
+        self._scale_check = QPushButton("Проверить связь")
+        self._scale_check.clicked.connect(self._check_selected_scale)
+        side.addWidget(self._scale_check)
         side.addWidget(remove)
         side.addStretch(1)
         row.addLayout(side)
@@ -387,9 +424,6 @@ class SettingsPage(QWidget):
 
         self._scale_form = QWidget()
         form = self._form(self._scale_form)
-        self._scale_id_label = QLabel("Идентификатор весов")
-        self._scale_id = QLineEdit()
-        form.addRow(self._scale_id_label, self._scale_id)
         self._scale_transport = QComboBox()
         for transport, name in SCALE_TRANSPORT_NAMES.items():
             self._scale_transport.addItem(name, transport)
@@ -400,14 +434,13 @@ class SettingsPage(QWidget):
             form.addRow(label, edit_field)
             self._scale_edits[key] = edit_field
         self._scale_profile = QComboBox()
-        form.addRow("Профиль товаров", self._scale_profile)
+        form.addRow("Ассортимент", self._scale_profile)
         self._scale_enabled = QComboBox()
         self._scale_enabled.addItems(["Да", "Нет"])
         form.addRow("Включить в выгрузку", self._scale_enabled)
         self._scale_password = QLineEdit()
         self._scale_password.setEchoMode(QLineEdit.EchoMode.Password)
         for field in (
-            self._scale_id,
             self._scale_password,
             *self._scale_edits.values(),
         ):
@@ -423,7 +456,7 @@ class SettingsPage(QWidget):
         )
         form.addRow("Пароль (пусто — оставить прежний)", self._scale_password)
         form.addRow(
-            self._form_buttons("Применить", self._save_scale, self._cancel_scale)
+            self._form_buttons("Сохранить весы", self._save_scale, self._cancel_scale)
         )
         self._scale_error = self._error_label()
         layout.addWidget(self._scale_form)
@@ -608,17 +641,16 @@ class SettingsPage(QWidget):
         self._profiles = profiles
         self._scales = scales
         self._pending.clear()
-        self._dirty = False
         self._loaded = True
         self._reset_forms()
         self._refresh()
         self._status.setText("")
-        self._set_error(self._save_error, "")
         return None
 
     def _reset_forms(self) -> None:
         self._wizard.invalidate()
         self._wizard.hide()
+        self._wizard_profile = None
         self._profile_standard.show()
         self._source_form.hide()
         self._source_password.clear()
@@ -636,7 +668,6 @@ class SettingsPage(QWidget):
         self._metadata_entity.clear()
         self._metadata_box.clear()
         self._metadata_box.hide()
-        self._preview_box.setRowCount(0)
         self._preview_box.hide()
         self._edited_forms.clear()
         self._set_error(self._operation_error, "")
@@ -646,9 +677,15 @@ class SettingsPage(QWidget):
         if not self._source_form.isHidden():
             self._source_url.setFocus()
             return
+        if self._form_open():
+            self._set_error(
+                self._source_error, "Сначала сохраните или закройте открытую форму."
+            )
+            return
         self._source_url.setText(str(self._source.get("url", "")))
         self._source_user.clear()
         self._source_password.clear()
+        self._source_form_checked = False
         self._edited_forms.discard("source")
         self._set_error(self._source_error, "")
         self._source_form.show()
@@ -658,6 +695,10 @@ class SettingsPage(QWidget):
     def _cancel_source(self) -> None:
         self._source_password.clear()
         self._source_form.hide()
+        self._source_form_checked = False
+        self._connection_result.setText(
+            "Проверить сохранённое подключение можно на этой странице."
+        )
         self._edited_forms.discard("source")
         self._set_error(self._source_error, "")
         self._update_actions_enabled()
@@ -674,33 +715,80 @@ class SettingsPage(QWidget):
         self._pending[key] = value
         return key
 
-    def _save_source(self) -> None:
+    def _source_edited(self) -> None:
+        self._mark_form_edited("source")
+        self._source_form_checked = False
+        self._connection_result.setText("Введённые данные ещё не проверены.")
+
+    def _source_candidate(self) -> dict[str, Any]:
+        return {
+            "url": self._source_url.text().strip(),
+            "username_env": self._secret_ref(
+                self._source_user.text().strip(), self._source.get("username_env")
+            ),
+            "password_env": self._secret_ref(
+                self._source_password.text(), self._source.get("password_env")
+            ),
+        }
+
+    def _check_source(self) -> None:
         before = self._pending.copy()
+        editing = not self._source_form.isHidden()
         try:
-            candidate: dict[str, Any] = {
-                "url": self._source_url.text(),
-                "username_env": self._secret_ref(
-                    self._source_user.text().strip(), self._source.get("username_env")
-                ),
-                "password_env": self._secret_ref(
-                    self._source_password.text(), self._source.get("password_env")
-                ),
-            }
-            load_source(candidate)
+            source = load_source(self._source_candidate() if editing else self._source)
+            get_secret = self._snapshot_secrets()
         except ValueError as error:
-            self._pending = before
             self._set_error(self._source_error, str(error))
             return
-        self._source = candidate
+        finally:
+            self._pending = before
+        self._source_form_checked = False
+
+        async def read() -> None:
+            async with open_source(source, get_secret) as client:
+                await client.entity_sets()
+
+        def checked(_: None) -> None:
+            self._source_form_checked = editing
+            self._connection_result.setText(
+                "1С отвечает. Сохраните подключение."
+                if editing
+                else "1С отвечает. OData доступен."
+            )
+            self._status.clear()
+
+        self._connection_result.setText("Проверяем доступ к 1С…")
+        self._start_read(
+            "Проверка подключения…",
+            lambda: asyncio.run(read()),
+            checked,
+            error_label=self._source_error,
+            on_failure=lambda: self._connection_result.setText(
+                "Проверка подключения не пройдена."
+            ),
+        )
+
+    def _save_source(self) -> None:
+        before = self._pending.copy()
+        checked = self._source_form_checked
+        try:
+            self._persist(source=self._source_candidate())
+        except (OSError, ValueError) as error:
+            self._pending = before
+            self._set_error(self._source_error, describe_error(error))
+            return
         if not self._wizard.isHidden():
             self._cancel_wizard()
         self._source_password.clear()
         self._source_form.hide()
         self._edited_forms.discard("source")
         self._set_error(self._source_error, "")
-        self._update_actions_enabled()
-        self._touch()
-        self._refresh()
+        self._connection_result.setText(
+            "1С отвечает. OData доступен."
+            if checked
+            else "Сохранённое подключение ещё не проверено."
+        )
+        self._saved("Подключение сохранено.")
 
     def _open_profile_form(self, key: str | None) -> None:
         if not self._profile_form.isHidden():
@@ -712,8 +800,13 @@ class SettingsPage(QWidget):
             else:
                 self._set_error(
                     self._profile_error,
-                    "Сначала примените или отмените текущую форму.",
+                    "Сначала сохраните или закройте текущую форму.",
                 )
+            return
+        if self._form_open():
+            self._set_error(
+                self._profile_error, "Сначала сохраните или закройте открытую форму."
+            )
             return
         try:
             values = (
@@ -753,38 +846,44 @@ class SettingsPage(QWidget):
         raw = {field: edit.text() for field, edit in self._profile_edits.items()}
         try:
             name = key or self._new_id(self._profile_id.text(), self._profiles)
-            candidate: dict[str, Any] = {
-                field: value
-                for field, value in raw.items()
-                if value.strip() and not field.startswith("prices_")
-            }
-            prices: dict[str, Any] = {
-                field.removeprefix("prices_"): value
-                for field, value in raw.items()
-                if value.strip() and field.startswith("prices_")
-            }
+            candidate = dict(section(self._profiles.get(name, {}), "Ассортимент"))
+            prices = dict(section(candidate.pop("prices", {}), "Цены"))
+            for field, value in raw.items():
+                target = prices if field.startswith("prices_") else candidate
+                field = field.removeprefix("prices_")
+                if value.strip():
+                    target[field] = value.strip()
+                else:
+                    target.pop(field, None)
             if prices:
                 candidate["prices"] = prices
-            load_profile(candidate)
-        except ValueError as error:
-            self._set_error(self._profile_error, str(error))
+            self._persist(profiles={**self._profiles, name: candidate})
+        except (OSError, ValueError) as error:
+            self._set_error(self._profile_error, describe_error(error))
             return
-        self._profiles[name] = candidate
         self._profile_form.hide()
         self._editing_profile = None
         self._edited_forms.discard("profile")
         self._set_error(self._profile_error, "")
-        self._update_actions_enabled()
-        self._touch()
-        self._refresh()
+        self._saved("Ассортимент сохранён.")
         self._select_key(self._profile_list, name)
 
     def _edit_profile(self) -> None:
         key = self._selected_key(self._profile_list)
         if key is not None:
+            self._start_wizard(key)
+
+    def _edit_profile_fields(self) -> None:
+        key = self._selected_key(self._profile_list)
+        if key is not None:
             self._open_profile_form(key)
 
     def _remove_profile(self) -> None:
+        if self._form_open():
+            self._set_error(
+                self._profile_error, "Сначала сохраните или закройте открытую форму."
+            )
+            return
         key = self._selected_key(self._profile_list)
         if key is None:
             return
@@ -795,30 +894,44 @@ class SettingsPage(QWidget):
                 assigned = True
                 break
         if assigned:
-            self._set_error(self._profile_error, "Этот профиль назначен весам.")
+            self._set_error(self._profile_error, "Этот ассортимент назначен весам.")
             return
-        del self._profiles[key]
+        if not self._confirm_removal("Убрать выбранный ассортимент из программы?"):
+            return
+        try:
+            self._persist(
+                profiles={
+                    name: profile
+                    for name, profile in self._profiles.items()
+                    if name != key
+                }
+            )
+        except (OSError, ValueError) as error:
+            self._set_error(self._profile_error, describe_error(error))
+            return
         if self._editing_profile == key:
             self._profile_form.hide()
             self._editing_profile = None
             self._edited_forms.discard("profile")
         self._set_error(self._profile_error, "")
-        self._update_actions_enabled()
-        self._touch()
-        self._refresh()
+        self._saved("Ассортимент убран.")
 
     def _open_scale_form(self, key: str | None) -> None:
         if not self._profiles:
-            self._set_error(self._scale_error, "Сначала добавьте профиль товаров.")
+            self._set_error(self._scale_error, "Сначала создайте ассортимент.")
+            return
+        if self._form_open() and self._scale_form.isHidden():
+            self._set_error(
+                self._scale_error, "Сначала сохраните или закройте открытую форму."
+            )
             return
         if not self._scale_form.isHidden():
             if key == self._editing_scale:
-                target = self._scale_id if key is None else self._scale_edits["name"]
-                target.setFocus()
+                self._scale_edits["name"].setFocus()
             else:
                 self._set_error(
                     self._scale_error,
-                    "Сначала примените или отмените текущую форму.",
+                    "Сначала сохраните или закройте текущую форму.",
                 )
             return
         try:
@@ -830,34 +943,30 @@ class SettingsPage(QWidget):
             "port": 1111,
             "local_port": 0,
             "transport": ScaleTransport.UDP.value,
-            "profile": next(iter(self._profiles)),
+            "profile": next(iter(self._profiles)) if len(self._profiles) == 1 else "",
             **old,
         }
         values["enabled"] = "Да" if old.get("enabled", True) else "Нет"
         self._editing_scale = key
-        is_new = key is None
-        self._scale_id_label.setVisible(is_new)
-        self._scale_id.setVisible(is_new)
-        self._scale_id.clear()
         self._scale_transport.setCurrentIndex(
             self._scale_transport.findData(values["transport"])
         )
         for field, edit in self._scale_edits.items():
             edit.setText(str(values.get(field, "")))
         self._scale_profile.clear()
-        self._scale_profile.addItems(list(self._profiles))
-        profile = str(values.get("profile", ""))
-        if profile and profile not in self._profiles:
-            self._scale_profile.addItem(profile)
-        self._scale_profile.setCurrentText(profile)
+        self._scale_profile.addItem("Выберите ассортимент", "")
+        for profile in self._profiles:
+            self._scale_profile.addItem(self._profile_title(profile), profile)
+        self._scale_profile.setCurrentIndex(
+            max(0, self._scale_profile.findData(values["profile"]))
+        )
         self._scale_enabled.setCurrentText(str(values["enabled"]))
         self._scale_password.clear()
         self._edited_forms.discard("scale")
         self._set_error(self._scale_error, "")
         self._scale_form.show()
         self._update_actions_enabled()
-        target = self._scale_id if is_new else self._scale_edits["name"]
-        target.setFocus()
+        self._scale_edits["name"].setFocus()
 
     def _cancel_scale(self) -> None:
         self._scale_form.hide()
@@ -875,15 +984,16 @@ class SettingsPage(QWidget):
             self._set_error(self._scale_error, str(error))
             return
         raw = {field: edit.text() for field, edit in self._scale_edits.items()}
-        raw["profile"] = self._scale_profile.currentText()
+        raw["profile"] = self._scale_profile.currentData()
         raw["enabled"] = self._scale_enabled.currentText()
+        before = self._pending.copy()
         try:
             transport = self._scale_transport.currentData()
             if transport not in SCALE_TRANSPORT_NAMES:
                 raise ValueError("Выберите способ связи.")
             if raw["profile"] not in self._profiles:
-                raise ValueError("Сначала добавьте профиль товаров.")
-            name = key or self._new_id(self._scale_id.text(), self._scales)
+                raise ValueError("Выберите ассортимент.")
+            name = key or f"scale_{uuid4().hex}"
             password = self._scale_password.text()
             if password and (
                 len(password) > 4 or not password.isascii() or not password.isdecimal()
@@ -892,23 +1002,23 @@ class SettingsPage(QWidget):
                     "Пароль весов должен содержать от одной до четырёх цифр."
                 )
             entry: dict[str, Any] = {
+                **old,
                 **raw,
                 "transport": transport,
                 "enabled": raw["enabled"] == "Да",
                 "password_env": self._secret_ref(password, old.get("password_env")),
             }
-            self._scales[name] = entry
-        except ValueError as error:
-            self._set_error(self._scale_error, str(error))
+            self._persist(scales={**self._scales, name: entry})
+        except (OSError, ValueError) as error:
+            self._pending = before
+            self._set_error(self._scale_error, describe_error(error))
             return
         self._scale_form.hide()
         self._editing_scale = None
         self._scale_password.clear()
         self._edited_forms.discard("scale")
         self._set_error(self._scale_error, "")
-        self._update_actions_enabled()
-        self._touch()
-        self._refresh()
+        self._saved("Весы сохранены.")
         self._select_key(self._scale_list, name)
 
     def _edit_scale(self) -> None:
@@ -917,18 +1027,65 @@ class SettingsPage(QWidget):
             self._open_scale_form(key)
 
     def _remove_scale(self) -> None:
+        if self._form_open():
+            self._set_error(
+                self._scale_error, "Сначала сохраните или закройте открытую форму."
+            )
+            return
         key = self._selected_key(self._scale_list)
         if key is None:
             return
-        del self._scales[key]
+        if not self._confirm_removal("Убрать выбранные весы из программы?"):
+            return
+        try:
+            self._persist(
+                scales={
+                    name: scale for name, scale in self._scales.items() if name != key
+                }
+            )
+        except (OSError, ValueError) as error:
+            self._set_error(self._scale_error, describe_error(error))
+            return
         if self._editing_scale == key:
             self._scale_form.hide()
             self._editing_scale = None
             self._edited_forms.discard("scale")
         self._set_error(self._scale_error, "")
-        self._update_actions_enabled()
-        self._touch()
-        self._refresh()
+        self._saved("Весы убраны.")
+
+    def _confirm_removal(self, text: str) -> bool:
+        yes, no = QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No
+        return (
+            QMessageBox.question(self, "Подтвердите удаление", text, yes | no, no)
+            == yes
+        )
+
+    def _check_selected_scale(self) -> None:
+        key = self._selected_key(self._scale_list)
+        if key is None:
+            return
+        try:
+            entry = section(self._scales[key], key)
+            settings = parse_settings(
+                {
+                    "source": self._source,
+                    "profiles": self._profiles,
+                    "scales": {key: {**entry, "enabled": True}},
+                }
+            )
+            scale = settings.scales[key]
+            get_secret = self._snapshot_secrets()
+        except (KeyError, ValueError) as error:
+            self._set_error(self._scale_error, describe_error(error))
+            return
+        self._start_read(
+            "Проверка связи с весами…",
+            lambda: check_scale(scale, get_secret(scale.password_env)),
+            lambda capacity: self._status.setText(
+                f"{scale.name}: на связи, вместимость — {capacity} ПЛУ."
+            ),
+            error_label=self._scale_error,
+        )
 
     @staticmethod
     def _new_id(value: str, entries: dict[str, Any]) -> str:
@@ -939,10 +1096,6 @@ class SettingsPage(QWidget):
                 "он не должен начинаться с цифры."
             )
         return key
-
-    def _touch(self) -> None:
-        self._dirty = True
-        self._status.setText("Есть несохранённые изменения.")
 
     def _mark_form_edited(self, form: str) -> None:
         self._edited_forms.add(form)
@@ -958,13 +1111,26 @@ class SettingsPage(QWidget):
     def _update_actions_enabled(self) -> None:
         form_open = self._form_open()
         enabled = self._unlocked and not self._running and not form_open
-        self._preview_button.setEnabled(enabled)
-        self._metadata_button.setEnabled(enabled)
-        self._connect_button.setEnabled(enabled)
-        self._profile_wizard_button.setEnabled(enabled)
-        self._save_button.setEnabled(enabled)
-        self._save_button.setToolTip(
-            "Сначала примените или отмените открытые формы." if form_open else ""
+        has_source = bool(self._source.get("url"))
+        has_profile = self._selected_key(self._profile_list) is not None
+        self._preview_button.setEnabled(enabled and has_source and has_profile)
+        self._metadata_button.setEnabled(enabled and has_source)
+        self._profile_wizard_button.setEnabled(enabled and has_source)
+        self._profile_wizard_button.setToolTip(
+            "" if has_source else "Сначала сохраните подключение к 1С."
+        )
+        self._profile_edit_button.setEnabled(enabled and has_source and has_profile)
+        self._source_button.setVisible(self._source_form.isHidden())
+        self._profile_wizard_button.setVisible(self._profile_form.isHidden())
+        self._scale_add.setVisible(self._scale_form.isHidden())
+        self._scale_add.setEnabled(enabled and bool(self._profiles))
+        self._scale_check.setEnabled(
+            enabled and self._selected_key(self._scale_list) is not None
+        )
+        self._source_check.setEnabled(
+            self._unlocked
+            and not self._running
+            and (has_source or not self._source_form.isHidden())
         )
         self._sync_wizard_controls()
 
@@ -975,18 +1141,37 @@ class SettingsPage(QWidget):
         )
         self._wizard.navigation.setVisible(in_wizard)
         self._wizard.navigation.setEnabled(not self._running)
-        self._save_button.setVisible(not in_wizard)
 
     def _refresh(self) -> None:
+        has_source = bool(self._source.get("url"))
         self._source_label.setText(
-            f"Источник: {self._source.get('url', 'не настроен')}"
+            f"Адрес: {self._source['url']}"
+            if has_source
+            else "Подключение не настроено."
+        )
+        self._source_button.setText(
+            "Изменить подключение…" if has_source else "Подключить 1С…"
+        )
+        self._profile_hint.setText(
+            "Сначала сохраните подключение на вкладке «Подключение к 1С»."
+            if not has_source
+            else "Создайте первый ассортимент, чтобы назначить его весам."
+            if not self._profiles
+            else "Выберите ассортимент, чтобы посмотреть товары или изменить отбор."
+        )
+        self._scale_hint.setText(
+            "Сначала создайте ассортимент на соседней вкладке."
+            if not self._profiles
+            else "Добавьте весы и выберите, какой ассортимент на них выгружать."
+            if not self._scales
+            else "Выберите весы, чтобы проверить связь или изменить настройки."
         )
         profile_key = self._selected_key(self._profile_list)
         scale_key = self._selected_key(self._scale_list)
 
         self._profile_list.clear()
         for key in self._profiles:
-            item = QListWidgetItem(key)
+            item = QListWidgetItem(self._profile_title(key))
             item.setData(Qt.ItemDataRole.UserRole, key)
             self._profile_list.addItem(item)
 
@@ -997,7 +1182,8 @@ class SettingsPage(QWidget):
             state = "" if scale.get("enabled", True) else " (отключены)"
             transport = str(scale.get("transport", ScaleTransport.UDP))
             mode = SCALE_TRANSPORT_NAMES.get(transport, "способ связи не выбран")
-            item = QListWidgetItem(f"{name} · {mode}{state}")
+            profile = self._profile_title(str(scale.get("profile", "")))
+            item = QListWidgetItem(f"{name} · {profile} · {mode}{state}")
             item.setData(Qt.ItemDataRole.UserRole, key)
             self._scale_list.addItem(item)
 
@@ -1005,6 +1191,11 @@ class SettingsPage(QWidget):
             self._select_key(self._profile_list, profile_key)
         if scale_key is not None:
             self._select_key(self._scale_list, scale_key)
+        self._update_actions_enabled()
+
+    def _profile_title(self, key: str) -> str:
+        profile = self._profiles.get(key)
+        return str(profile.get("title") or key) if isinstance(profile, dict) else key
 
     @staticmethod
     def _selected_key(listing: QListWidget) -> str | None:
@@ -1030,12 +1221,12 @@ class SettingsPage(QWidget):
 
         return get_secret
 
-    def _start_wizard(self) -> None:
+    def _start_wizard(self, key: str | None = None) -> None:
         if not self._source.get("url"):
             self._tabs.setCurrentIndex(self._source_tab)
             self._open_source_form()
             self._status.setText(
-                "Введите адрес УНФ и учётные данные, затем нажмите «Применить»."
+                "Введите адрес 1С и учётные данные, затем сохраните подключение."
             )
             return
         try:
@@ -1050,28 +1241,62 @@ class SettingsPage(QWidget):
                 return await discover_schema(infobase)
 
         self._start_read(
-            "Подключение к УНФ…", lambda: asyncio.run(read()), self._show_wizard
+            "Чтение полей товаров и цен…",
+            lambda: asyncio.run(read()),
+            lambda schema: self._show_wizard(schema, key),
         )
 
-    def _show_wizard(self, schema: PublishedSchema) -> None:
-        name = "retail"
+    def _show_wizard(self, schema: PublishedSchema, key: str | None) -> None:
+        self._wizard_profile = key
+        name = "Весовые товары"
+        used_names = {self._profile_title(profile) for profile in self._profiles}
         suffix = 2
-        while name in self._profiles:
-            name = f"retail_{suffix}"
+        while name in used_names:
+            name = f"Весовые товары {suffix}"
             suffix += 1
-        self._wizard.begin(schema, name)
+        if key is not None:
+            self._wizard.begin(
+                schema,
+                self._profile_title(key),
+                existing=section(self._profiles[key], "Ассортимент"),
+            )
+        else:
+            self._wizard.begin(schema, name)
         self._profile_standard.hide()
         self._wizard.show()
         self._tabs.setCurrentIndex(self._profiles_tab)
         self._profiles_scroll.verticalScrollBar().setValue(0)
-        self._status.setText("Источник 1С отвечает. Проверьте поля и вид цены.")
+        self._status.clear()
         self._update_actions_enabled()
+
+    def _read_product_choices(self) -> None:
+        self._set_error(self._operation_error, "")
+        try:
+            entity, name, odata_filter = self._wizard.product_query()
+            source = load_source(self._source)
+        except ValueError as error:
+            self._set_error(self._operation_error, str(error))
+            return
+        get_secret = self._snapshot_secrets()
+
+        def loaded(rows: list[tuple[str, str]]) -> None:
+            self._wizard.show_products(rows)
+            self._status.setText(f"Доступно товаров для выбора: {len(rows)}.")
+
+        self._start_read(
+            "Чтение списка товаров…",
+            lambda: asyncio.run(
+                list_products(source, entity, name, odata_filter, get_secret)
+            ),
+            loaded,
+        )
 
     def _review_wizard(self) -> None:
         self._wizard.invalidate()
         try:
             draft = self._wizard.proposal()
-            self._new_id(draft[0], self._profiles)
+            if not draft[0].strip():
+                raise ValueError("Введите название ассортимента.")
             source = load_source(self._source)
             profile = load_profile(draft[1])
         except ValueError as error:
@@ -1084,9 +1309,9 @@ class SettingsPage(QWidget):
             lambda products: self._show_wizard_review(draft, products),
         )
 
-    def _show_wizard_review(self, draft: DraftProfile, products: list[Product]) -> None:
-        self._wizard.show_review(draft, products)
-        self._status.setText("Сверьте ПЛУ, код для этикетки и цену за кг.")
+    def _show_wizard_review(self, draft: DraftProfile, catalog: CatalogResult) -> None:
+        self._wizard.show_review(draft, catalog)
+        self._status.clear()
         QTimer.singleShot(0, self._scroll_to_review)
 
     def _scroll_to_review(self) -> None:
@@ -1097,27 +1322,32 @@ class SettingsPage(QWidget):
         reviewed = self._wizard.reviewed
         if reviewed is None or not self._wizard.agreed.isChecked():
             return
-        key, profile = reviewed
+        title, profile = reviewed
+        key = self._wizard_profile or f"assortment_{uuid4().hex}"
         try:
-            self._new_id(key, self._profiles)
-        except ValueError as error:
+            if any(
+                key != other
+                and self._profile_title(other).casefold() == title.strip().casefold()
+                for other in self._profiles
+            ):
+                raise ValueError("Ассортимент с таким названием уже есть.")
+            self._persist(
+                profiles={**self._profiles, key: {**profile, "title": title.strip()}}
+            )
+        except (OSError, ValueError) as error:
             self._set_error(self._operation_error, str(error))
             return
-        self._profiles[key] = profile
         self._cancel_wizard()
-        self._touch()
-        self._refresh()
+        self._saved("Ассортимент сохранён. Его можно назначить на вкладке «Весы».")
         self._select_key(self._profile_list, key)
-        self._status.setText(
-            "Профиль добавлен. Назначьте его весам и нажмите «Сохранить»."
-        )
 
     def _cancel_wizard(self) -> None:
         self._wizard.invalidate()
         self._wizard.hide()
+        self._wizard_profile = None
         self._profile_standard.show()
         self._set_error(self._operation_error, "")
-        self._status.setText("Есть несохранённые изменения." if self.dirty else "")
+        self._status.clear()
         self._update_actions_enabled()
 
     def _read_metadata(self) -> None:
@@ -1172,19 +1402,29 @@ class SettingsPage(QWidget):
             self._show_preview,
         )
 
-    def _show_preview(self, products: list[Product]) -> None:
-        self._status.setText(fill_product_table(self._preview_box, products))
+    def _show_preview(self, catalog: CatalogResult) -> None:
+        self._preview_box.show_catalog(catalog)
+        self._preview_box.show()
+        self._status.clear()
 
     def _start_read(
         self,
         status: str,
         operation: Callable[[], Any],
         show: Callable[[Any], None],
+        *,
+        error_label: QLabel | None = None,
+        on_failure: Callable[[], None] | None = None,
     ) -> None:
         if self._running:
             return
         self._status.setText(status)
         self._set_error(self._operation_error, "")
+        self._job_error = (
+            error_label if error_label is not None else self._operation_error
+        )
+        self._set_error(self._job_error, "")
+        self._on_failure = on_failure
         self._show_result = show
         self._set_running(True)
         try:
@@ -1192,7 +1432,7 @@ class SettingsPage(QWidget):
         except RuntimeError as error:
             self._show_result = None
             self._set_running(False)
-            self._set_error(self._operation_error, describe_error(error))
+            self._show_read_error(describe_error(error))
             return
         self._timer.start()
 
@@ -1207,15 +1447,26 @@ class SettingsPage(QWidget):
         self._show_result = None
         try:
             result = job.result()
-        except SOURCE_ERRORS as error:
-            self._status.setText("Проверка не пройдена.")
-            self._set_error(self._operation_error, describe_error(error))
+        except (*SOURCE_ERRORS, ScaleError) as error:
+            self._show_read_error(describe_error(error))
         except Exception:
-            self._status.setText("Проверка не пройдена.")
-            self._set_error(self._operation_error, "Не удалось выполнить проверку 1С.")
+            self._show_read_error("Не удалось выполнить проверку.")
         else:
+            self._job_error = None
+            self._on_failure = None
             if show is not None:
                 show(result)
+
+    def _show_read_error(self, message: str) -> None:
+        self._status.setText("Проверка не пройдена.")
+        self._set_error(
+            self._job_error if self._job_error is not None else self._operation_error,
+            message,
+        )
+        if self._on_failure is not None:
+            self._on_failure()
+        self._job_error = None
+        self._on_failure = None
 
     def _set_running(self, running: bool) -> None:
         if self._running == running:
@@ -1225,26 +1476,24 @@ class SettingsPage(QWidget):
         self._update_actions_enabled()
         self.busy_changed.emit(running)
 
-    def _save(self) -> None:
-        if self._running or not self._unlocked or self._form_open():
-            return
-        try:
-            self.storage.save(
-                {
-                    "source": self._source,
-                    "profiles": self._profiles,
-                    "scales": self._scales,
-                },
-                self._pending,
-            )
-        except (OSError, ValueError) as error:
-            self._set_error(self._save_error, describe_error(error))
-            return
+    def _persist(self, **changes: dict[str, Any]) -> None:
+        data = {
+            "source": self._source,
+            "profiles": self._profiles,
+            "scales": self._scales,
+        }
+        data.update(changes)
+        self.storage.save(data, self._pending)
+        self._source, self._profiles, self._scales = (
+            data["source"],
+            data["profiles"],
+            data["scales"],
+        )
         self._pending.clear()
-        self._dirty = False
-        self._edited_forms.clear()
-        self._set_error(self._save_error, "")
-        self._status.setText("Сохранено.")
+
+    def _saved(self, message: str) -> None:
+        self._refresh()
+        self._status.setText(message)
         self.saved.emit()
 
     def _change_password(self) -> None:

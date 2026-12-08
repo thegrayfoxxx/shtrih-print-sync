@@ -8,6 +8,7 @@ from enum import StrEnum
 from ipaddress import IPv4Address
 from pathlib import Path
 from urllib.parse import urlsplit
+from uuid import UUID
 
 from .catalog import bounded_integer
 
@@ -26,18 +27,25 @@ class Prices:
     product_key: str
     value: str
     filter: str | None
+    period: str | None = None
+    skip_without_kg_price: bool = False
 
 
 @dataclass(frozen=True)
 class Profile:
     entity: str
     filter: str
-    plu: str
-    code: str
+    plu: str | None
+    code: str | None
     name: str
     price: str | None
     product_key: str | None
     prices: Prices | None
+    exchange_rule: str | None = None
+    shorten_names: bool = False
+    sku_as_plu: bool = False
+    selected_products: tuple[str, ...] | None = None
+    title: str | None = None
 
 
 class ScaleTransport(StrEnum):
@@ -125,28 +133,75 @@ def load_profile(table: Mapping[str, object]) -> Profile:
     prices = None
     price = None
     product_key = None
+    exchange_rule = None
+    selected_products = None
+    if "selected_products" in table:
+        selection = table["selected_products"]
+        if not isinstance(selection, list) or not selection:
+            raise ValueError("Отметьте хотя бы один товар.")
+        if any(not isinstance(key, str) for key in selection):
+            raise ValueError("В выборе товаров найден неверный идентификатор.")
+        try:
+            selected_products = tuple(
+                dict.fromkeys(str(UUID(key)) for key in selection)
+            )
+        except ValueError:
+            raise ValueError(
+                "В выборе товаров найден неверный идентификатор."
+            ) from None
+    sku_as_plu = "code_source" in table
+    if sku_as_plu and required(table, "code_source") != "unf_sku":
+        raise ValueError("Для настройки «code_source» допустимо значение unf_sku.")
+    if sku_as_plu and "exchange_rule" in table:
+        raise ValueError("Выберите один источник ПЛУ: SKU или правило УНФ.")
+    if sku_as_plu or "exchange_rule" in table:
+        if "plu" in table or "code" in table:
+            raise ValueError("Выберите поля карточки или регистры УНФ для ПЛУ и кода.")
+        product_key = identifier(table, "product_key")
+    shorten_names = "long_names" in table
+    if shorten_names and required(table, "long_names") != "shorten":
+        raise ValueError("Для настройки «long_names» допустимо значение shorten.")
+    if "exchange_rule" in table:
+        try:
+            exchange_rule = str(UUID(required(table, "exchange_rule")))
+        except ValueError:
+            raise ValueError(
+                "Укажите идентификатор правила обмена УНФ (UUID)."
+            ) from None
     if "prices" in table:
         if "price" in table:
             raise ValueError("Выберите поле цены в товаре или отдельный источник цен.")
         data = section(table["prices"], "prices")
         product_key = identifier(table, "product_key")
+        skip = "missing_kg_price" in data
+        if skip and required(data, "missing_kg_price") != "skip":
+            raise ValueError(
+                "Для настройки «missing_kg_price» допустимо значение skip."
+            )
         prices = Prices(
             identifier(data, "entity"),
             identifier(data, "product_key"),
             identifier(data, "value"),
             required(data, "filter") if "filter" in data else None,
+            identifier(data, "period") if "period" in data else None,
+            skip,
         )
     else:
         price = identifier(table, "price")
     return Profile(
         identifier(table, "entity"),
         required(table, "filter"),
-        identifier(table, "plu"),
-        identifier(table, "code"),
+        None if exchange_rule or sku_as_plu else identifier(table, "plu"),
+        None if exchange_rule or sku_as_plu else identifier(table, "code"),
         identifier(table, "name"),
         price,
         product_key,
         prices,
+        exchange_rule,
+        shorten_names,
+        sku_as_plu,
+        selected_products,
+        required(table, "title") if "title" in table else None,
     )
 
 

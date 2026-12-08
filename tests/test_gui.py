@@ -8,9 +8,11 @@ from types import SimpleNamespace
 from urllib.parse import parse_qs, unquote, urlsplit
 
 import pytest
+from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
+from shtrih_print_sync.catalog import CatalogResult, Product
 from shtrih_print_sync.config import ScaleTransport, Settings, parse_settings
 from shtrih_print_sync.gui import OperatorWindow, initialize_style
 from shtrih_print_sync.jobs import Action, Outcome, SecretReader
@@ -36,7 +38,10 @@ def wait_for(predicate: Callable[[], bool]) -> None:
 def test_retry_selects_only_failed_scales(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qt: QApplication
 ) -> None:
-    monkeypatch.setattr("shtrih_print_sync.local.WinVaultKeyring", object)
+    monkeypatch.setattr(
+        "shtrih_print_sync.local.WinVaultKeyring",
+        lambda: SimpleNamespace(get_password=lambda *_: "test-secret"),
+    )
     storage = LocalSettings(tmp_path)
     storage.set_admin_password("test-password")
     settings_data = {
@@ -74,6 +79,12 @@ def test_retry_selects_only_failed_scales(
     assert parsed.scales["back"].transport is ScaleTransport.DRIVER
     write_json(storage.path, settings_data)
     runs: list[list[str]] = []
+    preparations: list[list[str]] = []
+    prepared = {"retail": CatalogResult([Product(4, 1234, "Яблоки", 12990)], [])}
+
+    async def prepare(settings, keys, get_secret):
+        preparations.append(keys.copy())
+        return prepared
 
     def exchange(
         settings: Settings,
@@ -82,13 +93,19 @@ def test_retry_selects_only_failed_scales(
         get_secret: SecretReader,
         on_progress: Callable[[str], None],
         on_result: Callable[[Outcome], None],
+        *,
+        prepared: dict[str, CatalogResult | str] | None = None,
     ) -> None:
+        assert prepared is not None
+        assert prepared["retail"] is catalog
         runs.append(keys.copy())
         on_progress("Выгрузка")
         for key in keys:
             ok = key == "front" or len(runs) > 1
             on_result(Outcome(key, settings.scales[key].name, ok, "Тест"))
 
+    catalog = prepared["retail"]
+    monkeypatch.setattr("shtrih_print_sync.gui.prepare_upload", prepare)
     monkeypatch.setattr("shtrih_print_sync.gui.run_scales", exchange)
     history = History(tmp_path / "test.sqlite3")
     window = OperatorWindow(storage, history)
@@ -96,16 +113,39 @@ def test_retry_selects_only_failed_scales(
     window.show()
 
     try:
+        for row in range(app.scales.rowCount()):
+            target = app.scales.item(row, 0)
+            assert target is not None
+            target.setCheckState(Qt.CheckState.Checked)
+        assert not app.upload_button.isEnabled()
+        app.prepare_button.click()
+        wait_for(lambda: app.job is None)
+        assert runs == []
+        assert app.upload_button.isEnabled()
+        back = app.scales.item(app.rows["back"], 0)
+        assert back is not None
+        back.setCheckState(Qt.CheckState.Unchecked)
+        assert not app.upload_button.isEnabled()
+        app.prepare_button.click()
+        wait_for(lambda: app.job is None)
+        assert preparations[-1] == ["front"]
+        back.setCheckState(Qt.CheckState.Checked)
+        app.prepare_button.click()
+        wait_for(lambda: app.job is None)
+        assert set(preparations[-1]) == {"front", "back"}
         app.upload_button.click()
         assert not app.upload_button.isEnabled()
         wait_for(lambda: app.job is None)
-        assert runs == [["front", "back"]]
+        assert len(runs) == 1 and set(runs[0]) == {"front", "back"}
         assert app.retry_button.isEnabled()
-        failed = app.scales.item(1, 1)
+        failed = app.scales.item(app.rows["back"], 3)
         assert failed is not None and failed.text() == "Ошибка · Тест"
+        back.setCheckState(Qt.CheckState.Unchecked)
+        assert not app.retry_button.isEnabled()
+        back.setCheckState(Qt.CheckState.Checked)
         app.retry_button.click()
         wait_for(lambda: app.job is None)
-        assert runs == [["front", "back"], ["back"]]
+        assert len(runs) == 2 and runs[1] == ["back"]
         assert not app.retry_button.isEnabled()
         assert len(history.last_successes()) == 2
         assert len(history.recent()) == 3
@@ -133,6 +173,10 @@ def test_retry_selects_only_failed_scales(
         page._scale_transport.setCurrentIndex(page._scale_transport.findData("driver"))
         page._save_scale()
         assert page._scales["front"]["transport"] == "driver"
+        assert (
+            parse_settings(storage.read()).scales["front"].transport
+            is ScaleTransport.DRIVER
+        )
         page._tabs.setCurrentIndex(0)
         page._source_button.click()
         page._source_url.setText("https://example.com/a/sbm/new")
@@ -167,6 +211,8 @@ def test_unf_wizard_previews_selected_price_before_saving(
     kinds = "Catalog_ВидыЦен"
     retail = "00000000-0000-0000-0000-000000000001"
     product = "00000000-0000-0000-0000-000000000002"
+    other = "00000000-0000-0000-0000-000000000003"
+    weight_filter = "Весовой eq true and DeletionMark eq false"
     fields = {
         goods: {
             "Ref_Key": "Guid",
@@ -203,7 +249,13 @@ def test_unf_wizard_previews_selected_price_before_saving(
                 "Description": "Яблоки",
                 "ПЛУ": 4,
                 "КодДляЭтикетки": 1234,
-            }
+            },
+            {
+                "Ref_Key": other,
+                "Description": "Груши",
+                "ПЛУ": 5,
+                "КодДляЭтикетки": 1235,
+            },
         ],
         kinds: [{"Ref_Key": retail, "Description": "Розничная"}],
         register: [
@@ -229,15 +281,20 @@ def test_unf_wizard_previews_selected_price_before_saving(
                 ]:
                     self.send_error(400)
                     return
-                if entity == goods and query.get("$filter") != [
-                    "Весовой eq true and DeletionMark eq false"
-                ]:
-                    self.send_error(400)
-                    return
+                data_rows = rows[entity]
+                if entity == goods:
+                    filters = query.get("$filter")
+                    if filters == [
+                        f"({weight_filter}) and (Ref_Key eq guid'{product}')"
+                    ]:
+                        data_rows = data_rows[:1]
+                    elif filters != [weight_filter]:
+                        self.send_error(400)
+                        return
                 body = (
-                    str(len(rows[entity]))
+                    str(len(data_rows))
                     if resource == "$count"
-                    else json.dumps({"value": rows[entity]})
+                    else json.dumps({"value": data_rows})
                 )
             data = body.encode()
             self.send_response(200)
@@ -260,17 +317,27 @@ def test_unf_wizard_previews_selected_price_before_saving(
         worker = Thread(target=server.serve_forever)
         worker.start()
         try:
-            window.nav_buttons[2].click()
+            assert window.exchange.setup_section == "source"
+            window.exchange.settings_button.click()
             page = window.settings
             page._auth_password.setText("test-password")
             page._auth_confirm.setText("test-password")
             page._auth_button.click()
-            page._connect_button.click()
+            page._source_button.click()
             page._source_url.setText(f"http://127.0.0.1:{server.server_port}/demo")
             page._source_user.setText("reader")
             page._source_password.setText("test-secret")
+            page._source_check.click()
+            wait_for(lambda: not window.settings_busy)
+            assert page._tabs.currentIndex() == page._source_tab
+            assert page._wizard.isHidden()
+            assert not storage.path.exists()
+            assert "1С отвечает" in page._connection_result.text()
             page._save_source()
-            page._connect_button.click()
+            assert storage.read()["profiles"] == {}
+            assert window.exchange.setup_section == "profiles"
+            page.open_section("profiles")
+            page._profile_wizard_button.click()
             wait_for(lambda: not window.settings_busy)
             wizard = page._wizard
             assert wizard.isVisible()
@@ -278,6 +345,25 @@ def test_unf_wizard_previews_selected_price_before_saving(
             assert wizard.register.currentData() == register
             assert wizard.price_kind.itemText(1) == "Розничная"
             wizard.price_kind.setCurrentIndex(1)
+            assert not wizard.skip_without_kg_price.isChecked()
+            wizard.skip_without_kg_price.setChecked(True)
+            wizard.next.click()
+            wait_for(lambda: not window.settings_busy)
+            assert wizard.preview.skipped.count() == 1
+            assert "Груши" in wizard.preview.skipped.item(0).text()
+            wizard.back.click()
+            wizard.assortment_mode.setCurrentIndex(1)
+            wizard.load_products.click()
+            wait_for(lambda: not window.settings_busy)
+            assert wizard.product_list.count() == 2
+            wizard.product_search.setText("ябл")
+            assert wizard.product_list.count() == 1
+            item = wizard.product_list.item(0)
+            assert item is not None
+            item.setCheckState(Qt.CheckState.Checked)
+            wizard.product_search.setText("груш")
+            assert wizard.product_list.count() == 1
+            wizard.product_search.clear()
             assert wizard.next.isVisible()
             wizard.next.click()
             wait_for(lambda: not window.settings_busy)
@@ -285,7 +371,7 @@ def test_unf_wizard_previews_selected_price_before_saving(
             assert name is not None and name.text() == "Яблоки"
             assert wizard.back.isVisible() and not wizard.mapping.isVisible()
             assert not wizard.confirm.isEnabled()
-            assert not storage.path.exists()
+            assert storage.read()["profiles"] == {}
             wizard.agreed.setChecked(True)
             assert wizard.confirm.isEnabled()
             wizard.back.click()
@@ -295,12 +381,28 @@ def test_unf_wizard_previews_selected_price_before_saving(
             wait_for(lambda: not window.settings_busy)
             wizard.agreed.setChecked(True)
             wizard.confirm.click()
-            assert not storage.path.exists()
-            page._save_button.click()
-            saved = parse_settings(storage.read()).profiles["retail_new"]
+            [(key, saved)] = parse_settings(storage.read()).profiles.items()
+            assert window.exchange.setup_section == "scales"
+            assert saved.title == "retail_new"
+            assert saved.selected_products == (product,)
             assert (
                 saved.prices is not None
                 and saved.prices.filter == expected_price_filter
+                and saved.prices.skip_without_kg_price
+            )
+            page._profile_edit_button.click()
+            wait_for(lambda: not window.settings_busy)
+            assert wizard.isVisible()
+            title, edited = wizard.proposal()
+            assert title == "retail_new"
+            assert edited["selected_products"] == [product]
+            wizard.profile_name.setText("Фрукты для кассы")
+            wizard.next.click()
+            wait_for(lambda: not window.settings_busy)
+            wizard.agreed.setChecked(True)
+            wizard.confirm.click()
+            assert (
+                parse_settings(storage.read()).profiles[key].title == "Фрукты для кассы"
             )
             assert "test-secret" not in storage.path.read_text(encoding="utf-8")
             assert [

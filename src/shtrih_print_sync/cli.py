@@ -51,12 +51,16 @@ def run(args: argparse.Namespace) -> int:
         if profile is None:
             raise ValueError(f"Профиль «{args.target}» не найден.")
 
-        products = asyncio.run(preview_catalog(settings.source, profile, secret))
+        catalog = asyncio.run(preview_catalog(settings.source, profile, secret))
         print("ПЛУ\tКод\tЦена за кг\tНазвание")
-        for item in products:
+        for item in catalog.products:
             rubles, kopecks = divmod(item.price_kopecks, 100)
             print(f"{item.plu}\t{item.code}\t{rubles}.{kopecks:02d}\t{item.name}")
-        print(f"Всего: {len(products)}")
+        print(f"Всего: {len(catalog.products)}")
+        if catalog.skipped:
+            print(f"Пропущено товаров: {len(catalog.skipped)}", file=sys.stderr)
+            for item in catalog.skipped:
+                print(item, file=sys.stderr)
         return 0
 
     failed = False

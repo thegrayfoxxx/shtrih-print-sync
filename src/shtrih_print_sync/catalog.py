@@ -3,6 +3,9 @@
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 
+LABEL_LINE_LENGTH = 28
+LABEL_NAME_LENGTH = 2 * LABEL_LINE_LENGTH
+
 
 @dataclass(frozen=True)
 class Product:
@@ -10,6 +13,19 @@ class Product:
     code: int
     name: str
     price_kopecks: int
+
+
+@dataclass(frozen=True)
+class CatalogResult:
+    products: list[Product]
+    skipped: list[str]
+
+    def skip_summary(self) -> str:
+        if not self.skipped:
+            return ""
+        examples = "; ".join(self.skipped[:3])
+        more = "…" if len(self.skipped) > 3 else ""
+        return f"Пропущено товаров: {len(self.skipped)} — {examples}{more}."
 
 
 def bounded_integer(
@@ -45,14 +61,15 @@ def label_lines(product: Product) -> tuple[str, str]:
         raise ValueError(
             f"ПЛУ {product.plu}: название содержит символы вне Windows-1251."
         ) from None
-    if not name.isprintable() or len(name) > 56:
+    if not name.isprintable() or len(name) > LABEL_NAME_LENGTH:
         raise ValueError(
             f"ПЛУ {product.plu}: название должно помещаться в две строки по 28 символов."
         )
-    first, second = name[:28].strip(), name[28:].strip()
-    if second and name[27] != " " and name[28] != " ":
+    width = LABEL_LINE_LENGTH
+    first, second = name[:width].strip(), name[width:].strip()
+    if second and name[width - 1] != " " and name[width] != " ":
         head, separator, word = first.rpartition(" ")
-        if separator and len(word) + len(second) <= 28:
+        if separator and len(word) + len(second) <= width:
             first, second = head, word + second
     return first, second
 
