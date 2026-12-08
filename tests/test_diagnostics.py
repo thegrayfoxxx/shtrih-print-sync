@@ -1,5 +1,6 @@
 import sqlite3
-from contextlib import closing, nullcontext
+from contextlib import closing, contextmanager, nullcontext
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -12,7 +13,7 @@ from shtrih_print_sdk import (
 
 from shtrih_print_sync import diagnostics, scale
 from shtrih_print_sync.catalog import Product
-from shtrih_print_sync.config import Scale
+from shtrih_print_sync.config import Scale, ScaleTransport
 from shtrih_print_sync.diagnostics import Trace, set_verbose
 from shtrih_print_sync.jobs import Outcome
 from shtrih_print_sync.local import History
@@ -122,3 +123,65 @@ def test_history_keeps_legacy_rows_and_stores_reports_separately(tmp_path):
     assert history.recent()[0][-1] == "Итог"
     assert history.recent_detailed()[0][-1] == "Отчёт"
     assert "key" in history.last_successes()
+
+
+@pytest.mark.parametrize(
+    ("transport", "timeouts", "expected_sessions"),
+    [
+        (ScaleTransport.UDP, 1, 2),
+        (ScaleTransport.UDP, 2, 2),
+        (ScaleTransport.DRIVER, 1, 1),
+    ],
+)
+def test_preflight_timeout_reopens_udp_once_before_any_write(
+    tmp_path, monkeypatch, transport, timeouts, expected_sessions
+):
+    events = []
+    opened = 0
+
+    def lookup(_code):
+        events.append("lookup")
+        if opened <= timeouts:
+            raise ResponseTimeoutError()
+        return 124
+
+    def upload(_records):
+        events.append("write")
+        return SimpleNamespace(
+            entries=(CatalogEntryResult(124, CatalogEntryStatus.VERIFIED),)
+        )
+
+    @contextmanager
+    def open_scale(*_args):
+        nonlocal opened
+        opened += 1
+        events.append("open")
+        try:
+            yield SimpleNamespace(
+                read_plu_capacity=lambda: 200,
+                read_status=lambda: SimpleNamespace(decimal_places=2),
+                read_extended_plu=lambda plu: ExtendedPlu(
+                    number=plu, item_code=501, name="Товар", price_minor=8000
+                ),
+                find_plu_by_item_code=lookup,
+                upload_catalog=upload,
+            )
+        finally:
+            events.append("close")
+
+    monkeypatch.setattr(scale, "open_scale", open_scale)
+    device = replace(DEVICE, transport=transport)
+    trace = Trace("Выгрузка", tmp_path, transport=transport.value)
+    products = [Product(124, 501, "Товар", 12900)]
+    if timeouts < expected_sessions:
+        with trace:
+            assert (
+                scale.upload_scale(device, "1234", products, trace=trace).written == 1
+            )
+        assert events == ["open", "lookup", "close", "open", "lookup", "write", "close"]
+    else:
+        with pytest.raises(scale.ScaleError, match="ПЛУ 124.*Поиск по коду"), trace:
+            scale.upload_scale(device, "1234", products, trace=trace)
+        assert "write" not in events
+    assert opened == expected_sessions
+    assert ("новом UDP-сеансе" in trace.report) == (transport is ScaleTransport.UDP)
