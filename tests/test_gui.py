@@ -1,6 +1,7 @@
 import json
 import time
 from collections.abc import Callable, Iterator
+from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
@@ -82,7 +83,7 @@ def test_retry_selects_only_failed_scales(
     preparations: list[list[str]] = []
     prepared = {"retail": CatalogResult([Product(4, 1234, "Яблоки", 12990)], [])}
 
-    async def prepare(settings, keys, get_secret):
+    async def prepare(settings, keys, get_secret, *, trace):
         preparations.append(keys.copy())
         return prepared
 
@@ -95,6 +96,7 @@ def test_retry_selects_only_failed_scales(
         on_result: Callable[[Outcome], None],
         *,
         prepared: dict[str, CatalogResult | str] | None = None,
+        diagnostics_directory: Path | None = None,
     ) -> None:
         assert prepared is not None
         assert prepared["retail"] is catalog
@@ -102,11 +104,25 @@ def test_retry_selects_only_failed_scales(
         on_progress("Выгрузка")
         for key in keys:
             ok = key == "front" or len(runs) > 1
-            on_result(Outcome(key, settings.scales[key].name, ok, "Тест"))
+            on_result(
+                Outcome(
+                    key, settings.scales[key].name, ok, "Тест", "Отчёт без секретов"
+                )
+            )
 
     catalog = prepared["retail"]
     monkeypatch.setattr("shtrih_print_sync.gui.prepare_upload", prepare)
     monkeypatch.setattr("shtrih_print_sync.gui.run_scales", exchange)
+    monkeypatch.setattr(
+        "shtrih_print_sync.admin.operation_lock", lambda _name: nullcontext()
+    )
+
+    def diagnose(scale, password, plu, *, trace):
+        assert plu == 42 and scale.transport == ScaleTransport.DRIVER
+        trace.note("Чтение проверено.")
+        return "ПЛУ 42 прочитан."
+
+    monkeypatch.setattr("shtrih_print_sync.admin.diagnose_scale", diagnose)
     history = History(tmp_path / "test.sqlite3")
     window = OperatorWindow(storage, history)
     app = window.exchange
@@ -148,11 +164,13 @@ def test_retry_selects_only_failed_scales(
         assert len(runs) == 2 and runs[1] == ["back"]
         assert not app.retry_button.isEnabled()
         assert len(history.last_successes()) == 2
-        assert len(history.recent()) == 3
+        assert len([row for row in history.recent() if row[2] == "sync"]) == 3
 
         window.nav_buttons[1].click()
         assert window.pages.currentWidget() is window.journal
-        assert window.journal.entries.rowCount() == 3
+        assert window.journal.entries.rowCount() == len(history.recent())
+        window.journal.copy_report.click()
+        assert qt.clipboard().text() == "Отчёт без секретов"
         window.nav_buttons[2].click()
         assert window.pages.currentWidget() is window.settings
         page = window.settings
@@ -177,6 +195,15 @@ def test_retry_selects_only_failed_scales(
             parse_settings(storage.read()).scales["front"].transport
             is ScaleTransport.DRIVER
         )
+        page._scale_diagnose.click()
+        assert page._scale_diagnostics.isVisible()
+        page._diagnostic_plu.setText("42")
+        page._run_scale_diagnostics()
+        wait_for(lambda: not window.settings_busy)
+        assert "ПЛУ 42 прочитан" in page._diagnostic_output.toPlainText()
+        page._diagnostic_copy.click()
+        assert "Канал: driver" in qt.clipboard().text()
+        assert "test-secret" not in qt.clipboard().text()
         page._tabs.setCurrentIndex(0)
         page._source_button.click()
         page._source_url.setText("https://example.com/a/sbm/new")

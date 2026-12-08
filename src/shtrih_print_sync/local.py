@@ -14,7 +14,7 @@ from tempfile import NamedTemporaryFile
 from keyring.backends.Windows import WinVaultKeyring
 
 from .config import parse_settings, section
-from .jobs import Action, Outcome
+from .jobs import HistoryAction, Outcome
 
 VAULT_SERVICE = "shtrih-print-sync"
 
@@ -126,6 +126,7 @@ class History:
     def __init__(self, path: Path) -> None:
         self.path = path
         with closing(sqlite3.connect(path)) as database, database:
+            database.execute("BEGIN IMMEDIATE")
             database.execute("""
                 CREATE TABLE IF NOT EXISTS results (
                     id INTEGER PRIMARY KEY,
@@ -134,16 +135,22 @@ class History:
                     name TEXT NOT NULL,
                     action TEXT NOT NULL,
                     ok INTEGER NOT NULL,
-                    message TEXT NOT NULL
+                    message TEXT NOT NULL,
+                    diagnostics TEXT NOT NULL DEFAULT ''
                 )
                 """)
+            columns = {row[1] for row in database.execute("PRAGMA table_info(results)")}
+            if "diagnostics" not in columns:
+                database.execute(
+                    "ALTER TABLE results ADD COLUMN diagnostics TEXT NOT NULL DEFAULT ''"
+                )
 
-    def record(self, action: Action, outcome: Outcome, target: str) -> None:
+    def record(self, action: HistoryAction, outcome: Outcome, target: str) -> None:
         completed_at = datetime.now(UTC).isoformat(timespec="seconds")
         with closing(sqlite3.connect(self.path)) as database, database:
             database.execute(
-                "INSERT INTO results (completed_at, target, name, action, ok, message) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO results (completed_at, target, name, action, ok, message, diagnostics) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (
                     completed_at,
                     target,
@@ -151,6 +158,7 @@ class History:
                     action,
                     int(outcome.ok),
                     outcome.message,
+                    outcome.diagnostics,
                 ),
             )
             database.execute(
@@ -167,10 +175,16 @@ class History:
             )
 
     def recent(self) -> list[tuple[str, str, str, int, str]]:
+        return [
+            (date, name, action, ok, message)
+            for date, name, action, ok, message, _ in self.recent_detailed()
+        ]
+
+    def recent_detailed(self) -> list[tuple[str, str, str, int, str, str]]:
         with closing(sqlite3.connect(self.path)) as database:
             return list(
                 database.execute(
-                    "SELECT completed_at, name, action, ok, message "
+                    "SELECT completed_at, name, action, ok, message, diagnostics "
                     "FROM results ORDER BY id DESC LIMIT 100"
                 )
             )

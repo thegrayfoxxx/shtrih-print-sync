@@ -6,8 +6,10 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
 from uuid import uuid4
 
+from filelock import Timeout
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
+    QApplication,
     QComboBox,
     QFormLayout,
     QFrame,
@@ -25,14 +27,23 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .catalog import CatalogResult
-from .config import ScaleTransport, load_profile, load_source, parse_settings, section
+from .catalog import CatalogResult, bounded_integer
+from .config import (
+    Scale,
+    ScaleTransport,
+    load_profile,
+    load_source,
+    parse_settings,
+    section,
+)
+from .diagnostics import Trace, set_verbose, verbose_remaining
 from .jobs import (
     SOURCE_ERRORS,
     SecretReader,
     describe_error,
     list_products,
     open_source,
+    operation_lock,
     preview_catalog,
 )
 from .local import LocalSettings
@@ -42,7 +53,7 @@ from .profile_wizard import (
     DraftProfile,
     ProfileWizard,
 )
-from .scale import ScaleError, check_scale
+from .scale import ScaleError, check_scale, diagnose_scale
 
 PROFILE_FIELDS = (
     ("entity", "Набор весовых товаров"),
@@ -84,7 +95,9 @@ class SettingsPage(QWidget):
         self._executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="settings"
         )
-        self._job: Future[Any] | None = None
+        self._job: Future[tuple[Any, str, Exception | None]] | None = None
+        self._last_report = ""
+        self._scale_report = ""
         self._show_result: Callable[[Any], None] | None = None
         self._job_error: QLabel | None = None
         self._on_failure: Callable[[], None] | None = None
@@ -104,6 +117,11 @@ class SettingsPage(QWidget):
         self._wizard_profile: str | None = None
         self._editing_scale: str | None = None
         self._build()
+        self._diagnostics_clock = QTimer(self)
+        self._diagnostics_clock.setInterval(1000)
+        self._diagnostics_clock.timeout.connect(self._refresh_diagnostics_mode)
+        self._diagnostics_clock.start()
+        self._refresh_diagnostics_mode()
         self._lock()
 
     @property
@@ -417,6 +435,9 @@ class SettingsPage(QWidget):
         self._scale_check = QPushButton("Проверить связь")
         self._scale_check.clicked.connect(self._check_selected_scale)
         side.addWidget(self._scale_check)
+        self._scale_diagnose = QPushButton("Диагностика связи…")
+        self._scale_diagnose.clicked.connect(self._open_scale_diagnostics)
+        side.addWidget(self._scale_diagnose)
         side.addWidget(remove)
         side.addStretch(1)
         row.addLayout(side)
@@ -462,6 +483,40 @@ class SettingsPage(QWidget):
         layout.addWidget(self._scale_form)
         layout.addWidget(self._scale_error)
         self._scale_form.hide()
+        self._scale_diagnostics = QWidget()
+        diagnostic_layout = QVBoxLayout(self._scale_diagnostics)
+        self._diagnostic_target = QLabel()
+        self._diagnostic_target.setTextFormat(Qt.TextFormat.PlainText)
+        self._diagnostic_target.setWordWrap(True)
+        diagnostic_layout.addWidget(self._diagnostic_target)
+        diagnostic_form = self._form()
+        self._diagnostic_plu = QLineEdit()
+        self._diagnostic_plu.setPlaceholderText(
+            "Номер товара, уже записанного на весах"
+        )
+        self._diagnostic_plu.returnPressed.connect(self._run_scale_diagnostics)
+        diagnostic_form.addRow("Существующий ПЛУ", self._diagnostic_plu)
+        diagnostic_form.addRow(
+            self._form_buttons(
+                "Проверить без записи",
+                self._run_scale_diagnostics,
+                self._scale_diagnostics.hide,
+            )
+        )
+        diagnostic_layout.addLayout(diagnostic_form)
+        self._diagnostic_output = QPlainTextEdit()
+        self._diagnostic_output.setReadOnly(True)
+        self._diagnostic_output.setMaximumHeight(210)
+        diagnostic_layout.addWidget(self._diagnostic_output)
+        self._diagnostic_copy = QPushButton("Скопировать отчёт")
+        self._diagnostic_copy.setEnabled(False)
+        self._diagnostic_copy.clicked.connect(
+            lambda: QApplication.clipboard().setText(self._scale_report)
+        )
+        diagnostic_layout.addWidget(self._diagnostic_copy)
+        layout.addWidget(self._scale_diagnostics)
+        self._scale_diagnostics.hide()
+        self._scale_list.itemSelectionChanged.connect(self._scale_diagnostics.hide)
         return panel
 
     def _build_password_panel(self) -> QFrame:
@@ -490,7 +545,38 @@ class SettingsPage(QWidget):
         layout.addLayout(form)
         layout.addWidget(self._password_error)
         layout.addLayout(row)
+        diagnostics, diagnostics_layout = self._panel("Диагностика")
+        self._verbose_status = QLabel()
+        self._verbose_status.setWordWrap(True)
+        diagnostics_layout.addWidget(self._verbose_status)
+        self._verbose_button = QPushButton()
+        self._verbose_button.clicked.connect(self._toggle_diagnostics_mode)
+        diagnostics_layout.addWidget(self._verbose_button)
+        self._report_button = QPushButton("Скопировать последний отчёт настроек")
+        self._report_button.setEnabled(False)
+        self._report_button.clicked.connect(self._copy_last_report)
+        diagnostics_layout.addWidget(self._report_button)
+        layout.addWidget(diagnostics)
         return panel
+
+    def _toggle_diagnostics_mode(self) -> None:
+        set_verbose(not verbose_remaining())
+        self._refresh_diagnostics_mode()
+
+    def _refresh_diagnostics_mode(self) -> None:
+        remaining = verbose_remaining()
+        self._verbose_status.setText(
+            f"Подробный режим включён: осталось {remaining // 60:02d}:{remaining % 60:02d}."
+            if remaining
+            else "Подробный режим выключен. Ошибки и основные этапы всё равно записываются."
+        )
+        self._verbose_button.setText(
+            "Выключить подробный режим" if remaining else "Подробный режим на 15 минут"
+        )
+
+    def _copy_last_report(self) -> None:
+        if self._last_report:
+            QApplication.clipboard().setText(self._last_report)
 
     @staticmethod
     def _panel(title: str) -> tuple[QFrame, QVBoxLayout]:
@@ -760,7 +846,7 @@ class SettingsPage(QWidget):
         self._connection_result.setText("Проверяем доступ к 1С…")
         self._start_read(
             "Проверка подключения…",
-            lambda: asyncio.run(read()),
+            lambda _trace: asyncio.run(read()),
             checked,
             error_label=self._source_error,
             on_failure=lambda: self._connection_result.setText(
@@ -948,6 +1034,7 @@ class SettingsPage(QWidget):
         }
         values["enabled"] = "Да" if old.get("enabled", True) else "Нет"
         self._editing_scale = key
+        self._scale_diagnostics.hide()
         self._scale_transport.setCurrentIndex(
             self._scale_transport.findData(values["transport"])
         )
@@ -1060,7 +1147,7 @@ class SettingsPage(QWidget):
             == yes
         )
 
-    def _check_selected_scale(self) -> None:
+    def _selected_diagnostic_scale(self) -> Scale | None:
         key = self._selected_key(self._scale_list)
         if key is None:
             return
@@ -1073,18 +1160,80 @@ class SettingsPage(QWidget):
                     "scales": {key: {**entry, "enabled": True}},
                 }
             )
-            scale = settings.scales[key]
-            get_secret = self._snapshot_secrets()
+            return settings.scales[key]
         except (KeyError, ValueError) as error:
             self._set_error(self._scale_error, describe_error(error))
+            return None
+
+    def _check_selected_scale(self) -> None:
+        scale = self._selected_diagnostic_scale()
+        if scale is None:
             return
+        get_secret = self._snapshot_secrets()
+
+        def read(trace: Trace) -> int:
+            with operation_lock("exchange"):
+                return check_scale(scale, get_secret(scale.password_env), trace=trace)
+
         self._start_read(
             "Проверка связи с весами…",
-            lambda: check_scale(scale, get_secret(scale.password_env)),
+            read,
             lambda capacity: self._status.setText(
                 f"{scale.name}: на связи, вместимость — {capacity} ПЛУ."
             ),
             error_label=self._scale_error,
+            transport=scale.transport.value,
+        )
+
+    def _open_scale_diagnostics(self) -> None:
+        scale = self._selected_diagnostic_scale()
+        if scale is None:
+            return
+        transport = SCALE_TRANSPORT_NAMES[scale.transport.value]
+        self._diagnostic_target.setText(
+            f"{scale.name} · {transport}. Проверка читает весы, не изменяя товары."
+        )
+        self._diagnostic_output.clear()
+        self._diagnostic_copy.setEnabled(False)
+        self._scale_diagnostics.show()
+        self._diagnostic_plu.setFocus()
+
+    def _run_scale_diagnostics(self) -> None:
+        scale = self._selected_diagnostic_scale()
+        if scale is None:
+            return
+        try:
+            plu = bounded_integer(self._diagnostic_plu.text().strip(), "ПЛУ", 65535)
+        except ValueError as error:
+            self._set_error(self._scale_error, str(error))
+            return
+        get_secret = self._snapshot_secrets()
+        self._diagnostic_output.clear()
+        self._diagnostic_copy.setEnabled(False)
+
+        def read(trace: Trace) -> str:
+            trace.note(
+                f"Порт весов: {scale.port}. Локальный порт: {scale.local_port or 'авто'}.",
+                plu=plu,
+            )
+            with operation_lock("exchange"):
+                return diagnose_scale(
+                    scale, get_secret(scale.password_env), plu, trace=trace
+                )
+
+        def show(text: str) -> None:
+            self._scale_report = self._last_report
+            self._diagnostic_output.setPlainText(text)
+            self._diagnostic_copy.setEnabled(bool(self._scale_report))
+            self._status.clear()
+
+        self._start_read(
+            "Диагностика связи с весами…",
+            read,
+            show,
+            error_label=self._scale_error,
+            on_failure=lambda: show("Диагностика прервана. См. сообщение об ошибке."),
+            transport=scale.transport.value,
         )
 
     @staticmethod
@@ -1124,9 +1273,9 @@ class SettingsPage(QWidget):
         self._profile_wizard_button.setVisible(self._profile_form.isHidden())
         self._scale_add.setVisible(self._scale_form.isHidden())
         self._scale_add.setEnabled(enabled and bool(self._profiles))
-        self._scale_check.setEnabled(
-            enabled and self._selected_key(self._scale_list) is not None
-        )
+        can_check = enabled and self._selected_key(self._scale_list) is not None
+        self._scale_check.setEnabled(can_check)
+        self._scale_diagnose.setEnabled(can_check)
         self._source_check.setEnabled(
             self._unlocked
             and not self._running
@@ -1242,7 +1391,7 @@ class SettingsPage(QWidget):
 
         self._start_read(
             "Чтение полей товаров и цен…",
-            lambda: asyncio.run(read()),
+            lambda _trace: asyncio.run(read()),
             lambda schema: self._show_wizard(schema, key),
         )
 
@@ -1285,8 +1434,10 @@ class SettingsPage(QWidget):
 
         self._start_read(
             "Чтение списка товаров…",
-            lambda: asyncio.run(
-                list_products(source, entity, name, odata_filter, get_secret)
+            lambda trace: asyncio.run(
+                list_products(
+                    source, entity, name, odata_filter, get_secret, trace=trace
+                )
             ),
             loaded,
         )
@@ -1305,7 +1456,9 @@ class SettingsPage(QWidget):
         get_secret = self._snapshot_secrets()
         self._start_read(
             "Проверка всего ассортимента из 1С…",
-            lambda: asyncio.run(preview_catalog(source, profile, get_secret)),
+            lambda trace: asyncio.run(
+                preview_catalog(source, profile, get_secret, trace=trace)
+            ),
             lambda products: self._show_wizard_review(draft, products),
         )
 
@@ -1374,7 +1527,7 @@ class SettingsPage(QWidget):
 
         self._start_read(
             "Чтение метаданных 1С…",
-            lambda: asyncio.run(read()),
+            lambda _trace: asyncio.run(read()),
             self._show_metadata,
         )
 
@@ -1398,7 +1551,9 @@ class SettingsPage(QWidget):
         get_secret = self._snapshot_secrets()
         self._start_read(
             "Чтение товаров и цен из 1С…",
-            lambda: asyncio.run(preview_catalog(source, profile, get_secret)),
+            lambda trace: asyncio.run(
+                preview_catalog(source, profile, get_secret, trace=trace)
+            ),
             self._show_preview,
         )
 
@@ -1410,11 +1565,12 @@ class SettingsPage(QWidget):
     def _start_read(
         self,
         status: str,
-        operation: Callable[[], Any],
+        operation: Callable[[Trace], Any],
         show: Callable[[Any], None],
         *,
         error_label: QLabel | None = None,
         on_failure: Callable[[], None] | None = None,
+        transport: str | None = None,
     ) -> None:
         if self._running:
             return
@@ -1428,13 +1584,27 @@ class SettingsPage(QWidget):
         self._show_result = show
         self._set_running(True)
         try:
-            self._job = self._executor.submit(operation)
+            self._job = self._executor.submit(
+                self._run_traced_read, status, operation, transport
+            )
         except RuntimeError as error:
             self._show_result = None
             self._set_running(False)
             self._show_read_error(describe_error(error))
             return
         self._timer.start()
+
+    def _run_traced_read(
+        self, status: str, operation: Callable[[Trace], Any], transport: str | None
+    ) -> tuple[Any, str, Exception | None]:
+        action = status.rstrip("…")
+        trace = Trace(action, self.storage.path.parent, transport=transport)
+        try:
+            with trace, trace.step(action):
+                result = operation(trace)
+        except Exception as error:
+            return None, trace.report, error
+        return result, trace.report, None
 
     def _poll(self) -> None:
         job = self._job
@@ -1446,7 +1616,12 @@ class SettingsPage(QWidget):
         show = self._show_result
         self._show_result = None
         try:
-            result = job.result()
+            result, self._last_report, failure = job.result()
+            self._report_button.setEnabled(bool(self._last_report))
+            if failure is not None:
+                raise failure
+        except Timeout:
+            self._show_read_error("Другая выгрузка или проверка весов уже выполняется.")
         except (*SOURCE_ERRORS, ScaleError) as error:
             self._show_read_error(describe_error(error))
         except Exception:

@@ -1,6 +1,8 @@
 """Правила выгрузки на весы через SDK."""
 
 import os
+from collections.abc import Generator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 
 from shtrih_print_sdk import (
@@ -18,6 +20,7 @@ from shtrih_print_sdk import ScaleError as SDKError
 
 from .catalog import Product, bounded_integer, label_lines, validate_catalog
 from .config import Scale, ScaleTransport
+from .diagnostics import Trace, error_summary, step
 
 
 class ScaleError(Exception):
@@ -59,14 +62,85 @@ def describe_sdk_error(error: SDKError) -> str:
     return str(error)
 
 
-def check_scale(scale: Scale, password: str) -> int:
+@contextmanager
+def scale_step(
+    trace: Trace | None,
+    label: str,
+    *,
+    plu: int | None = None,
+    verbose: bool = False,
+) -> Generator[None]:
     try:
-        with open_scale(scale, password) as client:
+        with step(trace, label, plu=plu, verbose=verbose):
+            yield
+    except SDKError as error:
+        prefix = f"ПЛУ {plu} · " if plu is not None else ""
+        raise ScaleError(f"{prefix}{label}: {describe_sdk_error(error)}") from error
+
+
+def check_scale(scale: Scale, password: str, *, trace: Trace | None = None) -> int:
+    try:
+        with (
+            open_scale(scale, password) as client,
+            scale_step(trace, "Чтение вместимости ПЛУ"),
+        ):
             return bounded_integer(
                 client.read_plu_capacity(), "Вместимость весов", 65535
             )
     except SDKError as error:
-        raise ScaleError(describe_sdk_error(error)) from error
+        raise ScaleError(f"Открытие канала: {describe_sdk_error(error)}") from error
+
+
+def diagnose_scale(
+    scale: Scale, password: str, plu: int, *, trace: Trace | None = None
+) -> str:
+    plu = bounded_integer(plu, "ПЛУ", 65535)
+    lines: list[str] = []
+    try:
+        with open_scale(scale, password) as client:
+            try:
+                with scale_step(trace, "Чтение вместимости ПЛУ"):
+                    capacity = client.read_plu_capacity()
+                lines.append(f"Вместимость ПЛУ: {capacity}.")
+            except ScaleError as error:
+                lines.append(str(error))
+            try:
+                with scale_step(trace, "Чтение статуса весов"):
+                    status = client.read_status()
+                lines.append(
+                    f"Статус прочитан. Знаков после запятой: {status.decimal_places}."
+                )
+            except ScaleError as error:
+                lines.append(str(error))
+            try:
+                with scale_step(trace, "Чтение расширенного ПЛУ", plu=plu):
+                    product = client.read_extended_plu(plu)
+                lines.append(f"ПЛУ {plu} прочитан.")
+            except ScaleError as error:
+                cause = error.__cause__
+                if isinstance(cause, DeviceError) and cause.code in (139, 140):
+                    lines.append(
+                        f"ПЛУ {plu} не записан на весах. Укажите существующий номер."
+                    )
+                else:
+                    lines.append(str(error))
+                lines.append("Поиск по коду не выполнен: не удалось прочитать ПЛУ.")
+                if trace:
+                    trace.note("Поиск по коду не выполнен: ПЛУ недоступен.", plu=plu)
+            else:
+                try:
+                    with scale_step(trace, "Поиск по коду товара", plu=plu):
+                        assigned = client.find_plu_by_item_code(product.item_code)
+                    lines.append(
+                        f"Поиск по коду вернул ПЛУ {assigned}."
+                        if assigned == plu
+                        else f"Несовпадение: поиск по коду вернул ПЛУ {assigned}, ожидался {plu}."
+                    )
+                except ScaleError as error:
+                    lines.append(str(error))
+    except SDKError as error:
+        raise ScaleError(f"Открытие канала: {describe_sdk_error(error)}") from error
+    return "\n".join(lines)
 
 
 def read_matching_plu(client: ScaleClient, desired: ExtendedPlu) -> ExtendedPlu | None:
@@ -83,28 +157,38 @@ def read_matching_plu(client: ScaleClient, desired: ExtendedPlu) -> ExtendedPlu 
     return record
 
 
-def preflight(client: ScaleClient, records: list[ExtendedPlu]) -> None:
-    capacity = bounded_integer(client.read_plu_capacity(), "Вместимость весов", 65535)
-    if client.read_status().decimal_places != 2:
-        raise ScaleError(
-            "На весах должно быть настроено два знака после запятой для цен."
+def preflight(
+    client: ScaleClient, records: list[ExtendedPlu], trace: Trace | None = None
+) -> None:
+    with scale_step(trace, "Чтение вместимости ПЛУ"):
+        capacity = bounded_integer(
+            client.read_plu_capacity(), "Вместимость весов", 65535
         )
+    with scale_step(trace, "Чтение статуса весов"):
+        if client.read_status().decimal_places != 2:
+            raise ScaleError(
+                "На весах должно быть настроено два знака после запятой для цен."
+            )
     for record in records:
         if record.number > capacity:
             raise ScaleError(
                 f"ПЛУ {record.number} превышает вместимость весов ({capacity})."
             )
-        read_matching_plu(client, record)
-        try:
-            assigned = client.find_plu_by_item_code(record.item_code)
-        except DeviceError as error:
-            if error.code not in (139, 156):
-                raise
-        else:
-            if assigned != record.number:
-                raise ScaleError(
-                    f"Код товара {record.item_code} уже используется в ПЛУ {assigned}."
-                )
+        with scale_step(
+            trace, "Чтение расширенного ПЛУ", plu=record.number, verbose=True
+        ):
+            read_matching_plu(client, record)
+        with scale_step(trace, "Поиск по коду товара", plu=record.number, verbose=True):
+            try:
+                assigned = client.find_plu_by_item_code(record.item_code)
+            except DeviceError as error:
+                if error.code not in (139, 156):
+                    raise
+            else:
+                if assigned != record.number:
+                    raise ScaleError(
+                        f"Код товара {record.item_code} уже используется в ПЛУ {assigned}."
+                    )
 
 
 def planned_product(product: Product) -> ExtendedPlu:
@@ -134,15 +218,25 @@ def write_failure(entry: CatalogEntryResult) -> str:
     return f"ПЛУ {entry.plu_number}: {cause}{details}"
 
 
-def upload_scale(scale: Scale, password: str, products: list[Product]) -> UploadResult:
-    records = [planned_product(product) for product in validate_catalog(products)]
+def upload_scale(
+    scale: Scale, password: str, products: list[Product], *, trace: Trace | None = None
+) -> UploadResult:
+    with step(trace, "Подготовка записей весов"):
+        records = [planned_product(product) for product in validate_catalog(products)]
     confirmed = written = 0
     writing = False
     try:
         with open_scale(scale, password) as client:
-            preflight(client, records)
+            with step(trace, "Проверка перед записью"):
+                preflight(client, records, trace)
             for record in records:
-                previous = read_matching_plu(client, record)
+                with scale_step(
+                    trace,
+                    "Перечитывание перед записью",
+                    plu=record.number,
+                    verbose=True,
+                ):
+                    previous = read_matching_plu(client, record)
                 target = record
                 if previous is not None:
                     target = replace(
@@ -154,9 +248,26 @@ def upload_scale(scale: Scale, password: str, products: list[Product]) -> Upload
                     )
                 if target != previous:
                     writing = True
-                    (entry,) = client.upload_catalog([target]).entries
-                    if entry.status is not CatalogEntryStatus.VERIFIED:
-                        raise ScaleError(write_failure(entry))
+                    with scale_step(
+                        trace,
+                        "Запись и контрольное чтение",
+                        plu=record.number,
+                        verbose=True,
+                    ):
+                        (entry,) = client.upload_catalog([target]).entries
+                        if entry.status is not CatalogEntryStatus.VERIFIED:
+                            if trace:
+                                status = entry.status.name
+                                detail = (
+                                    f" ({error_summary(entry.error)})"
+                                    if entry.error
+                                    else ""
+                                )
+                                trace.note(
+                                    f"Результат записи: {status}{detail}.",
+                                    plu=record.number,
+                                )
+                            raise ScaleError(write_failure(entry))
                     written += 1
                     writing = False
                 confirmed += 1
@@ -167,7 +278,9 @@ def upload_scale(scale: Scale, password: str, products: list[Product]) -> Upload
             else ""
         )
         message = (
-            describe_sdk_error(error) if isinstance(error, SDKError) else str(error)
+            f"Открытие канала: {describe_sdk_error(error)}"
+            if isinstance(error, SDKError)
+            else str(error)
         )
         raise ScaleError(progress + message) from error
     return UploadResult(confirmed, written)

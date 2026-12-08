@@ -14,11 +14,13 @@ from python_1c_odata import Infobase, ODataError
 
 from .catalog import CatalogResult
 from .config import Profile, Settings, Source
+from .diagnostics import Trace, step
 from .odata import product_key, read_catalog, read_rows
 from .scale import ScaleError, check_scale, upload_scale
 
 type SecretReader = Callable[[str], str]
 type Action = Literal["check", "sync"]
+type HistoryAction = Literal["check", "sync", "prepare"]
 
 SOURCE_ERRORS = (ClientError, ODataError, KeyError, OSError, ValueError)
 
@@ -29,6 +31,7 @@ class Outcome:
     name: str
     ok: bool
     message: str
+    diagnostics: str = ""
 
 
 def data_dir() -> Path:
@@ -69,10 +72,14 @@ def describe_error(error: Exception) -> str:
 
 
 async def preview_catalog(
-    source: Source, profile: Profile, get_secret: SecretReader
+    source: Source,
+    profile: Profile,
+    get_secret: SecretReader,
+    *,
+    trace: Trace | None = None,
 ) -> CatalogResult:
     async with open_source(source, get_secret) as infobase:
-        return await read_catalog(infobase, profile)
+        return await read_catalog(infobase, profile, trace=trace)
 
 
 async def list_products(
@@ -81,9 +88,12 @@ async def list_products(
     name: str,
     odata_filter: str,
     get_secret: SecretReader,
+    *,
+    trace: Trace | None = None,
 ) -> list[tuple[str, str]]:
     async with open_source(source, get_secret) as infobase:
-        rows = await read_rows(infobase, entity, ["Ref_Key", name], odata_filter)
+        with step(trace, "Чтение списка для выбора товаров"):
+            rows = await read_rows(infobase, entity, ["Ref_Key", name], odata_filter)
     return sorted(
         ((str(UUID(product_key(row["Ref_Key"]))), str(row[name])) for row in rows),
         key=lambda item: (item[1].casefold(), item[0]),
@@ -91,24 +101,36 @@ async def list_products(
 
 
 async def prepare_profiles(
-    settings: Settings, keys: Iterable[str], get_secret: SecretReader
+    settings: Settings,
+    keys: Iterable[str],
+    get_secret: SecretReader,
+    *,
+    trace: Trace | None = None,
 ) -> dict[str, CatalogResult | str]:
     catalogs: dict[str, CatalogResult | str] = {}
     async with open_source(settings.source, get_secret) as infobase:
         for key in dict.fromkeys(keys):
             try:
-                catalogs[key] = await read_catalog(infobase, settings.profiles[key])
+                with step(trace, "Чтение одного ассортимента"):
+                    catalogs[key] = await read_catalog(
+                        infobase, settings.profiles[key], trace=trace
+                    )
             except SOURCE_ERRORS as error:
                 catalogs[key] = describe_error(error)
     return catalogs
 
 
 async def prepare_upload(
-    settings: Settings, keys: Iterable[str], get_secret: SecretReader
+    settings: Settings,
+    keys: Iterable[str],
+    get_secret: SecretReader,
+    *,
+    trace: Trace | None = None,
 ) -> dict[str, CatalogResult | str]:
     profiles = [settings.scales[key].profile for key in keys]
     try:
-        return await prepare_profiles(settings, profiles, get_secret)
+        with step(trace, "Подготовка ассортимента из 1С"):
+            return await prepare_profiles(settings, profiles, get_secret, trace=trace)
     except SOURCE_ERRORS as error:
         return dict.fromkeys(profiles, describe_error(error))
 
@@ -122,13 +144,20 @@ def run_scales(
     on_result: Callable[[Outcome], None],
     *,
     prepared: dict[str, CatalogResult | str] | None = None,
+    diagnostics_directory: Path | None = None,
 ) -> None:
+    directory = (
+        diagnostics_directory if diagnostics_directory is not None else data_dir()
+    )
     with operation_lock("exchange"):
         catalogs: dict[str, CatalogResult | str] = {}
         if action == "sync":
             if prepared is None:
                 on_progress("Чтение товаров и цен из 1С…")
-                catalogs = asyncio.run(prepare_upload(settings, keys, get_secret))
+                with Trace("Подготовка выгрузки", directory) as trace:
+                    catalogs = asyncio.run(
+                        prepare_upload(settings, keys, get_secret, trace=trace)
+                    )
             else:
                 catalogs = prepared
         for key in keys:
@@ -136,24 +165,40 @@ def run_scales(
             on_progress(
                 f"{scale.name}: {'проверка связи' if action == 'check' else 'выгрузка'}…"
             )
-            try:
-                if action == "check":
-                    capacity = check_scale(scale, get_secret(scale.password_env))
-                    message = f"На связи, вместимость — {capacity} ПЛУ."
+            title = "Проверка связи" if action == "check" else "Выгрузка на весы"
+            with Trace(title, directory, transport=scale.transport.value) as trace:
+                trace.note(
+                    f"Порт весов: {scale.port}. Локальный порт: {scale.local_port or 'авто'}."
+                )
+                try:
+                    with trace.step(title):
+                        if action == "check":
+                            capacity = check_scale(
+                                scale, get_secret(scale.password_env), trace=trace
+                            )
+                            message = f"На связи, вместимость — {capacity} ПЛУ."
+                            trace.note(f"Вместимость: {capacity} ПЛУ.")
+                        else:
+                            catalog = catalogs.get(
+                                scale.profile, "Ассортимент не подготовлен."
+                            )
+                            if isinstance(catalog, str):
+                                raise ValueError(catalog)
+                            result = upload_scale(
+                                scale,
+                                get_secret(scale.password_env),
+                                catalog.products,
+                                trace=trace,
+                            )
+                            message = f"Подтверждено {result.confirmed}, записано {result.written}."
+                            trace.note(message + f" Пропущено: {len(catalog.skipped)}.")
+                            if catalog.skipped:
+                                message += (
+                                    f" Пропущено товаров: {len(catalog.skipped)}."
+                                )
+                                message += "\n\n" + "\n".join(catalog.skipped)
+                except (OSError, ValueError, ScaleError) as error:
+                    ok, message = False, describe_error(error)
                 else:
-                    catalog = catalogs.get(scale.profile, "Ассортимент не подготовлен.")
-                    if isinstance(catalog, str):
-                        raise ValueError(catalog)
-                    result = upload_scale(
-                        scale, get_secret(scale.password_env), catalog.products
-                    )
-                    message = (
-                        f"Подтверждено {result.confirmed}, записано {result.written}."
-                    )
-                    if catalog.skipped:
-                        message += f" Пропущено товаров: {len(catalog.skipped)}."
-                        message += "\n\n" + "\n".join(catalog.skipped)
-                outcome = Outcome(key, scale.name, True, message)
-            except (OSError, ValueError, ScaleError) as error:
-                outcome = Outcome(key, scale.name, False, describe_error(error))
-            on_result(outcome)
+                    ok = True
+            on_result(Outcome(key, scale.name, ok, message, trace.report))

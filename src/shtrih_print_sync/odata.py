@@ -16,6 +16,7 @@ from .catalog import (
     validate_catalog,
 )
 from .config import Prices, Profile
+from .diagnostics import Trace, step
 
 type Row = Mapping[str, object]
 
@@ -275,7 +276,7 @@ async def read_prices(
     return {key: row[source.value] for key, row in latest.items()}, wrong_units
 
 
-async def read_catalog(infobase: Infobase, profile: Profile) -> CatalogResult:
+async def read_catalog_products(infobase: Infobase, profile: Profile) -> list[Row]:
     product_fields = [
         field
         for field in (
@@ -287,7 +288,9 @@ async def read_catalog(infobase: Infobase, profile: Profile) -> CatalogResult:
         )
         if field
     ]
-    if profile.selected_products is not None:
+    if profile.selected_products is None:
+        return await read_rows(infobase, profile.entity, product_fields, profile.filter)
+    else:
         selection = set(profile.selected_products)
         rows = await read_matching_rows(
             infobase,
@@ -304,8 +307,14 @@ async def read_catalog(infobase: Infobase, profile: Profile) -> CatalogResult:
                 f"Не найдены выбранные товары: {len(missing)}. "
                 "Откройте ассортимент и обновите список."
             )
-    else:
-        rows = await read_rows(infobase, profile.entity, product_fields, profile.filter)
+        return rows
+
+
+async def read_catalog(
+    infobase: Infobase, profile: Profile, *, trace: Trace | None = None
+) -> CatalogResult:
+    with step(trace, "Чтение номенклатуры"):
+        rows = await read_catalog_products(infobase, profile)
     entries: list[tuple[str, Row]] = []
     unf_price = (
         profile.prices is not None
@@ -322,17 +331,19 @@ async def read_catalog(infobase: Infobase, profile: Profile) -> CatalogResult:
         entries = [("", row) for row in rows]
     codes: dict[str, tuple[int, int]] = {}
     if profile.sku_as_plu:
-        codes = sku_codes(
-            await read_unf_skus(
-                infobase, list(dict.fromkeys(key for key, _ in entries))
+        with step(trace, "Чтение SKU"):
+            codes = sku_codes(
+                await read_unf_skus(
+                    infobase, list(dict.fromkeys(key for key, _ in entries))
+                )
             )
-        )
     elif profile.exchange_rule:
-        codes = await read_unf_codes(
-            infobase,
-            list(dict.fromkeys(key for key, _ in entries)),
-            profile.exchange_rule,
-        )
+        with step(trace, "Чтение ПЛУ по правилу обмена"):
+            codes = await read_unf_codes(
+                infobase,
+                list(dict.fromkeys(key for key, _ in entries)),
+                profile.exchange_rule,
+            )
         if profile.selected_products is not None and any(
             key not in codes for key, _ in entries
         ):
@@ -343,10 +354,29 @@ async def read_catalog(infobase: Infobase, profile: Profile) -> CatalogResult:
     prices: dict[str, object] = {}
     wrong_units: set[str] = set()
     if profile.prices and entries:
-        prices, wrong_units = await read_prices(
-            infobase, profile.prices, {key: row[profile.name] for key, row in entries}
-        )
+        with step(trace, "Чтение и сопоставление цен"):
+            prices, wrong_units = await read_prices(
+                infobase,
+                profile.prices,
+                {key: row[profile.name] for key, row in entries},
+            )
 
+    with step(trace, "Проверка ассортимента"):
+        result = validate_products(profile, entries, codes, prices, wrong_units)
+    if trace:
+        trace.note(
+            f"Готово товаров: {len(result.products)}. Пропущено: {len(result.skipped)}."
+        )
+    return result
+
+
+def validate_products(
+    profile: Profile,
+    entries: list[tuple[str, Row]],
+    codes: dict[str, tuple[int, int]],
+    prices: dict[str, object],
+    wrong_units: set[str],
+) -> CatalogResult:
     products: list[Product] = []
     skipped: list[str] = []
     for number, (key, row) in enumerate(entries, start=1):

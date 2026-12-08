@@ -47,8 +47,10 @@ from PySide6.QtWidgets import (
 from .admin import SettingsPage
 from .catalog import CatalogResult
 from .config import Scale, Settings, parse_settings
+from .diagnostics import Trace
 from .jobs import (
     Action,
+    HistoryAction,
     Outcome,
     data_dir,
     describe_error,
@@ -567,11 +569,14 @@ class ExchangePage(QWidget):
         self.busy_changed.emit(True)
         self.timer.start(80)
 
-    @staticmethod
     def _prepare(
-        settings: Settings, keys: list[str], get_secret
-    ) -> dict[str, CatalogResult | str]:
-        return asyncio.run(prepare_upload(settings, keys, get_secret))
+        self, settings: Settings, keys: list[str], get_secret
+    ) -> tuple[dict[str, CatalogResult | str], str]:
+        with Trace("Подготовка выгрузки", self.storage.path.parent) as trace:
+            result = asyncio.run(
+                prepare_upload(settings, keys, get_secret, trace=trace)
+            )
+        return result, trace.report
 
     def upload(self) -> None:
         """Выгрузить подготовленный снимок на выбранные весы."""
@@ -626,6 +631,7 @@ class ExchangePage(QWidget):
             self.events.put,
             self.events.put,
             prepared=self.prepared,
+            diagnostics_directory=self.storage.path.parent,
         )
         self.update_buttons()
         self.busy_changed.emit(True)
@@ -659,6 +665,7 @@ class ExchangePage(QWidget):
             self.storage.get_secret,
             self.events.put,
             self.events.put,
+            diagnostics_directory=self.storage.path.parent,
         )
         self.update_buttons()
         self.busy_changed.emit(True)
@@ -700,7 +707,7 @@ class ExchangePage(QWidget):
             self.fail_job("Операция прервана. Обратитесь к администратору.")
         else:
             if action == "prepare":
-                self.finish_prepare(result)
+                self.finish_prepare(*result)
             elif action == "upload":
                 self.finish_upload()
             else:
@@ -739,7 +746,9 @@ class ExchangePage(QWidget):
         if key not in self.retry_keys:
             self.retry_keys.append(key)
 
-    def finish_prepare(self, prepared: dict[str, CatalogResult | str]) -> None:
+    def finish_prepare(
+        self, prepared: dict[str, CatalogResult | str], report: str
+    ) -> None:
         settings = self.settings
         if settings is None:
             return
@@ -757,6 +766,7 @@ class ExchangePage(QWidget):
             self.prepared_results[key] = result
             if isinstance(result, str):
                 failed += 1
+                detail = result
                 self.set_result(
                     key,
                     f"Ошибка подготовки · {first_line(result)}",
@@ -778,6 +788,17 @@ class ExchangePage(QWidget):
                         + "\n".join(result.skipped)
                     )
                 self.set_result(key, message, OK_COLOR, detail=detail)
+            self.record_outcome(
+                "prepare",
+                Outcome(
+                    key,
+                    settings.scales[key].name,
+                    not isinstance(result, str),
+                    detail,
+                    report,
+                ),
+                journal_target(key, settings.scales[key]),
+            )
         if ready:
             if failed:
                 self.status.setText(
@@ -893,8 +914,13 @@ class ExchangePage(QWidget):
             if not self.scales.selectedItems():
                 self.scales.selectRow(self.rows[key])
         self.show_details()
+        self.record_outcome(self.action, outcome, target)
+
+    def record_outcome(
+        self, action: HistoryAction, outcome: Outcome, target: str
+    ) -> None:
         try:
-            self.history.record(self.action, outcome, target)
+            self.history.record(action, outcome, target)
         except sqlite3.Error:
             self.history_failed = True
 
@@ -916,6 +942,7 @@ class JournalPage(QWidget):
     def __init__(self, history: History):
         super().__init__()
         self.history = history
+        self._selected_report = ""
         layout = page_layout(self, "Журнал", "Последние выгрузки и проверки связи")
         body = QSplitter(Qt.Orientation.Horizontal)
         self.entries = table(["Дата", "Весы", "Операция", "Итог"], 1)
@@ -934,6 +961,10 @@ class JournalPage(QWidget):
         self.details.setPlaceholderText("Выберите операцию, чтобы увидеть подробности.")
         self.details.setMinimumWidth(220)
         side_layout.addWidget(self.details, 1)
+        self.copy_report = button("Скопировать диагностику", "secondaryButton")
+        self.copy_report.setEnabled(False)
+        self.copy_report.clicked.connect(self.copy_diagnostics)
+        side_layout.addWidget(self.copy_report)
         body.addWidget(side)
         body.setStretchFactor(0, 3)
         body.setStretchFactor(1, 2)
@@ -943,22 +974,27 @@ class JournalPage(QWidget):
 
     def reload(self) -> None:
         self.entries.setRowCount(0)
+        self.show_entry()
         try:
-            rows = self.history.recent()
+            rows = self.history.recent_detailed()
         except sqlite3.Error:
             self.details.setPlainText("Не удалось прочитать журнал.")
             return
-        for date, name, action, ok, result in rows:
+        for date, name, action, ok, result, report in rows:
             row = self.entries.rowCount()
             self.entries.insertRow(row)
-            verb = "Выгрузка" if action == "sync" else "Проверка"
+            verb = {
+                "sync": "Выгрузка",
+                "check": "Проверка",
+                "prepare": "Подготовка",
+            }.get(action, action)
             status = "Успешно" if ok else "Ошибка"
             for column, text in enumerate((local_time(date), name, verb)):
                 self.entries.setItem(row, column, QTableWidgetItem(text))
             entry = QTableWidgetItem(status)
             entry.setData(
                 Qt.ItemDataRole.UserRole,
-                f"{name}\n{verb} · {local_time(date)}\n\n{result}",
+                (f"{name}\n{verb} · {local_time(date)}\n\n{result}", report),
             )
             entry.setToolTip(first_line(result))
             entry.setForeground(QColor(OK_COLOR if ok else ERROR_COLOR))
@@ -973,7 +1009,17 @@ class JournalPage(QWidget):
     def show_entry(self) -> None:
         selected = self.entries.selectedItems()
         entry = self.entries.item(selected[0].row(), 3) if selected else None
-        self.details.setPlainText(entry.data(Qt.ItemDataRole.UserRole) if entry else "")
+        text, self._selected_report = (
+            entry.data(Qt.ItemDataRole.UserRole) if entry is not None else ("", "")
+        )
+        if self._selected_report:
+            text += f"\n\nДиагностика\n{self._selected_report}"
+        self.details.setPlainText(text)
+        self.copy_report.setEnabled(bool(self._selected_report))
+
+    def copy_diagnostics(self) -> None:
+        if self._selected_report:
+            QApplication.clipboard().setText(self._selected_report)
 
 
 class OperatorWindow(QMainWindow):
