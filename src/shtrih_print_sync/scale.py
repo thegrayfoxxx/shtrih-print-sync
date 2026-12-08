@@ -209,8 +209,11 @@ def open_checked_scale(
     password: str,
     records: list[ExtendedPlu],
     trace: Trace | None,
+    skip_preflight: bool = False,
 ) -> ScaleClient:
     client = session.enter_context(open_scale(scale, password))
+    if skip_preflight:
+        return client
     try:
         with step(trace, "Проверка перед записью"):
             preflight(client, records, trace)
@@ -248,7 +251,12 @@ def write_failure(entry: CatalogEntryResult) -> str:
 
 
 def upload_scale(
-    scale: Scale, password: str, products: list[Product], *, trace: Trace | None = None
+    scale: Scale,
+    password: str,
+    products: list[Product],
+    *,
+    trace: Trace | None = None,
+    skip_preflight: bool = False,
 ) -> UploadResult:
     with step(trace, "Подготовка записей весов"):
         records = [planned_product(product) for product in validate_catalog(products)]
@@ -256,7 +264,9 @@ def upload_scale(
     writing = False
     try:
         with ExitStack() as session:
-            client = open_checked_scale(session, scale, password, records, trace)
+            client = open_checked_scale(
+                session, scale, password, records, trace, skip_preflight=skip_preflight
+            )
             for record in records:
                 with scale_step(
                     trace,
@@ -315,13 +325,20 @@ def upload_scale(
 
 
 def upload_scale_batch(
-    scale: Scale, password: str, products: list[Product], *, trace: Trace | None = None
+    scale: Scale,
+    password: str,
+    products: list[Product],
+    *,
+    trace: Trace | None = None,
+    skip_preflight: bool = False,
 ) -> UploadResult:
     with step(trace, "Подготовка записей весов"):
         records = [planned_product(product) for product in validate_catalog(products)]
     try:
         with ExitStack() as session:
-            client = open_checked_scale(session, scale, password, records, trace)
+            client = open_checked_scale(
+                session, scale, password, records, trace, skip_preflight=skip_preflight
+            )
             with scale_step(
                 trace, "Запись каталога и контрольное чтение", verbose=True
             ):

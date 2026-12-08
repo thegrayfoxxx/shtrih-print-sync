@@ -184,6 +184,8 @@ def run_scales(
                             )
                             if isinstance(catalog, str):
                                 raise ValueError(catalog)
+                            mode = "пакетная" if scale.batch_upload else "последовательная"
+                            trace.note(f"Режим выгрузки: {mode}.")
                             upload = (
                                 upload_scale_batch
                                 if scale.batch_upload
@@ -194,8 +196,9 @@ def run_scales(
                                 get_secret(scale.password_env),
                                 catalog.products,
                                 trace=trace,
+                                skip_preflight=scale.batch_upload,
                             )
-                            message = f"Подтверждено {result.confirmed}, записано {result.written}."
+                            message = f"Подтверждено {result.confirmed}, записано {result.written} ({mode} режим)."
                             trace.note(message + f" Пропущено: {len(catalog.skipped)}.")
                             if catalog.skipped:
                                 message += (
