@@ -63,6 +63,7 @@ class Scale:
     profile: str
     transport: ScaleTransport = ScaleTransport.UDP
     timeout: float = 1.0
+    batch_upload: bool = False
 
 
 @dataclass(frozen=True)
@@ -270,5 +271,6 @@ def parse_settings(data: Mapping[str, object]) -> Settings:
             profile,
             transport,
             timeout,
+            batch_upload=bool(scale.get("batch_upload", False)),
         )
     return Settings(source, profiles, scales)

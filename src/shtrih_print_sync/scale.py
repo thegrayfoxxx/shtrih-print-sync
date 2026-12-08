@@ -312,3 +312,46 @@ def upload_scale(
         )
         raise ScaleError(progress + message) from error
     return UploadResult(confirmed, written)
+
+
+def upload_scale_batch(
+    scale: Scale, password: str, products: list[Product], *, trace: Trace | None = None
+) -> UploadResult:
+    with step(trace, "Подготовка записей весов"):
+        records = [planned_product(product) for product in validate_catalog(products)]
+    try:
+        with ExitStack() as session:
+            client = open_checked_scale(session, scale, password, records, trace)
+            with scale_step(
+                trace, "Запись каталога и контрольное чтение", verbose=True
+            ):
+                entries = client.upload_catalog(records).entries
+    except (SDKError, ScaleError) as error:
+        message = (
+            f"Открытие канала: {describe_sdk_error(error)}"
+            if isinstance(error, SDKError)
+            else str(error)
+        )
+        raise ScaleError(message) from error
+    confirmed = written = 0
+    failures: list[str] = []
+    for entry in entries:
+        if entry.status is CatalogEntryStatus.VERIFIED:
+            confirmed += 1
+            written += 1
+        elif entry.status is CatalogEntryStatus.ACKNOWLEDGED:
+            confirmed += 1
+        else:
+            failures.append(write_failure(entry))
+            if trace:
+                detail = f" ({error_summary(entry.error)})" if entry.error else ""
+                trace.note(
+                    f"Результат записи: {entry.status.name}{detail}.",
+                    plu=entry.plu_number,
+                )
+    if failures:
+        raise ScaleError(
+            f"Выгрузка не завершена. Подтверждено {confirmed} из {len(records)}. "
+            + "\n".join(failures)
+        )
+    return UploadResult(confirmed, written)

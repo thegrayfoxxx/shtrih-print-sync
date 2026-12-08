@@ -10,6 +10,7 @@ from filelock import Timeout
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QFormLayout,
     QFrame,
@@ -477,6 +478,15 @@ class SettingsPage(QWidget):
             lambda _text: self._mark_form_edited("scale")
         )
         form.addRow("Пароль (пусто — оставить прежний)", self._scale_password)
+        self._scale_batch = QCheckBox("Пакетная выгрузка всех товаров сразу")
+        self._scale_batch.setToolTip(
+            "Отправлять весь ассортимент одним пакетом и проверять "
+            "подтверждение записи весами."
+        )
+        self._scale_batch.toggled.connect(
+            lambda _checked: self._mark_form_edited("scale")
+        )
+        form.addRow(self._scale_batch)
         form.addRow(
             self._form_buttons("Сохранить весы", self._save_scale, self._cancel_scale)
         )
@@ -1031,6 +1041,7 @@ class SettingsPage(QWidget):
             "local_port": 0,
             "timeout": 1.0,
             "transport": ScaleTransport.UDP.value,
+            "batch_upload": False,
             "profile": next(iter(self._profiles)) if len(self._profiles) == 1 else "",
             **old,
         }
@@ -1050,6 +1061,7 @@ class SettingsPage(QWidget):
             max(0, self._scale_profile.findData(values["profile"]))
         )
         self._scale_enabled.setCurrentText(str(values["enabled"]))
+        self._scale_batch.setChecked(bool(values["batch_upload"]))
         self._scale_password.clear()
         self._edited_forms.discard("scale")
         self._set_error(self._scale_error, "")
@@ -1072,14 +1084,22 @@ class SettingsPage(QWidget):
         except ValueError as error:
             self._set_error(self._scale_error, str(error))
             return
-        raw = {field: edit.text() for field, edit in self._scale_edits.items()}
+        raw: dict[str, Any] = {
+            field: edit.text() for field, edit in self._scale_edits.items()
+        }
         raw["profile"] = self._scale_profile.currentData()
         raw["enabled"] = self._scale_enabled.currentText()
+        raw["batch_upload"] = self._scale_batch.isChecked()
         before = self._pending.copy()
         try:
             transport = self._scale_transport.currentData()
             if transport not in SCALE_TRANSPORT_NAMES:
                 raise ValueError("Выберите способ связи.")
+            batch_upload = raw.get("batch_upload")
+            if not isinstance(batch_upload, bool):
+                raise ValueError(
+                    "Пакетная выгрузка: ожидается значение да или нет."
+                )
             if raw["profile"] not in self._profiles:
                 raise ValueError("Выберите ассортимент.")
             name = key or f"scale_{uuid4().hex}"
@@ -1107,6 +1127,7 @@ class SettingsPage(QWidget):
                 "transport": transport,
                 "timeout": timeout,
                 "enabled": raw["enabled"] == "Да",
+                "batch_upload": batch_upload,
                 "password_env": self._secret_ref(password, old.get("password_env")),
             }
             self._persist(scales={**self._scales, name: entry})
@@ -1345,8 +1366,11 @@ class SettingsPage(QWidget):
             state = "" if scale.get("enabled", True) else " (отключены)"
             transport = str(scale.get("transport", ScaleTransport.UDP))
             mode = SCALE_TRANSPORT_NAMES.get(transport, "способ связи не выбран")
+            batch = (
+                " · пакетный режим" if scale.get("batch_upload", False) else ""
+            )
             profile = self._profile_title(str(scale.get("profile", "")))
-            item = QListWidgetItem(f"{name} · {profile} · {mode}{state}")
+            item = QListWidgetItem(f"{name} · {profile} · {mode}{batch}{state}")
             item.setData(Qt.ItemDataRole.UserRole, key)
             self._scale_list.addItem(item)
 

@@ -16,7 +16,7 @@ from .catalog import CatalogResult
 from .config import Profile, Settings, Source
 from .diagnostics import Trace, step
 from .odata import product_key, read_catalog, read_rows
-from .scale import ScaleError, check_scale, upload_scale
+from .scale import ScaleError, check_scale, upload_scale, upload_scale_batch
 
 type SecretReader = Callable[[str], str]
 type Action = Literal["check", "sync"]
@@ -184,7 +184,12 @@ def run_scales(
                             )
                             if isinstance(catalog, str):
                                 raise ValueError(catalog)
-                            result = upload_scale(
+                            upload = (
+                                upload_scale_batch
+                                if scale.batch_upload
+                                else upload_scale
+                            )
+                            result = upload(
                                 scale,
                                 get_secret(scale.password_env),
                                 catalog.products,
