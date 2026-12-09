@@ -11,10 +11,11 @@ from queue import Empty, SimpleQueue
 from typing import Any
 
 from filelock import Timeout
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QCloseEvent,
     QColor,
+    QDesktopServices,
     QFont,
     QIcon,
     QPainter,
@@ -59,6 +60,7 @@ from .jobs import (
     run_scales,
 )
 from .local import History, LocalSettings
+from .updates import Update, UpdateCheckError, check_for_update, installed_version
 
 TITLE = "Выгрузка в весы ШТРИХ-ПРИНТ"
 
@@ -1077,6 +1079,19 @@ class OperatorWindow(QMainWindow):
         content_layout = QVBoxLayout(content)
         content_layout.setContentsMargins(0, 0, 0, 0)
         content_layout.setSpacing(0)
+        self.update_notice = QFrame()
+        self.update_notice.setObjectName("panel")
+        update_layout = QHBoxLayout(self.update_notice)
+        self.update_message = label("")
+        update_layout.addWidget(self.update_message, 1)
+        self.update_release = button("Открыть страницу релиза", "secondaryButton")
+        self.update_release.clicked.connect(self.open_update_release)
+        update_layout.addWidget(self.update_release)
+        update_wrapper = QVBoxLayout()
+        update_wrapper.setContentsMargins(26, 12, 26, 0)
+        update_wrapper.addWidget(self.update_notice)
+        content_layout.addLayout(update_wrapper)
+        self.update_notice.hide()
         content_layout.addWidget(self.pages, 1)
         self.close_notice = QFrame()
         self.close_notice.setObjectName("panel")
@@ -1103,6 +1118,63 @@ class OperatorWindow(QMainWindow):
         self.exchange.settings_requested.connect(self.open_settings_section)
         self.settings_busy = False
         self.discard_confirmed = False
+        self._version = installed_version()
+        self._update: Update | None = None
+        self._update_job: Future[Update | None] | None = None
+        self._update_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="updates"
+        )
+        self._update_timer = QTimer(self)
+        self._update_timer.setInterval(100)
+        self._update_timer.timeout.connect(self.collect_update)
+        self.settings.set_installed_version(self._version)
+        self.settings.update_requested.connect(self.check_updates)
+        self.settings.release_requested.connect(self.open_update_release)
+
+    def check_updates(self) -> None:
+        if self._update_job is not None:
+            return
+        if self._version is None:
+            self.settings.set_update_status("Не удалось определить текущую версию.")
+            return
+        self.settings.set_update_status("Проверяем обновления…", checking=True)
+        self._update_job = self._update_executor.submit(
+            asyncio.run, check_for_update(self._version)
+        )
+        self._update_timer.start()
+
+    def collect_update(self) -> None:
+        job = self._update_job
+        if job is None or not job.done():
+            return
+        self._update_job = None
+        self._update_timer.stop()
+        try:
+            self._update = job.result()
+        except (UpdateCheckError, ValueError) as error:
+            self.settings.set_update_status(str(error))
+        else:
+            if self._update is None:
+                self.settings.set_update_status("Новых стабильных версий нет.")
+            else:
+                message = f"Доступна версия {self._update.version}."
+                self.update_message.setText(message)
+                self.settings.set_update_status(message)
+        self._refresh_update_link()
+
+    def _refresh_update_link(self) -> None:
+        available = self._update is not None
+        enabled = available and self.exchange.job is None and not self.settings_busy
+        self.update_notice.setVisible(available)
+        self.update_release.setEnabled(enabled)
+        self.settings.set_update_link(available=available, enabled=enabled)
+
+    def open_update_release(self) -> None:
+        if self._update is None or self.exchange.job is not None or self.settings_busy:
+            return
+        if not QDesktopServices.openUrl(QUrl(self._update.url)):
+            self.settings.set_update_status("Не удалось открыть браузер.")
+            self.update_message.setText("Не удалось открыть браузер.")
 
     def navigate(self, index: int) -> None:
         if self.pages.currentIndex() == index:
@@ -1126,10 +1198,12 @@ class OperatorWindow(QMainWindow):
         self.close_notice.hide()
         self.nav_buttons[0].setEnabled(not busy)
         self.nav_buttons[1].setEnabled(not busy)
+        self._refresh_update_link()
 
     def exchange_busy_changed(self, busy: bool) -> None:
         self.close_notice.hide()
         self.nav_buttons[2].setEnabled(not busy)
+        self._refresh_update_link()
         if not busy and self.pages.currentWidget() is self.journal:
             self.journal.reload()
 
@@ -1142,6 +1216,8 @@ class OperatorWindow(QMainWindow):
             self.close_discard.show()
         else:
             self.exchange.executor.shutdown(wait=False)
+            self._update_timer.stop()
+            self._update_executor.shutdown(wait=False)
             self.settings.close()
             super().closeEvent(event)
             return
@@ -1187,6 +1263,7 @@ def main() -> int:
                 LocalSettings(directory), History(directory / "history.sqlite3")
             )
             window.show()
+            window.check_updates()
             return app.exec()
     except Timeout:
         return startup_error(app, "Программа уже открыта.")

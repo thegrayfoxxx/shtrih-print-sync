@@ -1,0 +1,192 @@
+name: Release
+
+# Stable releases only: create the tag after pyproject.toml already contains
+# the same vX.Y.Z version. The validation step rejects other v* tags.
+on:
+  push:
+    tags:
+      - "v*"
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Windows x64 artifacts
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the tagged commit
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@v10
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Validate stable tag against pyproject.toml
+        id: version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -cnotmatch '^v((?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8}))\z') {
+            throw "Release tags must be stable vX.Y.Z (got '$tag')."
+          }
+          $tagVersion = $Matches[1]
+          $projectVersion = (uv run --locked python -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])").Trim()
+          if ($projectVersion -ne $tagVersion) {
+            throw "Tag '$tag' does not match pyproject.toml version '$projectVersion'."
+          }
+          Write-Host "Releasing $tagVersion from tag $tag."
+          "version=$projectVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding ascii -Append
+
+      - name: Run checks
+        run: |
+          uv run --locked ruff check
+          uv run --locked ruff format --check
+          uv run --locked ty check
+          uv run --locked pytest
+
+      - name: Build portable executable
+        shell: pwsh
+        run: |
+          uv run --locked --group build pyinstaller --onefile --windowed --name ShtrihPrintSync --copy-metadata shtrih-print-sync --collect-data shtrih_print_sync --collect-data shtrih_print_sdk --specpath build --distpath dist/windows src/shtrih_print_sync/__main__.py
+
+      - name: Smoke-test portable executable
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Resolve-Path 'dist/windows/ShtrihPrintSync.exe'
+          $env:QT_QPA_PLATFORM = 'offscreen'
+          $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP ("shtrih-smoke-" + [guid]::NewGuid())
+          $database = Join-Path $env:LOCALAPPDATA 'shtrih-print-sync/history.sqlite3'
+          $process = Start-Process -FilePath $exe -PassThru
+          try {
+            for ($attempt = 0; $attempt -lt 100 -and !$process.HasExited -and !(Test-Path $database); $attempt++) {
+              Start-Sleep -Milliseconds 100
+            }
+            if ($process.HasExited -or !(Test-Path $database)) {
+              throw 'The packaged application did not initialize its journal.'
+            }
+          }
+          finally {
+            if (-not $process.HasExited) {
+              taskkill.exe /PID $process.Id /T /F | Out-Null
+            }
+          }
+
+      - name: Build per-user installer
+        shell: pwsh
+        env:
+          APP_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue |
+            Select-Object -First 1 -ExpandProperty Source
+          $search = @(
+            "$env:ProgramFiles\Inno Setup*\ISCC.exe",
+            "${env:ProgramFiles(x86)}\Inno Setup*\ISCC.exe"
+          )
+          if (-not $iscc) {
+            $iscc = Get-ChildItem -Path $search -ErrorAction SilentlyContinue |
+              Select-Object -First 1 -ExpandProperty FullName
+          }
+          if (-not $iscc) {
+            Write-Host 'ISCC.exe not found; installing Inno Setup with Chocolatey.'
+            choco install innosetup --no-progress -y
+            if ($LASTEXITCODE -ne 0) {
+              throw 'Chocolatey failed to install Inno Setup.'
+            }
+            $iscc = Get-ChildItem -Path $search -ErrorAction SilentlyContinue |
+              Select-Object -First 1 -ExpandProperty FullName
+          }
+          if (-not $iscc) {
+            throw 'ISCC.exe was not found after installing Inno Setup.'
+          }
+
+          Write-Host "Using $iscc"
+          & $iscc "/DAppVersion=$env:APP_VERSION" 'packaging\windows\ShtrihPrintSync.iss'
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC failed with exit code $LASTEXITCODE."
+          }
+
+          $setup = Get-Item 'dist\installer\ShtrihPrintSync-Setup.exe'
+          if ($setup.Length -lt 1MB) {
+            throw "Installer is unexpectedly small ($($setup.Length) bytes)."
+          }
+          $productVersion = $setup.VersionInfo.ProductVersion
+          if ($productVersion -notlike "$($env:APP_VERSION)*") {
+            throw "Installer product version '$productVersion' does not match '$env:APP_VERSION'."
+          }
+          Write-Host "Installer ready: $($setup.FullName) ($($setup.Length) bytes, version $productVersion)."
+
+      - name: Stage release assets and checksums
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force 'dist\release' | Out-Null
+          Copy-Item 'dist\windows\ShtrihPrintSync.exe' 'dist\release\ShtrihPrintSync.exe'
+          Copy-Item 'dist\installer\ShtrihPrintSync-Setup.exe' 'dist\release\ShtrihPrintSync-Setup.exe'
+
+          $names = @('ShtrihPrintSync.exe', 'ShtrihPrintSync-Setup.exe')
+          $lines = foreach ($name in $names) {
+            $path = Join-Path 'dist\release' $name
+            $hash = (Get-FileHash -Path $path -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $name"
+          }
+          $checksumPath = Join-Path $PWD 'dist\release\SHA256SUMS.txt'
+          $content = ($lines -join "`n") + "`n"
+          [System.IO.File]::WriteAllText(
+            $checksumPath,
+            $content,
+            [System.Text.UTF8Encoding]::new($false)
+          )
+          Get-ChildItem 'dist\release' | Format-Table Name, Length
+
+      - name: Upload Windows release assets
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-release
+          path: dist/release/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Windows release assets
+        uses: actions/download-artifact@v7
+        with:
+          name: windows-release
+          path: release-assets
+
+      - name: Create release from the existing tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          ls -l release-assets
+          gh release create "$TAG" \
+            release-assets/ShtrihPrintSync.exe \
+            release-assets/ShtrihPrintSync-Setup.exe \
+            release-assets/SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --generate-notes \
+            --title "Shtrih Print Sync $TAG"

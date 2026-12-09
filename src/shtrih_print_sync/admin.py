@@ -101,6 +101,8 @@ SCALE_TRANSPORT_NAMES = {
 class SettingsPage(QWidget):
     saved = Signal()
     busy_changed = Signal(bool)
+    update_requested = Signal()
+    release_requested = Signal()
 
     def __init__(self, storage: LocalSettings, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -144,6 +146,7 @@ class SettingsPage(QWidget):
                 "profiles": self._profiles_tab,
                 "scales": self._scales_tab,
                 "diagnostics": self._diagnostics_tab,
+                "updates": self._updates_tab,
             }[section]
         )
 
@@ -189,6 +192,7 @@ class SettingsPage(QWidget):
             ("Весы", self._build_scales_panel()),
             ("Доступ", self._build_password_panel()),
             ("Диагностика", self._build_diagnostics_panel()),
+            ("Обновления", self._build_updates_panel()),
         ):
             content = QWidget()
             content.setObjectName("settingsTab")
@@ -210,6 +214,8 @@ class SettingsPage(QWidget):
                 self._scales_tab = index
             elif title == "Диагностика":
                 self._diagnostics_tab = index
+            elif title == "Обновления":
+                self._updates_tab = index
         editor.addWidget(self._tabs, 1)
         self._operation_error = self._error_label()
         editor.addWidget(self._operation_error)
@@ -603,6 +609,43 @@ class SettingsPage(QWidget):
         layout.addWidget(self._password_error)
         layout.addLayout(row)
         return panel
+
+    def _build_updates_panel(self) -> QFrame:
+        panel, layout = self._panel("Обновления программы")
+        self._installed_version = QLabel()
+        layout.addWidget(self._installed_version)
+        hint = QLabel(
+            "При запуске программа проверяет стабильные выпуски на GitHub. "
+            "Чтобы установить новую версию, завершите работу с весами и закройте "
+            "программу перед запуском скачанного установщика."
+        )
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        self._update_status = QLabel()
+        self._update_status.setWordWrap(True)
+        layout.addWidget(self._update_status)
+        row = QHBoxLayout()
+        self._check_update = QPushButton("Проверить обновления")
+        self._check_update.clicked.connect(self.update_requested.emit)
+        row.addWidget(self._check_update)
+        self._open_release = QPushButton("Открыть страницу релиза")
+        self._open_release.clicked.connect(self.release_requested.emit)
+        self._open_release.hide()
+        row.addWidget(self._open_release)
+        row.addStretch()
+        layout.addLayout(row)
+        return panel
+
+    def set_installed_version(self, version: str | None) -> None:
+        self._installed_version.setText(f"Текущая версия: {version or 'не определена'}")
+
+    def set_update_status(self, message: str, *, checking: bool = False) -> None:
+        self._update_status.setText(message)
+        self._check_update.setEnabled(not checking)
+
+    def set_update_link(self, *, available: bool, enabled: bool) -> None:
+        self._open_release.setVisible(available)
+        self._open_release.setEnabled(enabled)
 
     def _build_diagnostics_panel(self) -> QFrame:
         panel, layout = self._panel("Диагностика")

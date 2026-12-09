@@ -4,12 +4,12 @@ from collections.abc import Callable, Iterator
 from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
 from types import SimpleNamespace
 from urllib.parse import parse_qs, unquote, urlsplit
 
 import pytest
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QUrl
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -25,6 +25,7 @@ from shtrih_print_sync.gui import (
 )
 from shtrih_print_sync.jobs import Action, Outcome, SecretReader
 from shtrih_print_sync.local import History, LocalSettings, write_json
+from shtrih_print_sync.updates import Update, UpdateCheckError
 
 
 @pytest.fixture(scope="module")
@@ -617,8 +618,9 @@ def test_diagnostics_settings_persist_from_gui(
     try:
         page._auth_password.setText("test-password")
         page._auth_button.click()
-        assert page._tabs.count() == 5
+        assert page._tabs.count() == 6
         assert page._diagnostics_tab == 4
+        assert page._updates_tab == 5
         page._tabs.setCurrentIndex(page._diagnostics_tab)
         assert load_log_settings(tmp_path) == LogSettings()
 
@@ -633,5 +635,126 @@ def test_diagnostics_settings_persist_from_gui(
         page._load_diagnostics()
         assert page._log_level.currentData() == "DEBUG"
         assert page._log_limit.value() == 200
+    finally:
+        window.discard_and_close()
+
+
+def test_manual_update_check_shows_banner_and_opens_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qt: QApplication
+) -> None:
+    monkeypatch.setattr(
+        "shtrih_print_sync.local.WinVaultKeyring",
+        lambda: SimpleNamespace(get_password=lambda *_: "test-secret"),
+    )
+    release = Update(
+        "0.2.0",
+        "https://github.com/thegrayfoxxx/shtrih-print-sync/releases/tag/v0.2.0",
+    )
+    checked: list[str] = []
+    gate = Event()
+
+    async def check(current_version: str) -> Update:
+        checked.append(current_version)
+        gate.wait(timeout=5)
+        return release
+
+    opened: list[str] = []
+
+    def open_url(url: QUrl) -> bool:
+        opened.append(url.toString())
+        return True
+
+    monkeypatch.setattr("shtrih_print_sync.gui.installed_version", lambda: "0.1.0")
+    monkeypatch.setattr("shtrih_print_sync.gui.check_for_update", check)
+    monkeypatch.setattr(
+        "shtrih_print_sync.gui.QDesktopServices",
+        SimpleNamespace(openUrl=open_url),
+    )
+    storage = LocalSettings(tmp_path)
+    storage.set_admin_password("test-password")
+    window = OperatorWindow(storage, History(tmp_path / "updates.sqlite3"))
+    page = window.settings
+    window.show()
+    try:
+        assert window._update_job is None
+        assert page._update_status.text() == ""
+        window.nav_buttons[2].click()
+        assert page._auth_panel.isVisible()
+        assert not page._editor.isVisible()
+
+        page._auth_password.setText("test-password")
+        page._auth_button.click()
+        assert page._editor.isVisible()
+        assert page._tabs.count() == 6
+        assert page._updates_tab == 5
+        page._tabs.setCurrentIndex(page._updates_tab)
+        assert page._installed_version.text() == "Текущая версия: 0.1.0"
+
+        page._check_update.click()
+        wait_for(lambda: checked == ["0.1.0"])
+        assert window._update_job is not None
+        assert page._update_status.text() == "Проверяем обновления…"
+        assert not page._check_update.isEnabled()
+        assert window.isEnabled()
+
+        gate.set()
+        wait_for(lambda: window._update_job is None)
+        assert page._update_status.text() == "Доступна версия 0.2.0."
+        assert window.update_message.text() == "Доступна версия 0.2.0."
+        assert window.update_notice.isVisible()
+        assert window.update_release.isEnabled()
+        assert page._open_release.isVisible()
+        assert page._open_release.isEnabled()
+
+        page._open_release.click()
+        window.update_release.click()
+        assert opened == [release.url, release.url]
+    finally:
+        gate.set()
+        window.discard_and_close()
+
+
+def test_update_check_failure_keeps_application_usable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qt: QApplication
+) -> None:
+    monkeypatch.setattr(
+        "shtrih_print_sync.local.WinVaultKeyring",
+        lambda: SimpleNamespace(get_password=lambda *_: "test-secret"),
+    )
+    message = "Не удалось проверить обновления на GitHub."
+    checked: list[str] = []
+
+    async def check(current_version: str) -> Update | None:
+        checked.append(current_version)
+        raise UpdateCheckError(message)
+
+    monkeypatch.setattr("shtrih_print_sync.gui.installed_version", lambda: "0.1.0")
+    monkeypatch.setattr("shtrih_print_sync.gui.check_for_update", check)
+    storage = LocalSettings(tmp_path)
+    storage.set_admin_password("test-password")
+    window = OperatorWindow(storage, History(tmp_path / "offline.sqlite3"))
+    page = window.settings
+    window.show()
+    try:
+        window.nav_buttons[2].click()
+        page._auth_password.setText("test-password")
+        page._auth_button.click()
+        page._tabs.setCurrentIndex(page._updates_tab)
+
+        page._check_update.click()
+        wait_for(lambda: window._update_job is None)
+        assert checked == ["0.1.0"]
+        assert page._update_status.text() == message
+        assert page._check_update.isEnabled()
+        assert not window.update_notice.isVisible()
+        assert not page._open_release.isVisible()
+        assert window.isEnabled()
+        assert window.nav_buttons[0].isEnabled()
+
+        window.nav_buttons[0].click()
+        assert window.pages.currentWidget() is window.exchange
+        window.nav_buttons[2].click()
+        assert page._auth_panel.isVisible()
+        assert not page._editor.isVisible()
     finally:
         window.discard_and_close()

@@ -1,0 +1,74 @@
+# Windows installer
+
+`ShtrihPrintSync.iss` is the Inno Setup source for the per-user x64 installer.
+It installs only for the current Windows user into
+`%LOCALAPPDATA%\Programs\ShtrihPrintSync`, creates a Start menu shortcut and an
+optional desktop shortcut, and leaves `%LOCALAPPDATA%\shtrih-print-sync`
+(settings, history, diagnostics, credentials) untouched.
+
+The installer installs only `ShtrihPrintSync.exe` and `LICENSE.txt`. It does not
+install, replace or modify DrvLP / `AddIn.DrvLP`.
+
+## Prerequisites
+
+Build the portable executable first, from the repository root:
+
+```powershell
+uv sync --locked
+uv run --locked --group build pyinstaller --onefile --windowed --name ShtrihPrintSync --copy-metadata shtrih-print-sync --collect-data shtrih_print_sync --collect-data shtrih_print_sdk --specpath build --distpath dist/windows src/shtrih_print_sync/__main__.py
+```
+
+Requirements for the installer step:
+
+- `dist\windows\ShtrihPrintSync.exe` exists;
+- the repository root contains `LICENSE` (it is installed as `LICENSE.txt`);
+- Inno Setup 6.3 or newer is installed (required for
+  `x64compatible`). In CI, `ISCC.exe` is discovered on
+  `PATH`, in `%ProgramFiles%\Inno Setup*\`, or in
+  `%ProgramFiles(x86)%\Inno Setup*\`; otherwise the workflow installs Inno
+  Setup with Chocolatey.
+
+## Compile
+
+ISCC parameter:
+
+- `/DAppVersion=<X.Y.Z>` — installer/version resource version. Pass the same
+  version as the stable tag and `pyproject.toml`.
+- `/DPortableExe=<path>` — optional override for the input executable when
+  building from a separate output directory.
+
+Working directory: the repository root. Script path is relative to it, and the
+script's `OutputDir` is relative to the script location.
+
+```powershell
+$version = (uv run --locked python -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])").Trim()
+& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" "packaging\windows\ShtrihPrintSync.iss"
+if ($LASTEXITCODE -ne 0) { throw "ISCC failed: $LASTEXITCODE" }
+```
+
+If `ISCC.exe` is on `PATH`, use `iscc.exe` instead of the absolute path. It is
+also valid to run from `packaging\windows` with
+`ISCC.exe /DAppVersion=<version> ShtrihPrintSync.iss`; the output directory
+stays `dist\installer`.
+
+Output:
+
+- `dist\installer\ShtrihPrintSync-Setup.exe` — the exact release asset name.
+
+The portable asset remains `dist\windows\ShtrihPrintSync.exe` and must be
+uploaded unchanged as `ShtrihPrintSync.exe`.
+
+## Behavior contract
+
+- `PrivilegesRequired=lowest`; no administrator rights, no elevation prompt.
+- `DefaultDirName={localappdata}\Programs\ShtrihPrintSync`.
+- Stable `AppId={{3A901018-B28A-4C92-B32E-A11CF8589181}`; do not change it.
+- `CloseApplications=no` and `RestartApplications=no`; a running app is never
+  force-closed or restarted.
+- No `[UninstallDelete]` entry for application data; uninstall removes only
+  files installed into `{app}`.
+- No `LicenseFile` page; MIT text is installed as `LICENSE.txt`, not used as a
+  blocking acceptance step.
+- No silent-install directives or unattended deployment flags.
+- No signing configuration. Add a `SignTool` only when a real trusted code
+  signing certificate is available; do not assume one exists.
