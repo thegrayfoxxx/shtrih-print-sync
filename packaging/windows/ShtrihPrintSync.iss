@@ -88,7 +88,7 @@ Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(
 ; Self-update only: restart the app after a successful silent update. The
 ; normal entry above is skipped in silent mode, so this one is needed for the
 ; /SHTRIHUPDATE=1 handoff. It does not appear for a normal install.
-Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(AppName, '&', '&&')}}"; Flags: nowait postinstall; Check: ShouldRestartAfterUpdate
+Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(AppName, '&', '&&')}}"; Flags: nowait postinstall runascurrentuser; Check: ShouldRestartAfterUpdate
 
 [Code]
 const
@@ -103,6 +103,8 @@ function WaitForSingleObject(hHandle: THandle; dwMilliseconds: DWORD): DWORD;
   external 'WaitForSingleObject@kernel32.dll stdcall';
 function CloseHandle(hObject: THandle): BOOL;
   external 'CloseHandle@kernel32.dll stdcall';
+function SetEnvironmentVariableW(lpName, lpValue: String): BOOL;
+  external 'SetEnvironmentVariableW@kernel32.dll stdcall';
 
 function IsUpdateInstall: Boolean;
 begin
@@ -186,6 +188,10 @@ begin
     Result := 'Self-update cannot continue: the application launcher is still running. Close it and retry.';
     Exit;
   end;
+  { Setup can inherit the old onefile environment. Force the restarted
+    application to unpack again instead of loading from the deleted directory. }
+  if not SetEnvironmentVariableW('PYINSTALLER_RESET_ENVIRONMENT', '1') then
+    Result := 'Self-update cannot continue: failed to prepare the application restart.';
 end;
 
 function ShouldRestartAfterUpdate: Boolean;
