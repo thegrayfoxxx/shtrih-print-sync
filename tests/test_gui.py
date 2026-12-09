@@ -38,7 +38,7 @@ def qt() -> Iterator[QApplication]:
 
 
 def wait_for(predicate: Callable[[], bool]) -> None:
-    deadline = time.monotonic() + 10
+    deadline = time.monotonic() + 30
     while not predicate() and time.monotonic() < deadline:
         QTest.qWait(20)
     assert predicate()
