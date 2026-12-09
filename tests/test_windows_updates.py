@@ -174,7 +174,7 @@ def test_launch_installer_passes_update_contract(
             INSTALLER,
             f"/DIR={INSTALL_DIR}",
             "/CURRENTUSER",
-            "/VERYSILENT",
+            "/SILENT",
             "/SUPPRESSMSGBOXES",
             "/NORESTART",
             "/UPDATEPID=4242",

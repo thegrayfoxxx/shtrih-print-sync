@@ -47,11 +47,12 @@ from .admin import SettingsPage
 from .catalog import CatalogResult
 from .config import Scale, Settings, parse_settings
 from .diagnostics import Trace, resolve_report
-from .icons import app_icon, glyph_icon, icon_button, set_button_icon
+from .icons import app_icon, glyph_icon, icon_button
 from .jobs import (
     Action,
     HistoryAction,
     Outcome,
+    ScaleProgress,
     data_dir,
     describe_error,
     operation_lock,
@@ -59,7 +60,7 @@ from .jobs import (
     run_scales,
 )
 from .local import History, LocalSettings
-from .update_package import download_update
+from .update_package import UpdateProgress, download_update
 from .update_preferences import load_update_preferences
 from .updates import (
     LATEST_RELEASE_URL,
@@ -199,7 +200,7 @@ class ExchangePage(QWidget):
         self.rows: dict[str, int] = {}
         self.outcomes: dict[str, Outcome] = {}
         self.details_text: dict[str, str] = {}
-        self.events: SimpleQueue[str | Outcome] = SimpleQueue()
+        self.events: SimpleQueue[str | ScaleProgress | Outcome] = SimpleQueue()
         self.job: Future[Any] | None = None
         self.job_action = ""
         self.action: Action = "sync"
@@ -218,26 +219,20 @@ class ExchangePage(QWidget):
         layout.addWidget(self.write_summary)
         controls = QHBoxLayout()
         controls.setSpacing(8)
-        self.prepare_button = icon_button(
-            "Подготовить выгрузку", "prepare", "secondaryButton"
-        )
-        self.prepare_button.setToolTip(
-            "Прочитать товары и цены из 1С. Весы при этом не изменяются."
-        )
-        self.prepare_button.clicked.connect(self.prepare)
         self.upload_button = icon_button(
             "Выгрузить на выбранные весы", "export", "primaryButton"
         )
-        self.upload_button.setToolTip(
-            "Записать на выбранные весы ровно тот ассортимент, который подготовлен."
-        )
         self.upload_button.clicked.connect(self.upload)
+        self.cancel_upload_button = icon_button(
+            "Отменить выгрузку", "back", "secondaryButton"
+        )
+        self.cancel_upload_button.clicked.connect(self.cancel_upload)
         self.retry_button = icon_button(
             "Повторить выгрузку", "refresh", "secondaryButton"
         )
         self.retry_button.setToolTip(
             "Повторить на неудачных весах с тем же подготовленным ассортиментом. "
-            "Для нового чтения из 1С нажмите «Подготовить выгрузку»."
+            "Основная кнопка заново читает товары и цены из 1С."
         )
         self.retry_button.clicked.connect(self.retry)
         self.check_button = icon_button(
@@ -249,8 +244,8 @@ class ExchangePage(QWidget):
         )
         self.settings_button.clicked.connect(self.open_settings)
         for control in (
-            self.prepare_button,
             self.upload_button,
+            self.cancel_upload_button,
             self.retry_button,
             self.check_button,
         ):
@@ -400,7 +395,7 @@ class ExchangePage(QWidget):
         if self.rows:
             self.status.setText(
                 f"Включено устройств: {len(self.rows)}. "
-                "Отметьте весы и нажмите «Подготовить выгрузку»."
+                "Отметьте весы и нажмите «Выгрузить на выбранные весы»."
             )
         elif self.setup_section == "profiles":
             self.status.setText(
@@ -454,15 +449,19 @@ class ExchangePage(QWidget):
         retry_keys = self._retry_ready()
         ready = bool(ready_keys)
         retry = bool(retry_keys)
-        role = "secondaryButton" if ready else "primaryButton"
-        if self.prepare_button.objectName() != role:
-            self.prepare_button.setObjectName(role)
-            set_button_icon(self.prepare_button, "prepare")
-            style = self.prepare_button.style()
-            style.unpolish(self.prepare_button)
-            style.polish(self.prepare_button)
-        self.prepare_button.setVisible(bool(self.rows))
-        self.upload_button.setVisible(ready or (self.job_action == "upload" and busy))
+        confirm = ready and not busy
+        self.upload_button.setVisible(bool(self.rows))
+        self.upload_button.setText(
+            "Подтвердить частичную выгрузку"
+            if confirm
+            else "Выгрузить на выбранные весы"
+        )
+        self.upload_button.setToolTip(
+            "Записать только данные из сводки."
+            if confirm
+            else "Получить товары и цены из 1С и записать их на отмеченные весы."
+        )
+        self.cancel_upload_button.setVisible(confirm)
         self.retry_button.setVisible(bool(self.retry_keys) and not ready)
         self.retry_button.setText(f"Повторить выгрузку ({len(retry_keys)})")
         self.check_button.setVisible(bool(self.rows) and not ready)
@@ -470,10 +469,9 @@ class ExchangePage(QWidget):
         self.selection_bar.setVisible(bool(self.rows))
         self.select_all_button.setVisible(len(self.rows) > 1)
         self.clear_selection_button.setVisible(len(self.rows) > 1)
-        self.prepare_button.setEnabled(
+        self.upload_button.setEnabled(
             not busy and self.settings is not None and bool(selected)
         )
-        self.upload_button.setEnabled(not busy and ready)
         self.retry_button.setEnabled(not busy and retry)
         self.check_button.setEnabled(
             not busy and self.settings is not None and bool(selected)
@@ -497,7 +495,6 @@ class ExchangePage(QWidget):
         if self.write_summary.toPlainText() != summary:
             self.write_summary.setPlainText(summary)
         self.write_summary.setVisible(bool(summary))
-        self.status.setVisible(busy or not ready)
 
     def _write_summary_text(
         self, ready_keys: list[str], retry_keys: list[str], selected: list[str]
@@ -552,7 +549,7 @@ class ExchangePage(QWidget):
         if self.loading or self.updating or item.column() != 0:
             return
         if self.prepared_keys:
-            self.invalidate_prepare("Выбор весов изменён. Подготовьте данные заново.")
+            self.invalidate_prepare("Выбор весов изменён. Запустите новую выгрузку.")
         self.update_buttons()
 
     def select_all(self) -> None:
@@ -574,7 +571,7 @@ class ExchangePage(QWidget):
         finally:
             self.updating = False
         if self.prepared_keys:
-            self.invalidate_prepare("Выбор весов изменён. Подготовьте данные заново.")
+            self.invalidate_prepare("Выбор весов изменён. Запустите новую выгрузку.")
         else:
             self.update_buttons()
 
@@ -596,7 +593,18 @@ class ExchangePage(QWidget):
         self.scales.clearSelection()
         self.details.hide()
 
-    def prepare(self) -> None:
+    def cancel_upload(self) -> None:
+        if self.job is None and self.prepared_keys:
+            self.invalidate_prepare("Выгрузка отменена. Данные на весах не изменены.")
+
+    def upload(self) -> None:
+        """Прочитать свежие данные либо подтвердить показанную частичную выгрузку."""
+        if self.prepared_keys:
+            self._start_upload(self.upload_keys())
+        else:
+            self._start_prepare()
+
+    def _start_prepare(self) -> None:
         settings = self.settings
         if settings is None or self.job is not None:
             return
@@ -618,6 +626,7 @@ class ExchangePage(QWidget):
                 key, "Подготовка…", detail="Идёт чтение товаров и цен из 1С."
             )
         self.status.setText("Подготовка: чтение товаров и цен из 1С…")
+        self.progress.setRange(0, 0)
         self.progress.show()
         self.job = self.executor.submit(
             self._prepare, settings, keys, self.storage.get_secret
@@ -635,19 +644,13 @@ class ExchangePage(QWidget):
             )
         return result, trace.reference
 
-    def upload(self) -> None:
-        """Выгрузить подготовленный снимок на выбранные весы."""
-        self._start_upload(self.upload_keys())
-
     def retry(self) -> None:
-        """Повторить на неудачных весах, используя тот же подготовленный снимок.
+        """Повторить запись на неудачных весах с теми же данными."""
+        if self.job is None:
+            self.history_failed = False
+            self._start_upload(self._retry_ready())
 
-        Обычная повторная выгрузка на все весы требует нового «Подготовить
-        выгрузку», чтобы не отправить устаревший ассортимент.
-        """
-        self._start_upload(self._retry_ready())
-
-    def _start_upload(self, keys: list[str]) -> None:
+    def _start_upload(self, keys: list[str], *, continuing: bool = False) -> None:
         settings = self.settings
         if (
             settings is None
@@ -667,7 +670,6 @@ class ExchangePage(QWidget):
         self.action = "sync"
         self.active_keys = keys
         self.retry_keys = [key for key in self.retry_keys if key not in keys]
-        self.history_failed = False
         self.scales.clearSelection()
         self.details.hide()
         for key in keys:
@@ -678,6 +680,8 @@ class ExchangePage(QWidget):
                 detail="Подготовленный ассортимент будет записан на весы.",
             )
         self.status.setText("Выгрузка подготовленного ассортимента…")
+        self.progress.setRange(0, len(keys))
+        self.progress.setValue(0)
         self.progress.show()
         self.job = self.executor.submit(
             run_scales,
@@ -689,9 +693,11 @@ class ExchangePage(QWidget):
             self.events.put,
             prepared=self.prepared,
             diagnostics_directory=self.storage.path.parent,
+            on_scale_progress=self.events.put,
         )
         self.update_buttons()
-        self.busy_changed.emit(True)
+        if not continuing:
+            self.busy_changed.emit(True)
         self.timer.start(80)
 
     def check(self) -> None:
@@ -713,6 +719,7 @@ class ExchangePage(QWidget):
                 key, "Ожидание проверки", detail="Проверка связи не меняет весы."
             )
         self.status.setText("Проверка связи с весами…")
+        self.progress.setRange(0, 0)
         self.progress.show()
         self.job = self.executor.submit(
             run_scales,
@@ -748,8 +755,18 @@ class ExchangePage(QWidget):
                 break
             if isinstance(event, str):
                 self.status.setText(event)
+            elif isinstance(event, ScaleProgress):
+                assert self.settings is not None
+                name = self.settings.scales[event.key].name
+                self.status.setText(
+                    f"{name} ({event.index} из {event.total}): {event.message}"
+                )
+                self.set_result(event.key, event.message)
+                self.show_details()
             else:
                 self.show_outcome(event)
+                if self.job_action == "upload":
+                    self.progress.setValue(self.progress.value() + 1)
         if not finished:
             return
         action = self.job_action
@@ -764,7 +781,9 @@ class ExchangePage(QWidget):
             self.fail_job("Операция прервана. Обратитесь к администратору.")
         else:
             if action == "prepare":
-                self.finish_prepare(*result)
+                if self.finish_prepare(*result):
+                    self._start_upload(self.upload_keys(), continuing=True)
+                    return
             elif action == "upload":
                 self.finish_upload()
             else:
@@ -787,7 +806,7 @@ class ExchangePage(QWidget):
             self.prepared_keys.clear()
             self.status.setText(
                 f"Выгрузка прервана. {message} "
-                "Повторите неудачные весы или подготовьте данные заново."
+                "Повторите на весах с ошибками или запустите новую выгрузку."
             )
         else:
             self.status.setText(f"Проверка прервана. {message}")
@@ -805,15 +824,15 @@ class ExchangePage(QWidget):
 
     def finish_prepare(
         self, prepared: dict[str, CatalogResult | str], reference: str
-    ) -> None:
+    ) -> bool:
         settings = self.settings
         if settings is None:
-            return
+            return False
         self.prepared = dict(prepared) if isinstance(prepared, dict) else {}
         self.prepared_keys = list(self.active_keys)
         self.prepared_results.clear()
         ready = 0
-        failed = 0
+        has_skips = False
         for key in self.prepared_keys:
             profile = settings.scales[key].profile
             result = self.prepared.get(profile)
@@ -822,7 +841,6 @@ class ExchangePage(QWidget):
                 self.prepared[profile] = result
             self.prepared_results[key] = result
             if isinstance(result, str):
-                failed += 1
                 detail = result
                 self.set_result(
                     key,
@@ -834,6 +852,7 @@ class ExchangePage(QWidget):
                 ready += 1
                 message = f"Подготовлено · {len(result.products)} товаров"
                 if result.skipped:
+                    has_skips = True
                     message += f" · пропущено {len(result.skipped)}"
                 detail = (
                     f"Ассортимент: {profile_title(settings, profile)}.\n"
@@ -856,23 +875,20 @@ class ExchangePage(QWidget):
                 ),
                 journal_target(key, settings.scales[key]),
             )
-        if ready:
-            if failed:
-                self.status.setText(
-                    f"Подготовлено для {ready} из {len(self.prepared_keys)} весов. "
-                    "Выгрузка запишет данные только на весы из сводки."
-                )
-            else:
-                self.status.setText(
-                    f"Подготовлено для {ready} весов. "
-                    "Проверьте данные и нажмите «Выгрузить на выбранные весы»."
-                )
-        else:
-            self.status.setText("Подготовка не удалась. Исправьте ошибки и повторите.")
         if not ready:
+            self.status.setText("Подготовка не удалась. Исправьте ошибки и повторите.")
             row = self._first_row(self._failed_keys())
+            self.prepared_keys.clear()
             if row is not None:
                 self.scales.selectRow(row)
+            return False
+        if has_skips or ready < len(self.prepared_keys):
+            self.status.setText(
+                "Выгрузка будет частичной. Проверьте сводку и подтвердите запись "
+                "или отмените выгрузку. Подробности — в строках весов."
+            )
+            return False
+        return True
 
     def _failed_keys(self) -> list[str]:
         return [
@@ -899,17 +915,17 @@ class ExchangePage(QWidget):
             if key in self.outcomes and self.outcomes[key].ok
         )
         journal = " Журнал недоступен." if self.history_failed else ""
+        excluded = len(self.prepared_keys) - len(self.active_keys)
+        summary = f"Выгрузка: успешно на {ok} из {len(self.active_keys)} устройств."
+        if excluded > 0:
+            summary += f" Не подготовлено: {excluded}."
         if self.retry_keys:
             self.status.setText(
-                f"Выгрузка: успешно на {ok} из {len(self.active_keys)} устройств. "
-                "Повторите на отмеченных весах с ошибками "
-                f"или подготовьте новую выгрузку.{journal}"
+                f"{summary} Повторите на отмеченных весах с ошибками "
+                f"или запустите новую выгрузку.{journal}"
             )
         else:
-            self.status.setText(
-                f"Выгрузка: успешно на {ok} из {len(self.active_keys)} устройств. "
-                f"Для новой выгрузки нажмите «Подготовить выгрузку».{journal}"
-            )
+            self.status.setText(summary + journal)
         self.prepared_keys.clear()
 
     def finish_check(self) -> None:
@@ -1146,8 +1162,15 @@ class OperatorWindow(QMainWindow):
         self.update_notice.setObjectName("panel")
         update_layout = QHBoxLayout(self.update_notice)
         self.update_message = label("")
-        self.update_message.setWordWrap(True)
-        update_layout.addWidget(self.update_message, 1)
+        update_status = QVBoxLayout()
+        update_status.addWidget(self.update_message)
+        self.update_progress = QProgressBar()
+        self.update_progress.setRange(0, 100)
+        self.update_progress.setTextVisible(False)
+        self.update_progress.setFixedHeight(5)
+        self.update_progress.hide()
+        update_status.addWidget(self.update_progress)
+        update_layout.addLayout(update_status, 1)
         self.update_install = icon_button(
             "Установить и перезапустить", "export", "primaryButton"
         )
@@ -1202,6 +1225,7 @@ class OperatorWindow(QMainWindow):
         self._update_job: Future[ReleaseCheck] | None = None
         self._check_started = 0.0
         self._download_job: Future[Path] | None = None
+        self._download_events: SimpleQueue[UpdateProgress] = SimpleQueue()
         self._downloaded_installer: Path | None = None
         self._manual_install = False
         self._deferred_version: str | None = None
@@ -1347,7 +1371,14 @@ class OperatorWindow(QMainWindow):
                 self._show_update_check(check, duration=duration)
 
         download = self._download_job
-        if download is not None and download.done():
+        download_finished = download is not None and download.done()
+        while True:
+            try:
+                progress = self._download_events.get_nowait()
+            except Empty:
+                break
+            self._show_download_progress(progress)
+        if download is not None and download_finished:
             self._download_job = None
             try:
                 self._downloaded_installer = download.result()
@@ -1356,7 +1387,7 @@ class OperatorWindow(QMainWindow):
             else:
                 self._auto_install_after = monotonic() + AUTO_INSTALL_GRACE_SECONDS
                 self._update_message(
-                    "Обновление готово. Для установки нужен перезапуск."
+                    "Установщик готов. Приложение перезапустится после установки."
                 )
 
         if self._update_job is None and self._download_job is None:
@@ -1384,6 +1415,7 @@ class OperatorWindow(QMainWindow):
             can_install
             and enabled
             and not self.settings.dirty
+            and not self.exchange.prepared_keys
             and self._download_job is None
             and self._update_job is None
         )
@@ -1401,9 +1433,26 @@ class OperatorWindow(QMainWindow):
         else:
             self._install_timer.stop()
 
-    def _update_message(self, message: str, *, checking: bool = False) -> None:
-        self.update_message.setText(message)
-        self.settings.set_update_status(message, checking=checking)
+    def _show_download_progress(self, progress: UpdateProgress) -> None:
+        message = progress.message
+        percent = None
+        if progress.received is not None and progress.total:
+            percent = progress.received * 100 // progress.total
+            mib = 1024 * 1024
+            downloaded = f"{progress.received / mib:.1f}".replace(".", ",")
+            total = f"{progress.total / mib:.1f}".replace(".", ",")
+            message = f"Скачиваем установщик: {percent}% ({downloaded} из {total} МиБ)"
+        self._update_message(message, checking=True, percent=percent)
+
+    def _update_message(
+        self, message: str, *, checking: bool = False, percent: int | None = None
+    ) -> None:
+        if self.update_message.text() != message:
+            self.update_message.setText(message)
+        if percent is not None:
+            self.update_progress.setValue(percent)
+        self.update_progress.setVisible(percent is not None)
+        self.settings.set_update_status(message, checking=checking, percent=percent)
 
     def defer_update(self) -> None:
         if self._update is None:
@@ -1429,24 +1478,22 @@ class OperatorWindow(QMainWindow):
             or target is None
             or self._download_job is not None
             or self._update_job is not None
-            or self.exchange.job is not None
-            or self.settings_busy
-            or self.settings.dirty
-            or QApplication.activeModalWidget() is not None
+            or not (self._manual_install or self._auto_install_enabled())
         ):
             return
-        if not self._manual_install and (
-            not self._auto_install_enabled()
-            or self.pages.currentWidget() is self.settings
-            or self.exchange.prepared_keys
-        ):
+        waiting = self._install_wait_reason()
+        if waiting:
+            self._update_message(f"Установка отложена: {waiting}.")
             return
         if self._downloaded_installer is None:
             self._update_message(
-                f"Скачиваем и проверяем версию {update.version}…", checking=True
+                f"Получаем данные обновления {update.version}…", checking=True
             )
             self._download_job = self._update_executor.submit(
-                asyncio.run, download_update(update, self._data_directory)
+                asyncio.run,
+                download_update(
+                    update, self._data_directory, on_progress=self._download_events.put
+                ),
             )
             self._update_timer.start()
             self._refresh_update_link()
@@ -1455,15 +1502,31 @@ class OperatorWindow(QMainWindow):
             return
         try:
             with operation_lock("exchange"):
+                self._update_message("Запускаем установщик…")
                 launch_installer(self._downloaded_installer, target)
                 self.close()
         except Timeout:
             self._update_message(
                 "Обновление готово. Дождёмся окончания обмена с весами."
             )
-        except OSError:
+        except (OSError, RuntimeError, ValueError):
             self._mark_update_failed("Не удалось запустить установщик обновления.")
             self._refresh_update_link()
+
+    def _install_wait_reason(self) -> str:
+        if self.exchange.job is not None:
+            return "идёт обмен с весами"
+        if self.exchange.prepared_keys:
+            return "выгрузка ждёт подтверждения"
+        if self.settings_busy:
+            return "выполняется операция в настройках"
+        if self.settings.dirty:
+            return "в настройках есть несохранённые изменения"
+        if QApplication.activeModalWidget() is not None:
+            return "открыт диалог"
+        if not self._manual_install and self.pages.currentWidget() is self.settings:
+            return "открыт раздел «Настройки»"
+        return ""
 
     def _mark_update_failed(self, message: str) -> None:
         if self._update is not None:

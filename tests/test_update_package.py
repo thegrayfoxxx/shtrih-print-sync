@@ -121,12 +121,23 @@ def _use_server(monkeypatch: pytest.MonkeyPatch, base: str) -> None:
     monkeypatch.setattr(update_package, "_validate_redirect_url", lambda url: None)
 
 
-def _download(data_directory: Path, version: str = VERSION) -> Path:
+def _download(
+    data_directory: Path,
+    version: str = VERSION,
+    *,
+    on_progress: Callable[[update_package.UpdateProgress], None] | None = None,
+) -> Path:
     update = Update(
         version,
         f"{REPOSITORY}/releases/tag/v{version}",
     )
-    return asyncio.run(update_package.download_update(update, data_directory))
+    return asyncio.run(
+        update_package.download_update(
+            update,
+            data_directory,
+            on_progress=on_progress,
+        )
+    )
 
 
 def _target(data_directory: Path, version: str = VERSION) -> Path:
@@ -163,6 +174,89 @@ def test_download_update_verifies_signature_hash_and_size(
     ]
 
 
+def test_download_update_reports_stages_and_signed_totals(
+    tmp_path: Path,
+    signing_key: ed25519.Ed25519PrivateKey,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    package = b"installer payload" * 10_000
+    manifest = _manifest(VERSION, package)
+    routes = _routes(VERSION, manifest, signing_key.sign(manifest), Reply(package))
+    progress: list[update_package.UpdateProgress] = []
+
+    with _serve(routes) as (base, _):
+        _use_server(monkeypatch, base)
+        result = _download(tmp_path, on_progress=progress.append)
+
+    messages = [item.message for item in progress]
+    manifest_stage = "Скачиваем манифест обновления…"
+    signature_stage = "Скачиваем подпись обновления…"
+    verify_stage = "Проверяем подпись обновления…"
+    download_stage = "Скачиваем установщик обновления…"
+    integrity_stage = "Проверяем целостность установщика…"
+
+    assert messages[0] == manifest_stage
+    assert (
+        messages.index(manifest_stage)
+        < messages.index(signature_stage)
+        < messages.index(verify_stage)
+        < messages.index(download_stage)
+    )
+
+    download = [item for item in progress if item.message == download_stage]
+    assert download[0] == update_package.UpdateProgress(download_stage, 0, len(package))
+    assert download[-1].received == len(package)
+    assert download[-1].total == len(package)
+    received = [item.received for item in download if item.received is not None]
+    assert len(received) == len(download)
+    assert received == sorted(received)
+
+    assert progress[-1] == update_package.UpdateProgress(integrity_stage)
+    other_stages = [item for item in progress if item.message != download_stage]
+    assert all(item.received is None and item.total is None for item in other_stages)
+    assert result == _target(tmp_path)
+    assert result.read_bytes() == package
+
+
+def test_download_progress_is_throttled(
+    tmp_path: Path,
+    signing_key: ed25519.Ed25519PrivateKey,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    package = b"installer payload" * 10_000
+    manifest = _manifest(VERSION, package)
+    routes = _routes(VERSION, manifest, signing_key.sign(manifest), Reply(package))
+    progress: list[update_package.UpdateProgress] = []
+    monkeypatch.setattr(update_package, "_PROGRESS_INTERVAL", 3600.0)
+
+    with _serve(routes) as (base, _):
+        _use_server(monkeypatch, base)
+        _download(tmp_path, on_progress=progress.append)
+
+    download = [
+        item for item in progress if item.message == "Скачиваем установщик обновления…"
+    ]
+    assert [item.received for item in download] == [0, len(package)]
+
+
+def test_cached_package_reports_only_cache_message_without_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = _target(tmp_path)
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"already verified installer")
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    _use_server(monkeypatch, f"http://127.0.0.1:{port}")
+    progress: list[update_package.UpdateProgress] = []
+
+    assert _download(tmp_path, on_progress=progress.append) == target
+    assert progress == [
+        update_package.UpdateProgress("Используем уже скачанный установщик.")
+    ]
+
+
 def test_tampered_manifest_signature_is_rejected(
     tmp_path: Path,
     signing_key: ed25519.Ed25519PrivateKey,
@@ -173,13 +267,19 @@ def test_tampered_manifest_signature_is_rejected(
     signature = signing_key.sign(manifest)
     tampered = manifest[:-1] + b" "
     routes = _routes(VERSION, tampered, signature, Reply(package))
+    progress: list[update_package.UpdateProgress] = []
 
     with _serve(routes) as (base, _):
         _use_server(monkeypatch, base)
         with pytest.raises(UpdateCheckError) as error:
-            _download(tmp_path)
+            _download(tmp_path, on_progress=progress.append)
 
     assert "Подпись обновления недействительна." in str(error.value)
+    messages = [item.message for item in progress]
+    assert messages[-1] == "Проверяем подпись обновления…"
+    assert "Скачиваем установщик обновления…" not in messages
+    assert "Проверяем целостность установщика…" not in messages
+    assert all(item.received is None and item.total is None for item in progress)
     _assert_no_package(tmp_path)
 
 

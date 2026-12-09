@@ -90,11 +90,16 @@ class FakeScale:
         return SimpleNamespace(entries=tuple(entries))
 
 
-def _run_scales(tmp_path, monkeypatch, fake, device, products):
+def _run_scales(
+    tmp_path, monkeypatch, fake, device, products, *, on_scale_progress=None
+):
     monkeypatch.setattr(scale_module, "open_scale", lambda *_: nullcontext(fake))
     monkeypatch.setattr(jobs, "operation_lock", lambda _name: nullcontext())
     outcomes = []
     settings = Settings(SOURCE, {"retail": PROFILE}, {"scale": device})
+    progress = (
+        {} if on_scale_progress is None else {"on_scale_progress": on_scale_progress}
+    )
     jobs.run_scales(
         settings,
         ["scale"],
@@ -104,6 +109,7 @@ def _run_scales(tmp_path, monkeypatch, fake, device, products):
         outcomes.append,
         prepared={"retail": CatalogResult(products, [])},
         diagnostics_directory=tmp_path,
+        **progress,
     )
     (outcome,) = outcomes
     return outcome
@@ -376,3 +382,58 @@ def test_lookup_new_plu_only_rejects_plu_of_another_product(tmp_path, monkeypatc
     assert "ПЛУ 1 занят другим товаром" in outcome.message
     assert fake.lookups == Counter()
     assert fake.writes == []
+
+
+def test_scale_progress_reports_stages_and_confirmed_count(tmp_path, monkeypatch):
+    existing = ExtendedPlu(
+        number=1, item_code=100, name="Старое название", price_minor=8000
+    )
+    unchanged = ExtendedPlu(number=2, item_code=200, name="Товар 2", price_minor=20000)
+    fake = FakeScale([existing, unchanged])
+    products = [Product(1, 100, "Товар 1", 12900), Product(2, 200, "Товар 2", 20000)]
+    events = []
+
+    outcome = _run_scales(
+        tmp_path,
+        monkeypatch,
+        fake,
+        DEVICE,
+        products,
+        on_scale_progress=events.append,
+    )
+
+    assert outcome.ok
+    assert all(isinstance(event, jobs.ScaleProgress) for event in events)
+    assert {(event.key, event.index, event.total) for event in events} == {
+        ("scale", 1, 1)
+    }
+    messages = [event.message for event in events]
+    assert messages[0] == "Подключение к весам…"
+    assert "Сверка ассортимента с весами…" in messages
+    assert "Сверка ассортимента: 1 из 2…" in messages
+    assert "Сверка ассортимента: 2 из 2…" in messages
+    assert "Запись и проверка изменённых ПЛУ: 1…" in messages
+    assert messages[-1] == "Запись и проверка: подтверждено 2 из 2."
+
+
+def test_batch_scale_progress_uses_stages_without_percentage(tmp_path, monkeypatch):
+    fake = FakeScale()
+    products = [Product(1, 100, "Товар 1", 12900), Product(2, 200, "Товар 2", 20000)]
+    events = []
+
+    outcome = _run_scales(
+        tmp_path,
+        monkeypatch,
+        fake,
+        replace(DEVICE, batch_upload=True),
+        products,
+        on_scale_progress=events.append,
+    )
+
+    assert outcome.ok
+    messages = [event.message for event in events]
+    assert messages[0] == "Подключение к весам…"
+    assert "Сверка ассортимента с весами…" in messages
+    assert "Запись блока изменённых ПЛУ: 2 и контрольное чтение…" in messages
+    assert messages[-1] == "Запись и проверка: подтверждено 2 из 2."
+    assert all("%" not in message for message in messages)

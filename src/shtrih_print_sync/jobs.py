@@ -4,6 +4,7 @@ import asyncio
 import os
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Literal
 from uuid import UUID
@@ -32,6 +33,14 @@ class Outcome:
     ok: bool
     message: str
     diagnostics: str = ""
+
+
+@dataclass(frozen=True)
+class ScaleProgress:
+    key: str
+    message: str
+    index: int
+    total: int
 
 
 def data_dir() -> Path:
@@ -145,10 +154,17 @@ def run_scales(
     *,
     prepared: dict[str, CatalogResult | str] | None = None,
     diagnostics_directory: Path | None = None,
+    on_scale_progress: Callable[[ScaleProgress], None] | None = None,
 ) -> None:
     directory = (
         diagnostics_directory if diagnostics_directory is not None else data_dir()
     )
+    total = len(keys)
+
+    def report_scale(key: str, index: int, message: str) -> None:
+        if on_scale_progress is not None:
+            on_scale_progress(ScaleProgress(key, message, index, total))
+
     with operation_lock("exchange"):
         catalogs: dict[str, CatalogResult | str] = {}
         if action == "sync":
@@ -160,7 +176,7 @@ def run_scales(
                     )
             else:
                 catalogs = prepared
-        for key in keys:
+        for index, key in enumerate(keys, 1):
             scale = settings.scales[key]
             on_progress(
                 f"{scale.name}: {'проверка связи' if action == 'check' else 'выгрузка'}…"
@@ -173,6 +189,7 @@ def run_scales(
                 try:
                     with trace.step(title):
                         if action == "check":
+                            report_scale(key, index, "Подключение к весам…")
                             capacity = check_scale(
                                 scale, get_secret(scale.password_env), trace=trace
                             )
@@ -203,12 +220,21 @@ def run_scales(
                                 if scale.batch_upload
                                 else upload_scale
                             )
-                            result = upload(
-                                scale,
-                                get_secret(scale.password_env),
-                                catalog.products,
-                                trace=trace,
-                            )
+                            if on_scale_progress is None:
+                                result = upload(
+                                    scale,
+                                    get_secret(scale.password_env),
+                                    catalog.products,
+                                    trace=trace,
+                                )
+                            else:
+                                result = upload(
+                                    scale,
+                                    get_secret(scale.password_env),
+                                    catalog.products,
+                                    trace=trace,
+                                    on_progress=partial(report_scale, key, index),
+                                )
                             message = (
                                 f"Подтверждено {result.confirmed}, записано {result.written} "
                                 f"({mode} режим)."

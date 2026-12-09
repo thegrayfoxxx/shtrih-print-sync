@@ -23,8 +23,9 @@ from shtrih_print_sync.gui import (
     OperatorWindow,
     initialize_style,
 )
-from shtrih_print_sync.jobs import Action, Outcome, SecretReader
+from shtrih_print_sync.jobs import Action, Outcome, ScaleProgress, SecretReader
 from shtrih_print_sync.local import History, LocalSettings, write_json
+from shtrih_print_sync.update_package import UpdateProgress
 from shtrih_print_sync.updates import (
     LATEST_RELEASE_URL,
     CachedReleaseCheck,
@@ -96,6 +97,7 @@ def test_retry_selects_only_failed_scales(
     write_json(storage.path, settings_data)
     runs: list[list[str]] = []
     preparations: list[list[str]] = []
+    write_gate = Event()
     prepared = {
         "retail": CatalogResult([Product(4, 1234, "Яблоки", 12990)], ["Без цены"])
     }
@@ -114,12 +116,17 @@ def test_retry_selects_only_failed_scales(
         *,
         prepared: dict[str, CatalogResult | str] | None = None,
         diagnostics_directory: Path | None = None,
+        on_scale_progress: Callable[[ScaleProgress], None] | None = None,
     ) -> None:
         assert prepared is not None
         assert prepared["retail"] is catalog
         runs.append(keys.copy())
         on_progress("Выгрузка")
-        for key in keys:
+        assert on_scale_progress is not None
+        for index, key in enumerate(keys, start=1):
+            on_scale_progress(ScaleProgress(key, "Сверка записей…", index, len(keys)))
+            if len(runs) == 1 and index == 1:
+                assert write_gate.wait(timeout=10)
             ok = key == "front" or len(runs) > 1
             on_result(
                 Outcome(
@@ -150,11 +157,11 @@ def test_retry_selects_only_failed_scales(
             target = app.scales.item(row, 0)
             assert target is not None
             target.setCheckState(Qt.CheckState.Checked)
-        assert not app.upload_button.isEnabled()
-        app.prepare_button.click()
+        assert app.upload_button.isEnabled()
+        app.upload_button.click()
         wait_for(lambda: app.job is None)
         assert runs == []
-        assert app.upload_button.isEnabled()
+        assert app.upload_button.text() == "Подтвердить частичную выгрузку"
         assert app.write_summary.isVisible()
         summary = app.write_summary.toPlainText()
         assert "К записи: 2 из 2" in summary
@@ -163,18 +170,27 @@ def test_retry_selects_only_failed_scales(
         back = app.scales.item(app.rows["back"], 0)
         assert back is not None
         back.setCheckState(Qt.CheckState.Unchecked)
-        assert not app.upload_button.isEnabled()
+        assert app.upload_button.text() == "Выгрузить на выбранные весы"
         assert app.write_summary.isHidden()
-        app.prepare_button.click()
+        app.upload_button.click()
         wait_for(lambda: app.job is None)
         assert preparations[-1] == ["front"]
+        app.cancel_upload_button.click()
+        assert app.write_summary.isHidden()
+        assert runs == []
         back.setCheckState(Qt.CheckState.Checked)
-        app.prepare_button.click()
-        wait_for(lambda: app.job is None)
-        assert set(preparations[-1]) == {"front", "back"}
+        catalog.skipped.clear()
         app.upload_button.click()
+        wait_for(lambda: "front (1 из 2): Сверка записей…" in app.status.text())
+        assert set(preparations[-1]) == {"front", "back"}
         assert not app.upload_button.isEnabled()
         assert app.write_summary.isHidden()
+        front_result = app.scales.item(app.rows["front"], 3)
+        back_result = app.scales.item(app.rows["back"], 3)
+        assert front_result is not None and front_result.text() == "Сверка записей…"
+        assert back_result is not None and back_result.text() == "Ожидание выгрузки"
+        assert app.progress.maximum() == 2 and app.progress.value() == 0
+        write_gate.set()
         wait_for(lambda: app.job is None)
         assert len(runs) == 1 and set(runs[0]) == {"front", "back"}
         assert app.retry_button.isEnabled()
@@ -191,6 +207,7 @@ def test_retry_selects_only_failed_scales(
         app.retry_button.click()
         wait_for(lambda: app.job is None)
         assert len(runs) == 2 and runs[1] == ["back"]
+        assert len(preparations) == 3
         assert not app.retry_button.isEnabled()
         assert len(history.last_successes()) == 2
         assert len([row for row in history.recent() if row[2] == "sync"]) == 3
@@ -284,6 +301,7 @@ def test_retry_selects_only_failed_scales(
         window.close_discard.click()
         assert not window.isVisible()
     finally:
+        write_gate.set()
         app.executor.shutdown(wait=True)
         if window.isVisible():
             app.collect_results()
@@ -291,7 +309,7 @@ def test_retry_selects_only_failed_scales(
 
 
 def test_write_summary_separates_assortments_and_excludes_failed_scales(
-    tmp_path: Path, qt: QApplication
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qt: QApplication
 ) -> None:
     storage = LocalSettings(tmp_path)
     profile = {
@@ -331,7 +349,7 @@ def test_write_summary_separates_assortments_and_excludes_failed_scales(
     page.active_keys = page.selected_keys()
     apples = Product(4, 1234, "Яблоки", 12990)
     bread = Product(5, 1235, "Хлеб", 15990)
-    page.finish_prepare(
+    assert not page.finish_prepare(
         {
             "retail": CatalogResult([apples], ["Без цены"]),
             "bakery": CatalogResult([apples, bread], []),
@@ -348,6 +366,24 @@ def test_write_summary_separates_assortments_and_excludes_failed_scales(
         "«Пекарня» — Весы 1112. Товаров на каждых весах: 2, пропущено: 0.",
         "Не получат данные: Весы 1113. Подготовка не удалась.",
     ]
+
+    def exchange(settings, keys, action, get_secret, on_progress, on_result, **kwargs):
+        assert keys == ["retail", "bakery"]
+        for key in keys:
+            on_result(Outcome(key, settings.scales[key].name, True, "Тест"))
+
+    monkeypatch.setattr("shtrih_print_sync.gui.run_scales", exchange)
+    try:
+        page.upload_button.click()
+        wait_for(lambda: page.job is None)
+        assert (
+            page.status.text()
+            == "Выгрузка: успешно на 2 из 2 устройств. Не подготовлено: 1."
+        )
+        excluded = page.scales.item(page.rows["other"], 3)
+        assert excluded is not None and "Ошибка подготовки" in excluded.text()
+    finally:
+        page.executor.shutdown(wait=True)
 
 
 def test_unf_wizard_previews_selected_price_before_saving(
@@ -818,6 +854,76 @@ def test_manual_update_check_shows_banner_and_opens_release(
         assert checked == ["0.1.0", "0.1.0"]
     finally:
         restarted.discard_and_close()
+
+
+def test_update_download_shows_real_progress_and_waits_for_exchange(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qt: QApplication
+) -> None:
+    download = Event()
+    verify = Event()
+    finish = Event()
+    launched = []
+    installer = tmp_path / "setup.exe"
+    monkeypatch.setattr("shtrih_print_sync.gui.installer_target", lambda: tmp_path)
+    monkeypatch.setattr("shtrih_print_sync.gui.installed_version", lambda: "0.2.6")
+    monkeypatch.setattr(
+        "shtrih_print_sync.gui.operation_lock", lambda _name: nullcontext()
+    )
+    monkeypatch.setattr(
+        "shtrih_print_sync.gui.launch_installer",
+        lambda path, target: launched.append((path, target)),
+    )
+
+    async def download_update(update, data_directory, *, on_progress):
+        on_progress(UpdateProgress("Проверяем подпись…"))
+        assert download.wait(timeout=10)
+        on_progress(UpdateProgress("Скачиваем…", 2 * 1024**2, 4 * 1024**2))
+        assert verify.wait(timeout=10)
+        on_progress(UpdateProgress("Проверяем целостность…"))
+        assert finish.wait(timeout=10)
+        return installer
+
+    monkeypatch.setattr("shtrih_print_sync.gui.download_update", download_update)
+    window = OperatorWindow(
+        LocalSettings(tmp_path), History(tmp_path / "progress.sqlite3")
+    )
+    window.show()
+    try:
+        window._show_update_check(CachedReleaseCheck(12345, ReleaseCheck("0.2.7", 302)))
+        window._refresh_update_link()
+        window.update_install.click()
+        wait_for(lambda: window.update_message.text() == "Проверяем подпись…")
+        download.set()
+        message = "Скачиваем установщик: 50% (2,0 из 4,0 МиБ)"
+        wait_for(lambda: window.update_message.text() == message)
+        assert window.settings._update_status.text() == message
+        assert window.update_progress.isVisible()
+        assert (
+            window.update_progress.value()
+            == window.settings._update_progress.value()
+            == 50
+        )
+        verify.set()
+        wait_for(lambda: window.update_message.text() == "Проверяем целостность…")
+        assert window.update_progress.isHidden()
+
+        window.exchange.prepared_keys = ["front"]
+        finish.set()
+        wait_for(lambda: window._download_job is None)
+        window.try_install_update()
+        assert "выгрузка ждёт подтверждения" in window.update_message.text()
+        assert not launched
+        window.exchange.prepared_keys.clear()
+        window.try_install_update()
+        assert launched == [(installer, tmp_path)]
+        assert not window.isVisible()
+    finally:
+        download.set()
+        verify.set()
+        finish.set()
+        window._update_executor.shutdown(wait=True)
+        if window.isVisible():
+            window.discard_and_close()
 
 
 def test_update_check_failure_keeps_application_usable(

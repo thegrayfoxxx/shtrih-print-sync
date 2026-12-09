@@ -5,6 +5,7 @@ from collections.abc import Callable, Generator
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from functools import partial
+from time import monotonic
 
 from shtrih_print_sdk import (
     CatalogEntryResult,
@@ -194,8 +195,12 @@ def open_checked_scale(
     password: str,
     records: list[ExtendedPlu],
     trace: Trace | None,
+    *,
+    on_progress: Callable[[str], None] | None = None,
 ) -> tuple[ScaleClient, list[ExtendedPlu]]:
     """Проверить весь ассортимент и вернуть открытый сеанс и изменённые записи."""
+    report = on_progress or (lambda _message: None)
+    report("Подключение к весам…")
     client = session.enter_context(open_scale(scale, password))
     retries = scale.udp_read_retries if scale.transport is ScaleTransport.UDP else 0
 
@@ -240,6 +245,7 @@ def open_checked_scale(
 
     changes: list[ExtendedPlu] = []
     with step(trace, "Проверка перед записью"):
+        report("Сверка ассортимента с весами…")
         capacity = bounded_integer(
             read("Чтение вместимости ПЛУ", lambda device: device.read_plu_capacity()),
             "Вместимость весов",
@@ -250,7 +256,9 @@ def open_checked_scale(
             raise ScaleError(
                 "На весах должно быть настроено два знака после запятой для цен."
             )
-        for record in records:
+        count = len(records)
+        progress_step = max(1, count // 10)
+        for position, record in enumerate(records, 1):
             if record.number > capacity:
                 raise ScaleError(
                     f"ПЛУ {record.number} превышает вместимость весов ({capacity})."
@@ -277,6 +285,8 @@ def open_checked_scale(
                 )
             if target != previous:
                 changes.append(target)
+            if position == count or position % progress_step == 0:
+                report(f"Сверка ассортимента: {position} из {count}…")
     return client, changes
 
 
@@ -354,8 +364,11 @@ def upload_scale(
     products: list[Product],
     *,
     trace: Trace | None = None,
+    on_progress: Callable[[str], None] | None = None,
 ) -> UploadResult:
-    return _upload_scale(scale, password, products, trace=trace, batch=False)
+    return _upload_scale(
+        scale, password, products, trace=trace, batch=False, on_progress=on_progress
+    )
 
 
 def upload_scale_batch(
@@ -364,8 +377,11 @@ def upload_scale_batch(
     products: list[Product],
     *,
     trace: Trace | None = None,
+    on_progress: Callable[[str], None] | None = None,
 ) -> UploadResult:
-    return _upload_scale(scale, password, products, trace=trace, batch=True)
+    return _upload_scale(
+        scale, password, products, trace=trace, batch=True, on_progress=on_progress
+    )
 
 
 def _upload_scale(
@@ -375,28 +391,54 @@ def _upload_scale(
     *,
     trace: Trace | None,
     batch: bool,
+    on_progress: Callable[[str], None] | None = None,
 ) -> UploadResult:
+    report = on_progress or (lambda _message: None)
     with step(trace, "Подготовка записей весов"):
         records = [planned_product(product) for product in validate_catalog(products)]
+    total = len(records)
     confirmed = written = 0
     writing = False
     try:
         with ExitStack() as session:
             client, changes = open_checked_scale(
-                session, scale, password, records, trace
+                session, scale, password, records, trace, on_progress=on_progress
             )
             confirmed = len(records) - len(changes)
             if not changes:
+                report(f"Изменений нет: подтверждено {confirmed} из {total}.")
                 return UploadResult(confirmed, 0)
             upload = client.upload_catalog_blocks if batch else client.upload_catalog
             groups = (changes,) if batch else ([record] for record in changes)
             remaining = len(changes)
+            if batch:
+                report(
+                    f"Запись блока изменённых ПЛУ: {len(changes)} и контрольное чтение…"
+                )
+            else:
+                report(f"Запись и проверка изменённых ПЛУ: {len(changes)}…")
+            progress_step = max(1, len(changes) // 10)
+            last_report = monotonic()
+
+            def report_write(done: int, *, force: bool = False) -> None:
+                nonlocal last_report
+                now = monotonic()
+                if (
+                    force
+                    or done == 1
+                    or done == len(changes)
+                    or done % progress_step == 0
+                    or now - last_report >= 0.5
+                ):
+                    report(f"Запись и проверка: подтверждено {confirmed} из {total}.")
+                    last_report = now
+
             with (
                 fast_load_mode(session, client, scale, password, trace)
                 if scale.fast_load
                 else nullcontext()
             ):
-                for group in groups:
+                for position, group in enumerate(groups, 1):
                     remaining -= len(group)
                     writing = True
                     with scale_step(
@@ -415,10 +457,12 @@ def _upload_scale(
                         written += verified
                         confirmed += verified
                         if verified != len(group):
+                            report_write(position, force=True)
                             raise ScaleError(
                                 _report_write_failures(entries, remaining, trace)
                             )
                     writing = False
+                    report_write(position)
     except (SDKError, ScaleError) as error:
         progress = (
             f"Выгрузка не завершена. Подтверждено {confirmed} из {len(records)}. "

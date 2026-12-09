@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMessageBox,
     QPlainTextEdit,
+    QProgressBar,
     QScrollArea,
     QSpinBox,
     QTabWidget,
@@ -650,6 +651,12 @@ class SettingsPage(QWidget):
         self._update_status = QLabel()
         self._update_status.setWordWrap(True)
         layout.addWidget(self._update_status)
+        self._update_progress = QProgressBar()
+        self._update_progress.setRange(0, 100)
+        self._update_progress.setTextVisible(False)
+        self._update_progress.setFixedHeight(5)
+        self._update_progress.hide()
+        layout.addWidget(self._update_progress)
 
         self._background_updates = QCheckBox("Проверять обновления в фоне")
         self._background_updates.setToolTip(
@@ -705,8 +712,14 @@ class SettingsPage(QWidget):
     def set_installed_version(self, version: str | None) -> None:
         self._installed_version.setText(f"Текущая версия: {version or 'не определена'}")
 
-    def set_update_status(self, message: str, *, checking: bool = False) -> None:
-        self._update_status.setText(message)
+    def set_update_status(
+        self, message: str, *, checking: bool = False, percent: int | None = None
+    ) -> None:
+        if self._update_status.text() != message:
+            self._update_status.setText(message)
+        if percent is not None:
+            self._update_progress.setValue(percent)
+        self._update_progress.setVisible(percent is not None)
         self._check_update.setEnabled(not checking)
 
     def set_update_diagnostics(self, report: str) -> None:

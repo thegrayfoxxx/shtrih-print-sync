@@ -66,7 +66,7 @@ def launch_installer(installer: Path, target: Path) -> None:
         # unless PrivilegesRequiredOverridesAllowed permits it, and it keeps
         # older builds from switching to an administrative install mode.
         "/CURRENTUSER",
-        "/VERYSILENT",
+        "/SILENT",
         "/SUPPRESSMSGBOXES",
         "/NORESTART",
         f"/UPDATEPID={os.getpid()}",

@@ -5,9 +5,11 @@ import json
 import os
 import re
 import tempfile
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
+from time import monotonic
 from urllib.parse import urljoin, urlsplit
 
 from aiohttp import (
@@ -53,7 +55,33 @@ MAX_REDIRECTS = 4
 SHA256 = re.compile(r"[0-9a-f]{64}")
 REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 
+_PROGRESS_INTERVAL = 0.1
+
 _SAFE_DOWNLOAD_ERROR = "Не удалось скачать обновление с GitHub."
+
+
+@dataclass(frozen=True, slots=True)
+class UpdateProgress:
+    """Этап загрузки обновления для отображения в интерфейсе.
+
+    ``received`` и ``total`` заполняются только при потоковой загрузке
+    установщика. ``total`` — размер из подписанного манифеста.
+    """
+
+    message: str
+    received: int | None = None
+    total: int | None = None
+
+
+def _report_progress(
+    on_progress: Callable[[UpdateProgress], None] | None,
+    message: str,
+    *,
+    received: int | None = None,
+    total: int | None = None,
+) -> None:
+    if on_progress is not None:
+        on_progress(UpdateProgress(message, received, total))
 
 
 @asynccontextmanager
@@ -198,6 +226,7 @@ async def _download_package(
     *,
     expected_size: int,
     expected_sha256: str,
+    on_progress: Callable[[UpdateProgress], None] | None = None,
 ) -> None:
     descriptor, temporary_name = tempfile.mkstemp(
         prefix=f".{destination.name}.",
@@ -208,6 +237,13 @@ async def _download_package(
     digest = hashlib.sha256()
     received = 0
     try:
+        _report_progress(
+            on_progress,
+            "Скачиваем установщик обновления…",
+            received=received,
+            total=expected_size,
+        )
+        last_progress_at = monotonic()
         async with _open(session, url) as response:
             if (
                 response.content_length is not None
@@ -226,12 +262,25 @@ async def _download_package(
                         )
                     file.write(chunk)
                     digest.update(chunk)
+                    now = monotonic()
+                    if (
+                        received == expected_size
+                        or now - last_progress_at >= _PROGRESS_INTERVAL
+                    ):
+                        last_progress_at = now
+                        _report_progress(
+                            on_progress,
+                            "Скачиваем установщик обновления…",
+                            received=received,
+                            total=expected_size,
+                        )
                 if received != expected_size:
                     raise UpdateCheckError(
                         "Установщик обновления загружен не полностью."
                     )
                 file.flush()
                 os.fsync(file.fileno())
+        _report_progress(on_progress, "Проверяем целостность установщика…")
         if digest.hexdigest() != expected_sha256:
             raise UpdateCheckError("Контрольная сумма установщика не совпадает.")
         os.replace(temporary, destination)
@@ -245,12 +294,21 @@ async def _download_package(
         raise
 
 
-async def download_update(update: Update, data_directory: Path) -> Path:
+async def download_update(
+    update: Update,
+    data_directory: Path,
+    *,
+    on_progress: Callable[[UpdateProgress], None] | None = None,
+) -> Path:
     """Скачивает проверенный установщик стабильного выпуска.
 
     Возвращает путь к одному кэшированному файлу для версии в
     ``data_directory/updates``. Подпись манифеста, версия, размер и SHA-256
     проверяются до атомарной замены целевого файла.
+
+    Необязательный ``on_progress`` вызывается с ``UpdateProgress`` на каждом
+    этапе. При потоковой загрузке установщика ``received``/``total`` берутся
+    из подписанного размера; уведомления ограничены по частоте.
     """
     if not isinstance(update, Update) or VERSION.fullmatch(update.version) is None:
         raise UpdateCheckError("Некорректные данные обновления.")
@@ -258,6 +316,7 @@ async def download_update(update: Update, data_directory: Path) -> Path:
     destination = _package_path(data_directory, version)
     try:
         if destination.is_file() and destination.stat().st_size > 0:
+            _report_progress(on_progress, "Используем уже скачанный установщик.")
             return destination
         destination.parent.mkdir(parents=True, exist_ok=True)
         manifest_url = _release_asset_url(version, MANIFEST_NAME)
@@ -270,18 +329,21 @@ async def download_update(update: Update, data_directory: Path) -> Path:
             trust_env=False,
             connector=update_connector(),
         ) as session:
+            _report_progress(on_progress, "Скачиваем манифест обновления…")
             manifest = await _download_bytes(
                 session,
                 manifest_url,
                 MAX_MANIFEST_BYTES,
                 too_large="Манифест обновления слишком большой.",
             )
+            _report_progress(on_progress, "Скачиваем подпись обновления…")
             signature = await _download_bytes(
                 session,
                 signature_url,
                 MAX_SIGNATURE_BYTES,
                 too_large="Подпись обновления повреждена.",
             )
+            _report_progress(on_progress, "Проверяем подпись обновления…")
             _verify_manifest_signature(manifest, signature)
             expected_sha256, expected_size = _parse_manifest(manifest, version)
             await _download_package(
@@ -290,6 +352,7 @@ async def download_update(update: Update, data_directory: Path) -> Path:
                 destination,
                 expected_size=expected_size,
                 expected_sha256=expected_sha256,
+                on_progress=on_progress,
             )
     except UpdateCheckError:
         raise
