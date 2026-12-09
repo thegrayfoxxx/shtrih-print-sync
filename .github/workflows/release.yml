@@ -20,6 +20,8 @@ jobs:
     runs-on: windows-latest
     permissions:
       contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - name: Check out the tagged commit
         uses: actions/checkout@v6
@@ -163,17 +165,63 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  publish:
-    name: Publish GitHub release
+  sign:
+    name: Sign self-update manifest
     needs: build
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
     steps:
+      - name: Check out the tagged commit
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: uv sync --locked
+
       - name: Download Windows release assets
         uses: actions/download-artifact@v7
         with:
           name: windows-release
+          path: dist/release
+
+      # The signing secret is exposed only to this step. Dependencies were
+      # installed by the previous step, so --no-sync keeps this process from
+      # resolving or installing packages while the secret is present.
+      - name: Sign update manifest
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          uv run --locked --no-sync python packaging/windows/sign_update.py \
+            --version "$VERSION" \
+            --exe dist/release/ShtrihPrintSync-Setup.exe
+
+      - name: Upload signed release assets
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-release-signed
+          path: dist/release/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub release
+    needs: sign
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download signed release assets
+        uses: actions/download-artifact@v7
+        with:
+          name: windows-release-signed
           path: release-assets
 
       - name: Create release from the existing tag
@@ -186,6 +234,8 @@ jobs:
             release-assets/ShtrihPrintSync.exe \
             release-assets/ShtrihPrintSync-Setup.exe \
             release-assets/SHA256SUMS.txt \
+            release-assets/update-manifest.json \
+            release-assets/update-manifest.sig \
             --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
             --generate-notes \

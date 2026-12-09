@@ -8,6 +8,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from queue import Empty, SimpleQueue
+from time import monotonic
 from typing import Any
 
 from filelock import Timeout
@@ -60,9 +61,14 @@ from .jobs import (
     run_scales,
 )
 from .local import History, LocalSettings
+from .update_package import download_update
+from .update_preferences import load_update_preferences
 from .updates import Update, UpdateCheckError, check_for_update, installed_version
+from .windows_updates import installer_target, launch_installer
 
 TITLE = "Выгрузка в весы ШТРИХ-ПРИНТ"
+UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000
+AUTO_INSTALL_GRACE_SECONDS = 30
 
 # Цветовая палитра по кругу Иттен: основной — приглушённая сосна-бирюза,
 # дополняющий — глина/терракота, ошибка — тёплая глина.
@@ -1083,10 +1089,17 @@ class OperatorWindow(QMainWindow):
         self.update_notice.setObjectName("panel")
         update_layout = QHBoxLayout(self.update_notice)
         self.update_message = label("")
+        self.update_message.setWordWrap(True)
         update_layout.addWidget(self.update_message, 1)
+        self.update_install = button("Установить и перезапустить", "primaryButton")
+        self.update_install.clicked.connect(self.install_update)
+        update_layout.addWidget(self.update_install)
         self.update_release = button("Открыть страницу релиза", "secondaryButton")
         self.update_release.clicked.connect(self.open_update_release)
         update_layout.addWidget(self.update_release)
+        later = button("Позже", "secondaryButton")
+        later.clicked.connect(self.defer_update)
+        update_layout.addWidget(later)
         update_wrapper = QVBoxLayout()
         update_wrapper.setContentsMargins(26, 12, 26, 0)
         update_wrapper.addWidget(self.update_notice)
@@ -1119,20 +1132,47 @@ class OperatorWindow(QMainWindow):
         self.settings_busy = False
         self.discard_confirmed = False
         self._version = installed_version()
+        self._data_directory = storage.path.parent
+        self._update_preferences = load_update_preferences(self._data_directory)
+        self._install_target = installer_target()
         self._update: Update | None = None
         self._update_job: Future[Update | None] | None = None
+        self._download_job: Future[Path] | None = None
+        self._downloaded_installer: Path | None = None
+        self._manual_install = False
+        self._deferred_version: str | None = None
+        self._failed_update: str | None = None
+        self._auto_install_after = 0.0
         self._update_executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="updates"
         )
         self._update_timer = QTimer(self)
         self._update_timer.setInterval(100)
         self._update_timer.timeout.connect(self.collect_update)
+        self._background_update_timer = QTimer(self)
+        self._background_update_timer.setInterval(UPDATE_CHECK_INTERVAL_MS)
+        self._background_update_timer.timeout.connect(self.check_updates)
+        self._install_timer = QTimer(self)
+        self._install_timer.setInterval(1000)
+        self._install_timer.timeout.connect(self.try_install_update)
         self.settings.set_installed_version(self._version)
+        self.settings.set_can_auto_install(self._install_target is not None)
         self.settings.update_requested.connect(self.check_updates)
+        self.settings.install_requested.connect(self.install_update)
         self.settings.release_requested.connect(self.open_update_release)
+        self.settings.update_preferences_saved.connect(self.start_update_checks)
+
+    def start_update_checks(self) -> None:
+        self._update_preferences = load_update_preferences(self._data_directory)
+        if self._update_preferences.background:
+            self._background_update_timer.start()
+            self.check_updates()
+        else:
+            self._background_update_timer.stop()
+        self._refresh_update_link()
 
     def check_updates(self) -> None:
-        if self._update_job is not None:
+        if self._update_job is not None or self._download_job is not None:
             return
         if self._version is None:
             self.settings.set_update_status("Не удалось определить текущую версию.")
@@ -1145,29 +1185,148 @@ class OperatorWindow(QMainWindow):
 
     def collect_update(self) -> None:
         job = self._update_job
-        if job is None or not job.done():
-            return
-        self._update_job = None
-        self._update_timer.stop()
-        try:
-            self._update = job.result()
-        except (UpdateCheckError, ValueError) as error:
-            self.settings.set_update_status(str(error))
-        else:
-            if self._update is None:
-                self.settings.set_update_status("Новых стабильных версий нет.")
+        if job is not None and job.done():
+            self._update_job = None
+            try:
+                update = job.result()
+            except (UpdateCheckError, ValueError) as error:
+                self.settings.set_update_status(str(error))
             else:
-                message = f"Доступна версия {self._update.version}."
-                self.update_message.setText(message)
-                self.settings.set_update_status(message)
+                if update != self._update:
+                    self._downloaded_installer = None
+                    self._manual_install = False
+                self._update = update
+                if update is None:
+                    self.settings.set_update_status("Новых стабильных версий нет.")
+                else:
+                    self._update_message(f"Доступна версия {update.version}.")
+
+        download = self._download_job
+        if download is not None and download.done():
+            self._download_job = None
+            try:
+                self._downloaded_installer = download.result()
+            except (OSError, UpdateCheckError) as error:
+                self._mark_update_failed(str(error))
+            else:
+                self._auto_install_after = monotonic() + AUTO_INSTALL_GRACE_SECONDS
+                self._update_message(
+                    "Обновление готово. Для установки нужен перезапуск."
+                )
+
+        if self._update_job is None and self._download_job is None:
+            self._update_timer.stop()
         self._refresh_update_link()
+
+    def _auto_install_enabled(self) -> bool:
+        return (
+            self._update is not None
+            and self._install_target is not None
+            and self._update_preferences.background
+            and self._update_preferences.auto_install
+            and self._update.version
+            not in (self._deferred_version, self._failed_update)
+        )
 
     def _refresh_update_link(self) -> None:
         available = self._update is not None
         enabled = available and self.exchange.job is None and not self.settings_busy
-        self.update_notice.setVisible(available)
+        notice = (
+            self._update is not None and self._update.version != self._deferred_version
+        )
+        can_install = available and self._install_target is not None
+        install_enabled = (
+            can_install
+            and enabled
+            and not self.settings.dirty
+            and self._download_job is None
+            and self._update_job is None
+        )
+        self.update_notice.setVisible(notice)
+        self.update_install.setVisible(can_install)
+        self.update_install.setEnabled(install_enabled)
+        self.update_release.setVisible(
+            not can_install or self._failed_update is not None
+        )
         self.update_release.setEnabled(enabled)
         self.settings.set_update_link(available=available, enabled=enabled)
+        self.settings.set_update_install(available=can_install, enabled=install_enabled)
+        if self._manual_install or self._auto_install_enabled():
+            if not self._install_timer.isActive():
+                self._install_timer.start()
+        else:
+            self._install_timer.stop()
+
+    def _update_message(self, message: str, *, checking: bool = False) -> None:
+        self.update_message.setText(message)
+        self.settings.set_update_status(message, checking=checking)
+
+    def defer_update(self) -> None:
+        if self._update is None:
+            return
+        self._deferred_version = self._update.version
+        self._manual_install = False
+        self._refresh_update_link()
+
+    def install_update(self) -> None:
+        if self._update is None or self._install_target is None:
+            return
+        self._manual_install = True
+        self._deferred_version = None
+        self._failed_update = None
+        self.try_install_update()
+        if self.isVisible():
+            self._refresh_update_link()
+
+    def try_install_update(self) -> None:
+        update, target = self._update, self._install_target
+        if (
+            update is None
+            or target is None
+            or self._download_job is not None
+            or self._update_job is not None
+            or self.exchange.job is not None
+            or self.settings_busy
+            or self.settings.dirty
+            or QApplication.activeModalWidget() is not None
+        ):
+            return
+        if not self._manual_install and (
+            not self._auto_install_enabled()
+            or self.pages.currentWidget() is self.settings
+            or self.exchange.prepared_keys
+        ):
+            return
+        if self._downloaded_installer is None:
+            self._update_message(
+                f"Скачиваем и проверяем версию {update.version}…", checking=True
+            )
+            self._download_job = self._update_executor.submit(
+                asyncio.run, download_update(update, self._data_directory)
+            )
+            self._update_timer.start()
+            self._refresh_update_link()
+            return
+        if not self._manual_install and monotonic() < self._auto_install_after:
+            return
+        try:
+            with operation_lock("exchange"):
+                launch_installer(self._downloaded_installer, target)
+                self.close()
+        except Timeout:
+            self._update_message(
+                "Обновление готово. Дождёмся окончания обмена с весами."
+            )
+        except OSError:
+            self._mark_update_failed("Не удалось запустить установщик обновления.")
+            self._refresh_update_link()
+
+    def _mark_update_failed(self, message: str) -> None:
+        if self._update is not None:
+            self._failed_update = self._update.version
+        self._downloaded_installer = None
+        self._manual_install = False
+        self._update_message(message)
 
     def open_update_release(self) -> None:
         if self._update is None or self.exchange.job is not None or self.settings_busy:
@@ -1217,6 +1376,8 @@ class OperatorWindow(QMainWindow):
         else:
             self.exchange.executor.shutdown(wait=False)
             self._update_timer.stop()
+            self._background_update_timer.stop()
+            self._install_timer.stop()
             self._update_executor.shutdown(wait=False)
             self.settings.close()
             super().closeEvent(event)
@@ -1263,7 +1424,7 @@ def main() -> int:
                 LocalSettings(directory), History(directory / "history.sqlite3")
             )
             window.show()
-            window.check_updates()
+            window.start_update_checks()
             return app.exec()
     except Timeout:
         return startup_error(app, "Программа уже открыта.")

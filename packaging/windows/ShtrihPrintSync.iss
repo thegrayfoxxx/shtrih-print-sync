@@ -5,7 +5,10 @@
 ;   * installs into %LOCALAPPDATA%\Programs\ShtrihPrintSync;
 ;   * never touches %LOCALAPPDATA%\shtrih-print-sync (settings, history,
 ;     diagnostics and Windows Credential Manager entries belong to the app);
-;   * does not force-close or restart a running application;
+;   * never force-closes a running application;
+;   * only the explicit /SHTRIHUPDATE=1 handoff waits for the old process and
+;     restarts the app after a successful silent update; normal installs keep
+;     the existing unchecked launch entry and are otherwise unchanged;
 ;   * does not install, replace or modify DrvLP / AddIn.DrvLP;
 ;   * creates a Start menu shortcut and an optional desktop shortcut.
 ;
@@ -80,9 +83,117 @@ Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExeName}"; WorkingDir: "{app}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; WorkingDir: "{app}"; Comment: "{#AppName}"; Tasks: desktopicon
 
 [Run]
+; Normal interactive install: unchanged and unchecked.
 Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(AppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent unchecked
+; Self-update only: restart the app after a successful silent update. The
+; normal entry above is skipped in silent mode, so this one is needed for the
+; /SHTRIHUPDATE=1 handoff. It does not appear for a normal install.
+Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(AppName, '&', '&&')}}"; Flags: nowait postinstall; Check: ShouldRestartAfterUpdate
 
-; Deliberately no [UninstallDelete] for the application data directory:
-; {localappdata}\shtrih-print-sync is not owned by this installer and must
-; survive upgrades and uninstalls. The uninstaller removes only files copied
-; into {app} above.
+[Code]
+const
+  UpdateWaitMilliseconds = 30000;
+  UpdateSynchronize = $00100000;
+  UpdateWaitObject0 = $00000000;
+  UpdateErrorInvalidParameter = 87;
+
+function OpenProcess(dwDesiredAccess: DWORD; bInheritHandle: BOOL; dwProcessId: DWORD): THandle;
+  external 'OpenProcess@kernel32.dll stdcall';
+function WaitForSingleObject(hHandle: THandle; dwMilliseconds: DWORD): DWORD;
+  external 'WaitForSingleObject@kernel32.dll stdcall';
+function CloseHandle(hObject: THandle): BOOL;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+function IsUpdateInstall: Boolean;
+begin
+  Result := ExpandConstant('{param:SHTRIHUPDATE|0}') = '1';
+end;
+
+function NumericParam(const Name: String): DWORD;
+var
+  Value: String;
+  I: Integer;
+begin
+  Result := 0;
+  Value := ExpandConstant('{param:' + Name + '|0}');
+  if (Value = '') or (Length(Value) > 10) then
+    Exit;
+  for I := 1 to Length(Value) do
+    if (Value[I] < '0') or (Value[I] > '9') then
+      Exit;
+  Result := DWORD(StrToIntDef(Value, 0));
+end;
+
+function WaitForProcessExit(ProcessId: DWORD): Boolean;
+var
+  ProcessHandle: THandle;
+  WaitResult: DWORD;
+  ErrorCode: DWORD;
+begin
+  Result := True;
+  if ProcessId = 0 then
+    Exit;
+  ProcessHandle := OpenProcess(UpdateSynchronize, False, ProcessId);
+  if ProcessHandle = 0 then begin
+    { DLLGetLastError is the Setup-safe way to read the last Win32 error. }
+    ErrorCode := DWORD(DLLGetLastError);
+    { No such process means it already exited, which is the normal fast path. }
+    if ErrorCode = UpdateErrorInvalidParameter then begin
+      Log('Update handoff: process ' + IntToStr(ProcessId) + ' already exited.');
+      Exit;
+    end;
+    Log('Update handoff: cannot open process ' + IntToStr(ProcessId) +
+      ' (error ' + IntToStr(ErrorCode) + ').');
+    Result := False;
+    Exit;
+  end;
+  WaitResult := WaitForSingleObject(ProcessHandle, UpdateWaitMilliseconds);
+  Result := WaitResult = UpdateWaitObject0;
+  if Result then
+    Log('Update handoff: process ' + IntToStr(ProcessId) + ' exited.')
+  else
+    Log('Update handoff: process ' + IntToStr(ProcessId) +
+      ' did not exit within ' + IntToStr(UpdateWaitMilliseconds) +
+      ' ms (result ' + IntToStr(WaitResult) + ').');
+  CloseHandle(ProcessHandle);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ChildProcessId, ParentProcessId: DWORD;
+begin
+  Result := '';
+  NeedsRestart := False;
+  { Keep every wait and restart decision outside the normal install path. }
+  if not IsUpdateInstall then
+    Exit;
+
+  ChildProcessId := NumericParam('UPDATEPID');
+  ParentProcessId := NumericParam('UPDATEPARENTPID');
+  Log('Update handoff: waiting for process ' + IntToStr(ChildProcessId) +
+    ' and parent ' + IntToStr(ParentProcessId) + '.');
+
+  if ChildProcessId = 0 then begin
+    Result := 'Self-update cannot continue: the application process id is missing.';
+    Exit;
+  end;
+  { Wait for the real PyInstaller child first; its onefile parent exits after it. }
+  if not WaitForProcessExit(ChildProcessId) then begin
+    Result := 'Self-update cannot continue: the application is still running. Close it and retry.';
+    Exit;
+  end;
+  if not WaitForProcessExit(ParentProcessId) then begin
+    Result := 'Self-update cannot continue: the application launcher is still running. Close it and retry.';
+    Exit;
+  end;
+end;
+
+function ShouldRestartAfterUpdate: Boolean;
+begin
+  Result := IsUpdateInstall;
+end;
+
+// Deliberately no [UninstallDelete] for the application data directory:
+// {localappdata}\shtrih-print-sync is not owned by this installer and must
+// survive upgrades and uninstalls. The uninstaller removes only files copied
+// into {app} above.

@@ -66,6 +66,11 @@ from .profile_wizard import (
     ProfileWizard,
 )
 from .scale import ScaleError, check_scale, diagnose_scale
+from .update_preferences import (
+    UpdatePreferences,
+    load_update_preferences,
+    save_update_preferences,
+)
 
 PROFILE_FIELDS = (
     ("entity", "Набор весовых товаров"),
@@ -103,6 +108,8 @@ class SettingsPage(QWidget):
     busy_changed = Signal(bool)
     update_requested = Signal()
     release_requested = Signal()
+    install_requested = Signal()
+    update_preferences_saved = Signal()
 
     def __init__(self, storage: LocalSettings, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -131,6 +138,7 @@ class SettingsPage(QWidget):
         self._editing_profile: str | None = None
         self._wizard_profile: str | None = None
         self._editing_scale: str | None = None
+        self._auto_install_available = False
         self._build()
         self._lock()
 
@@ -615,19 +623,51 @@ class SettingsPage(QWidget):
         self._installed_version = QLabel()
         layout.addWidget(self._installed_version)
         hint = QLabel(
-            "При запуске программа проверяет стабильные выпуски на GitHub. "
-            "Чтобы установить новую версию, завершите работу с весами и закройте "
-            "программу перед запуском скачанного установщика."
+            "При запуске и периодически программа проверяет стабильные выпуски "
+            "на GitHub. Установка начинается только по кнопке «Установить "
+            "обновление» или автоматически, если она включена ниже. Перед "
+            "установкой завершите работу с весами и закройте программу."
         )
         hint.setWordWrap(True)
         layout.addWidget(hint)
         self._update_status = QLabel()
         self._update_status.setWordWrap(True)
         layout.addWidget(self._update_status)
+
+        self._background_updates = QCheckBox("Проверять обновления в фоне")
+        self._background_updates.setToolTip(
+            "Проверять выпуски при запуске программы и периодически."
+        )
+        self._background_updates.toggled.connect(self._background_updates_toggled)
+        layout.addWidget(self._background_updates)
+
+        self._auto_install = QCheckBox("Устанавливать обновления автоматически")
+        self._auto_install.setToolTip(
+            "Доступно только для установленной версии программы и при включённой "
+            "фоновой проверке обновлений."
+        )
+        self._auto_install.toggled.connect(self._update_preferences_edited)
+        layout.addWidget(self._auto_install)
+
+        self._updates_error = self._error_label()
+        layout.addWidget(self._updates_error)
+
+        preferences_row = QHBoxLayout()
+        preferences_row.addStretch(1)
+        self._updates_save = QPushButton("Сохранить")
+        self._updates_save.setObjectName("primaryButton")
+        self._updates_save.clicked.connect(self._save_update_preferences)
+        preferences_row.addWidget(self._updates_save)
+        layout.addLayout(preferences_row)
+
         row = QHBoxLayout()
         self._check_update = QPushButton("Проверить обновления")
         self._check_update.clicked.connect(self.update_requested.emit)
         row.addWidget(self._check_update)
+        self._install_update = QPushButton("Установить обновление")
+        self._install_update.clicked.connect(self.install_requested.emit)
+        self._install_update.hide()
+        row.addWidget(self._install_update)
         self._open_release = QPushButton("Открыть страницу релиза")
         self._open_release.clicked.connect(self.release_requested.emit)
         self._open_release.hide()
@@ -646,6 +686,53 @@ class SettingsPage(QWidget):
     def set_update_link(self, *, available: bool, enabled: bool) -> None:
         self._open_release.setVisible(available)
         self._open_release.setEnabled(enabled)
+
+    def set_update_install(self, available: bool, enabled: bool) -> None:
+        self._install_update.setVisible(available)
+        self._install_update.setEnabled(available and enabled)
+
+    def set_can_auto_install(self, available: bool) -> None:
+        self._auto_install_available = bool(available)
+        self._update_actions_enabled()
+
+    def _load_update_preferences(self) -> None:
+        preferences = load_update_preferences(self.storage.path.parent)
+        self._background_updates.setChecked(preferences.background)
+        self._auto_install.setChecked(
+            preferences.auto_install and preferences.background
+        )
+        self._edited_forms.discard("updates")
+        self._set_error(self._updates_error, "")
+        self._update_actions_enabled()
+
+    def _background_updates_toggled(self, checked: bool) -> None:
+        if not checked:
+            self._auto_install.setChecked(False)
+        self._mark_form_edited("updates")
+        self._update_actions_enabled()
+
+    def _update_preferences_edited(self, _checked: bool = False) -> None:
+        self._mark_form_edited("updates")
+        self._update_actions_enabled()
+
+    def _save_update_preferences(self) -> None:
+        background = self._background_updates.isChecked()
+        preferences = UpdatePreferences(
+            background=background,
+            auto_install=background and self._auto_install.isChecked(),
+        )
+        try:
+            save_update_preferences(self.storage.path.parent, preferences)
+        except (OSError, ValueError) as error:
+            self._set_error(self._updates_error, describe_error(error))
+            return
+        if not background:
+            self._auto_install.setChecked(False)
+        self._edited_forms.discard("updates")
+        self._set_error(self._updates_error, "")
+        self._status.setText("Настройки обновлений сохранены.")
+        self._update_actions_enabled()
+        self.update_preferences_saved.emit()
 
     def _build_diagnostics_panel(self) -> QFrame:
         panel, layout = self._panel("Диагностика")
@@ -879,6 +966,7 @@ class SettingsPage(QWidget):
         self._loaded = True
         self._reset_forms()
         self._load_diagnostics()
+        self._load_update_preferences()
         self._refresh()
         self._status.setText("")
         return None
@@ -1460,6 +1548,15 @@ class SettingsPage(QWidget):
             self._unlocked
             and not self._running
             and (has_source or not self._source_form.isHidden())
+        )
+        self._updates_save.setEnabled(
+            self._unlocked and not self._running and "updates" in self._edited_forms
+        )
+        self._auto_install.setEnabled(
+            self._auto_install_available
+            and self._background_updates.isChecked()
+            and self._unlocked
+            and not self._running
         )
         self._sync_wizard_controls()
 
