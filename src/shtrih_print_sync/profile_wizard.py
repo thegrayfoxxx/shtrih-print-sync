@@ -1,4 +1,4 @@
-"""Встроенный мастер сопоставления товаров УНФ."""
+"""Встроенный мастер сопоставления полей товаров из 1С."""
 
 from collections.abc import Iterable
 from uuid import UUID
@@ -276,7 +276,8 @@ class ProfileWizard(QWidget):
         external.addRow(self.latest_price)
         self.skip_without_kg_price = QCheckBox("Пропускать товары без цены за кг")
         self.skip_without_kg_price.setToolTip(
-            "Пропускать, если цена не найдена или УНФ указала другую единицу. "
+            "Пропускать, если цена не найдена или при проверке единицы выяснилось, "
+            "что цена указана не за килограмм. "
             "Ранее записанные на весы данные этих товаров сохранятся."
         )
         external.addRow(self.skip_without_kg_price)

@@ -303,7 +303,7 @@ class SettingsPage(QWidget):
         self._source_password.setEchoMode(QLineEdit.EchoMode.Password)
         for field in (self._source_url, self._source_user, self._source_password):
             field.textChanged.connect(self._source_edited)
-        form.addRow("HTTPS-адрес приложения УНФ", self._source_url)
+        form.addRow("HTTPS-адрес публикации 1С", self._source_url)
         form.addRow("Логин (пусто — оставить прежний)", self._source_user)
         form.addRow("Пароль (пусто — оставить прежний)", self._source_password)
         form.addRow(

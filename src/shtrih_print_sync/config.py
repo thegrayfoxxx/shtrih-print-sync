@@ -141,7 +141,7 @@ def load_source(table: Mapping[str, object]) -> Source:
         )
     ):
         raise ValueError(
-            "Укажите HTTPS-адрес приложения 1С без логина, пароля и параметров."
+            "Укажите HTTPS-адрес публикации 1С без логина, пароля и параметров."
         )
     return Source(
         f"{url.scheme}://{url.netloc}",

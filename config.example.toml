@@ -1,6 +1,6 @@
 # Все имена наборов и полей ниже условные. Подставьте имена из $metadata.
 [source]
-url = "https://example.com/a/sbm/12345"
+url = "https://example.com/base"
 username_env = "SHTRIH_ODATA_USER"
 password_env = "SHTRIH_ODATA_PASSWORD"
 

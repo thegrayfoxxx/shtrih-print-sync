@@ -225,7 +225,9 @@ class ExchangePage(QWidget):
         self.updating = False
         self.setup_section: str | None = None
 
-        layout = page_layout(self, "Выгрузка", "Весовые товары из 1С:УНФ → ШТРИХ-ПРИНТ")
+        layout = page_layout(
+            self, "Выгрузка", "Весовые товары из 1С через OData → ШТРИХ-ПРИНТ"
+        )
         controls = QHBoxLayout()
         controls.setSpacing(8)
         self.prepare_button = button("Подготовить выгрузку", "secondaryButton")
@@ -1078,7 +1080,7 @@ class OperatorWindow(QMainWindow):
         self.navigation.idClicked.connect(self.navigate)
         self.nav_buttons[0].setChecked(True)
         navigation.addStretch()
-        navigation.addWidget(label("1С:Фреш  /  Весы", "subtitle"))
+        navigation.addWidget(label("1С  /  Весы", "subtitle"))
         shell.addWidget(sidebar)
 
         content = QWidget()

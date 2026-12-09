@@ -1,7 +1,7 @@
 [project]
 name = "shtrih-print-sync"
-version = "0.2.0"
-description = "Выгрузка весовых товаров из 1С:Фреш в весы ШТРИХ-ПРИНТ"
+version = "0.2.1"
+description = "Выгрузка весовых товаров из 1С через OData на весы ШТРИХ-ПРИНТ"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
