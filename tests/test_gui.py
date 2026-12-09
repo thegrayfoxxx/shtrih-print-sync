@@ -89,7 +89,9 @@ def test_retry_selects_only_failed_scales(
     write_json(storage.path, settings_data)
     runs: list[list[str]] = []
     preparations: list[list[str]] = []
-    prepared = {"retail": CatalogResult([Product(4, 1234, "Яблоки", 12990)], [])}
+    prepared = {
+        "retail": CatalogResult([Product(4, 1234, "Яблоки", 12990)], ["Без цены"])
+    }
 
     async def prepare(settings, keys, get_secret, *, trace):
         preparations.append(keys.copy())
@@ -146,10 +148,16 @@ def test_retry_selects_only_failed_scales(
         wait_for(lambda: app.job is None)
         assert runs == []
         assert app.upload_button.isEnabled()
+        assert app.write_summary.isVisible()
+        summary = app.write_summary.toPlainText()
+        assert "К записи: 2 из 2" in summary
+        assert "front, back" in summary
+        assert summary.count("Товаров на каждых весах: 1, пропущено: 1.") == 1
         back = app.scales.item(app.rows["back"], 0)
         assert back is not None
         back.setCheckState(Qt.CheckState.Unchecked)
         assert not app.upload_button.isEnabled()
+        assert app.write_summary.isHidden()
         app.prepare_button.click()
         wait_for(lambda: app.job is None)
         assert preparations[-1] == ["front"]
@@ -159,13 +167,19 @@ def test_retry_selects_only_failed_scales(
         assert set(preparations[-1]) == {"front", "back"}
         app.upload_button.click()
         assert not app.upload_button.isEnabled()
+        assert app.write_summary.isHidden()
         wait_for(lambda: app.job is None)
         assert len(runs) == 1 and set(runs[0]) == {"front", "back"}
         assert app.retry_button.isEnabled()
+        assert app.retry_button.text() == "Повторить выгрузку (1)"
+        retry_summary = app.write_summary.toPlainText()
+        assert "К повторной записи: весы с ошибками (1)" in retry_summary
+        assert "back" in retry_summary and "front" not in retry_summary
         failed = app.scales.item(app.rows["back"], 3)
         assert failed is not None and failed.text() == "Ошибка · Тест"
         back.setCheckState(Qt.CheckState.Unchecked)
         assert not app.retry_button.isEnabled()
+        assert app.write_summary.isHidden()
         back.setCheckState(Qt.CheckState.Checked)
         app.retry_button.click()
         wait_for(lambda: app.job is None)
@@ -193,6 +207,8 @@ def test_retry_selects_only_failed_scales(
         assert page._tabs.count() >= 4
         page._tabs.setCurrentIndex(page._scales_tab)
         page._open_scale_form(None)
+        assert not page._scale_advanced_button.isChecked()
+        assert not page._scale_batch.isVisible()
         assert page._scale_transport.currentData() == "udp"
         assert not page._scale_batch.isChecked()
         assert not page._scale_fast_load.isChecked()
@@ -201,6 +217,8 @@ def test_retry_selects_only_failed_scales(
         assert page._scale_udp_read_retries.currentData() == 1
         page._cancel_scale()
         page._open_scale_form("front")
+        page._scale_advanced_button.click()
+        assert page._scale_batch.isVisible()
         page._scale_udp_read_retries.setCurrentIndex(
             page._scale_udp_read_retries.findData(3)
         )
@@ -219,6 +237,8 @@ def test_retry_selects_only_failed_scales(
         assert saved.lookup_new_plu_only is True
         assert saved.udp_read_retries == 3
         page._open_scale_form("front")
+        assert not page._scale_advanced_button.isChecked()
+        assert not page._scale_batch.isVisible()
         assert page._scale_batch.isChecked()
         assert page._scale_fast_load.isChecked()
         assert page._scale_lookup_new_only.isChecked()
@@ -261,6 +281,66 @@ def test_retry_selects_only_failed_scales(
         if window.isVisible():
             app.collect_results()
             window.discard_and_close()
+
+
+def test_write_summary_separates_assortments_and_excludes_failed_scales(
+    tmp_path: Path, qt: QApplication
+) -> None:
+    storage = LocalSettings(tmp_path)
+    profile = {
+        "entity": "Catalog_Goods",
+        "filter": "IsWeighted eq true",
+        "plu": "PLU",
+        "code": "Code",
+        "name": "Description",
+        "price": "Price",
+    }
+    profiles = {"retail": "Прилавок", "bakery": "Пекарня", "other": "Другой"}
+    write_json(
+        storage.path,
+        {
+            "source": {
+                "url": "https://example.com/base",
+                "username_env": "user",
+                "password_env": "password",
+            },
+            "profiles": {
+                key: {**profile, "title": title} for key, title in profiles.items()
+            },
+            "scales": {
+                key: {
+                    "name": f"Весы {port}",
+                    "host": "127.0.0.1",
+                    "port": port,
+                    "profile": key,
+                    "password_env": key,
+                }
+                for port, key in enumerate(profiles, start=1111)
+            },
+        },
+    )
+    page = ExchangePage(storage, History(tmp_path / "test.sqlite3"))
+    page.select_all()
+    page.active_keys = page.selected_keys()
+    apples = Product(4, 1234, "Яблоки", 12990)
+    bread = Product(5, 1235, "Хлеб", 15990)
+    page.finish_prepare(
+        {
+            "retail": CatalogResult([apples], ["Без цены"]),
+            "bakery": CatalogResult([apples, bread], []),
+            "other": "Ассортимент не прочитан",
+        },
+        "",
+    )
+    page.update_buttons()
+
+    assert page.upload_keys() == ["retail", "bakery"]
+    assert page.write_summary.toPlainText().splitlines() == [
+        "К записи: 2 из 3 отмеченных весов.",
+        "«Прилавок» — Весы 1111. Товаров на каждых весах: 1, пропущено: 1.",
+        "«Пекарня» — Весы 1112. Товаров на каждых весах: 2, пропущено: 0.",
+        "Не получат данные: Весы 1113. Подготовка не удалась.",
+    ]
 
 
 def test_unf_wizard_previews_selected_price_before_saving(

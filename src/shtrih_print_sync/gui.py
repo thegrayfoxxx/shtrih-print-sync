@@ -200,6 +200,11 @@ class ExchangePage(QWidget):
         layout = page_layout(
             self, "Выгрузка", "Весовые товары из 1С через OData → ШТРИХ-ПРИНТ"
         )
+        self.write_summary = QPlainTextEdit()
+        self.write_summary.setReadOnly(True)
+        self.write_summary.setFixedHeight(94)
+        self.write_summary.hide()
+        layout.addWidget(self.write_summary)
         controls = QHBoxLayout()
         controls.setSpacing(8)
         self.prepare_button = icon_button(
@@ -434,8 +439,10 @@ class ExchangePage(QWidget):
     def update_buttons(self) -> None:
         busy = self.job is not None
         selected = self.selected_keys()
-        ready = bool(self.upload_keys())
-        retry = bool(self._retry_ready())
+        ready_keys = self.upload_keys()
+        retry_keys = self._retry_ready()
+        ready = bool(ready_keys)
+        retry = bool(retry_keys)
         role = "secondaryButton" if ready else "primaryButton"
         if self.prepare_button.objectName() != role:
             self.prepare_button.setObjectName(role)
@@ -446,6 +453,7 @@ class ExchangePage(QWidget):
         self.prepare_button.setVisible(bool(self.rows))
         self.upload_button.setVisible(ready or (self.job_action == "upload" and busy))
         self.retry_button.setVisible(bool(self.retry_keys) and not ready)
+        self.retry_button.setText(f"Повторить выгрузку ({len(retry_keys)})")
         self.check_button.setVisible(bool(self.rows) and not ready)
         self.scales.setVisible(bool(self.rows))
         self.selection_bar.setVisible(bool(self.rows))
@@ -472,6 +480,46 @@ class ExchangePage(QWidget):
         self.select_all_button.setEnabled(not busy and bool(self.rows))
         self.clear_selection_button.setEnabled(not busy and bool(self.rows))
         self._set_checks_enabled(not busy)
+        summary = (
+            "" if busy else self._write_summary_text(ready_keys, retry_keys, selected)
+        )
+        if self.write_summary.toPlainText() != summary:
+            self.write_summary.setPlainText(summary)
+        self.write_summary.setVisible(bool(summary))
+        self.status.setVisible(busy or not ready)
+
+    def _write_summary_text(
+        self, ready_keys: list[str], retry_keys: list[str], selected: list[str]
+    ) -> str:
+        settings = self.settings
+        prepared = self.prepared
+        keys = ready_keys or retry_keys
+        if settings is None or prepared is None or not keys:
+            return ""
+
+        if ready_keys:
+            lines = [f"К записи: {len(keys)} из {len(selected)} отмеченных весов."]
+        else:
+            lines = [f"К повторной записи: весы с ошибками ({len(keys)})."]
+
+        targets: dict[str, list[str]] = {}
+        for key in keys:
+            scale = settings.scales[key]
+            targets.setdefault(scale.profile, []).append(scale.name)
+        for profile, names in targets.items():
+            result = prepared[profile]
+            assert isinstance(result, CatalogResult)
+            lines.append(
+                f"«{profile_title(settings, profile)}» — {', '.join(names)}. "
+                f"Товаров на каждых весах: {len(result.products)}, "
+                f"пропущено: {len(result.skipped)}."
+            )
+        if ready_keys and (excluded := set(selected).difference(keys)):
+            names = ", ".join(
+                settings.scales[key].name for key in selected if key in excluded
+            )
+            lines.append(f"Не получат данные: {names}. Подготовка не удалась.")
+        return "\n".join(lines)
 
     def _set_checks_enabled(self, enabled: bool) -> None:
         self.updating = True
@@ -801,7 +849,7 @@ class ExchangePage(QWidget):
             if failed:
                 self.status.setText(
                     f"Подготовлено для {ready} из {len(self.prepared_keys)} весов. "
-                    "Исправьте ошибки и нажмите «Выгрузить на выбранные весы»."
+                    "Выгрузка запишет данные только на весы из сводки."
                 )
             else:
                 self.status.setText(
@@ -810,11 +858,10 @@ class ExchangePage(QWidget):
                 )
         else:
             self.status.setText("Подготовка не удалась. Исправьте ошибки и повторите.")
-        row = self._first_row(self._failed_keys())
-        if row is None:
-            row = self._first_row(self.prepared_keys)
-        if row is not None:
-            self.scales.selectRow(row)
+        if not ready:
+            row = self._first_row(self._failed_keys())
+            if row is not None:
+                self.scales.selectRow(row)
 
     def _failed_keys(self) -> list[str]:
         return [
