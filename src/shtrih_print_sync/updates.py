@@ -2,11 +2,22 @@
 
 import json
 import re
+import ssl
+import sys
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
-from aiohttp import ClientError, ClientSession, ClientSSLError, ClientTimeout
+import truststore
+from aiohttp import (
+    ClientConnectorCertificateError,
+    ClientConnectorSSLError,
+    ClientError,
+    ClientSession,
+    ClientSSLError,
+    ClientTimeout,
+    TCPConnector,
+)
 
 from .config import write_json
 
@@ -79,11 +90,36 @@ def _release_version(location: str) -> str | None:
     return None
 
 
+def update_connector() -> TCPConnector:
+    if sys.platform == "win32":
+        # Use the Windows trust policy and chain builder for GitHub connections.
+        return TCPConnector(ssl=truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT))
+    return TCPConnector()
+
+
+def describe_update_tls_error(error: ClientSSLError) -> str:
+    if isinstance(error, ClientConnectorCertificateError):
+        message = "Не удалось проверить сертификат GitHub."
+        code = getattr(error.certificate_error, "verify_code", None)
+        if type(code) is int:
+            return f"{message} Код проверки: 0x{code & 0xFFFFFFFF:08X}."
+        return message
+    message = "Не удалось установить защищённое соединение с GitHub."
+    if isinstance(error, ClientConnectorSSLError):
+        reason = getattr(error.os_error, "reason", None)
+        if isinstance(reason, str) and re.fullmatch(r"[A-Z0-9_]{1,80}", reason):
+            return f"{message} TLS: {reason}."
+    return message
+
+
 async def check_for_update(current_version: str) -> ReleaseCheck:
     version_parts(current_version)
     try:
         async with (
-            ClientSession(timeout=ClientTimeout(total=CHECK_TIMEOUT)) as session,
+            ClientSession(
+                timeout=ClientTimeout(total=CHECK_TIMEOUT),
+                connector=update_connector(),
+            ) as session,
             session.get(LATEST_RELEASE_URL, allow_redirects=False) as response,
         ):
             status = response.status
@@ -101,10 +137,8 @@ async def check_for_update(current_version: str) -> ReleaseCheck:
             )
     except TimeoutError:
         raise UpdateCheckError("GitHub не ответил вовремя.") from None
-    except ClientSSLError:
-        raise UpdateCheckError(
-            "Не удалось установить защищённое соединение с GitHub."
-        ) from None
+    except ClientSSLError as error:
+        raise UpdateCheckError(describe_update_tls_error(error)) from None
     except ClientError:
         raise UpdateCheckError("Не удалось подключиться к GitHub.") from None
 

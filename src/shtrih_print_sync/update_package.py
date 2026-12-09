@@ -10,7 +10,13 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
-from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout
+from aiohttp import (
+    ClientError,
+    ClientResponse,
+    ClientSession,
+    ClientSSLError,
+    ClientTimeout,
+)
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric import ed25519
 
@@ -21,6 +27,8 @@ from .updates import (
     VERSION,
     Update,
     UpdateCheckError,
+    describe_update_tls_error,
+    update_connector,
 )
 
 RELEASE_DOWNLOAD_URL = f"https://github.com/{REPOSITORY}/releases/download"
@@ -260,6 +268,7 @@ async def download_update(update: Update, data_directory: Path) -> Path:
             timeout=timeout,
             auto_decompress=False,
             trust_env=False,
+            connector=update_connector(),
         ) as session:
             manifest = await _download_bytes(
                 session,
@@ -284,6 +293,8 @@ async def download_update(update: Update, data_directory: Path) -> Path:
             )
     except UpdateCheckError:
         raise
+    except ClientSSLError as error:
+        raise UpdateCheckError(describe_update_tls_error(error)) from None
     except (ClientError, TimeoutError, OSError, ValueError):
         raise UpdateCheckError(_SAFE_DOWNLOAD_ERROR) from None
     return destination

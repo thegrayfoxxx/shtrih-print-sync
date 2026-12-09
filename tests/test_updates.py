@@ -1,12 +1,18 @@
 import asyncio
 import socket
+import ssl
 from collections.abc import Generator
 from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from ipaddress import IPv4Address
 from pathlib import Path
 from threading import Thread
 
 import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 
 from shtrih_print_sync import updates
 from shtrih_print_sync.updates import (
@@ -24,7 +30,9 @@ TAG_URL = f"https://github.com{TAG_PATH}"
 
 
 @contextmanager
-def serve(status: int, *locations: str) -> Generator[tuple[str, list[str]]]:
+def serve(
+    status: int, *locations: str, tls: ssl.SSLContext | None = None
+) -> Generator[tuple[str, list[str]]]:
     requests: list[str] = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -40,10 +48,13 @@ def serve(status: int, *locations: str) -> Generator[tuple[str, list[str]]]:
             pass
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    if tls is not None:
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
     worker = Thread(target=server.serve_forever, daemon=True)
     worker.start()
     try:
-        yield f"http://127.0.0.1:{server.server_port}/releases/latest", requests
+        scheme = "https" if tls is not None else "http"
+        yield f"{scheme}://127.0.0.1:{server.server_port}/releases/latest", requests
     finally:
         server.shutdown()
         server.server_close()
@@ -131,6 +142,50 @@ def test_timeout_has_its_own_message(monkeypatch: pytest.MonkeyPatch) -> None:
         )
         with pytest.raises(UpdateCheckError, match="не ответил вовремя"):
             asyncio.run(check_for_update("0.2.0"))
+
+
+def test_update_rejects_an_untrusted_certificate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "127.0.0.1")])
+    now = datetime.now(UTC)
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(days=1))
+        .not_valid_after(now + timedelta(days=1))
+        .add_extension(
+            x509.SubjectAlternativeName([x509.IPAddress(IPv4Address("127.0.0.1"))]),
+            critical=False,
+        )
+        .sign(key, hashes.SHA256())
+    )
+    cert_path = tmp_path / "certificate.pem"
+    key_path = tmp_path / "key.pem"
+    cert_path.write_bytes(certificate.public_bytes(serialization.Encoding.PEM))
+    key_path.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(cert_path, key_path)
+    with serve(302, TAG_URL, tls=tls) as (url, requests):
+        monkeypatch.setattr(updates, "LATEST_RELEASE_URL", url)
+        with pytest.raises(
+            UpdateCheckError, match="сертификат GitHub.*Код проверки:"
+        ) as error:
+            asyncio.run(check_for_update("0.2.0"))
+
+    assert error.value.http_status is None
+    assert "127.0.0.1" not in str(error.value)
+    assert requests == []
 
 
 def test_cache_saves_verified_result_without_a_url(tmp_path: Path) -> None:
