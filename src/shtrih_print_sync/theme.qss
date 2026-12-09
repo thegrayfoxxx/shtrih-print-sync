@@ -229,12 +229,17 @@ QHeaderView::section {
 QTabBar::tab {
     background: #eee8de;
     border: 1px solid #ddd3c5;
-    padding: 8px 13px;
+    padding: 8px;
 }
 
 QTabBar::tab:selected {
     background: #fffdf8;
     color: #245448;
+}
+
+QTabBar QToolButton {
+    border-radius: 0;
+    padding: 0;
 }
 
 QTabWidget::pane {

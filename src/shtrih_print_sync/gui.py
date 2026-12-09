@@ -18,12 +18,9 @@ from PySide6.QtGui import (
     QColor,
     QDesktopServices,
     QFont,
-    QIcon,
     QPainter,
     QPen,
-    QPixmap,
 )
-from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -50,6 +47,7 @@ from .admin import SettingsPage
 from .catalog import CatalogResult
 from .config import Scale, Settings, parse_settings
 from .diagnostics import Trace, resolve_report
+from .icons import app_icon, glyph_icon, icon_button, set_button_icon
 from .jobs import (
     Action,
     HistoryAction,
@@ -119,26 +117,6 @@ def _package_dir() -> Path:
     return Path(__file__).resolve().parent
 
 
-def app_icon() -> QIcon:
-    """Иконка окна из нарисованной SVG-графики (масштабируется под задачу)."""
-    icon = QIcon()
-    candidates = [
-        _package_dir() / "assets" / "icon.svg",
-    ]
-    for path in candidates:
-        if path.is_file():
-            renderer = QSvgRenderer(str(path))
-            for size in (16, 24, 32, 48, 64, 128, 256):
-                pixmap = QPixmap(size, size)
-                pixmap.fill(Qt.GlobalColor.transparent)
-                painter = QPainter(pixmap)
-                renderer.render(painter)
-                painter.end()
-                icon.addPixmap(pixmap, QIcon.Mode.Normal, QIcon.State.Off)
-            return icon
-    return icon
-
-
 def local_time(value: str) -> str:
     return datetime.fromisoformat(value).astimezone().strftime("%d.%m.%Y %H:%M")
 
@@ -161,12 +139,6 @@ def label(text: str, role: str = "") -> QLabel:
     widget = QLabel(text)
     widget.setTextFormat(Qt.TextFormat.PlainText)
     widget.setWordWrap(True)
-    widget.setObjectName(role)
-    return widget
-
-
-def button(text: str, role: str) -> QPushButton:
-    widget = QPushButton(text)
     widget.setObjectName(role)
     return widget
 
@@ -230,25 +202,35 @@ class ExchangePage(QWidget):
         )
         controls = QHBoxLayout()
         controls.setSpacing(8)
-        self.prepare_button = button("Подготовить выгрузку", "secondaryButton")
+        self.prepare_button = icon_button(
+            "Подготовить выгрузку", "prepare", "secondaryButton"
+        )
         self.prepare_button.setToolTip(
             "Прочитать товары и цены из 1С. Весы при этом не изменяются."
         )
         self.prepare_button.clicked.connect(self.prepare)
-        self.upload_button = button("Выгрузить на выбранные весы", "primaryButton")
+        self.upload_button = icon_button(
+            "Выгрузить на выбранные весы", "export", "primaryButton"
+        )
         self.upload_button.setToolTip(
             "Записать на выбранные весы ровно тот ассортимент, который подготовлен."
         )
         self.upload_button.clicked.connect(self.upload)
-        self.retry_button = button("Повторить на весах с ошибками", "secondaryButton")
+        self.retry_button = icon_button(
+            "Повторить выгрузку", "refresh", "secondaryButton"
+        )
         self.retry_button.setToolTip(
             "Повторить на неудачных весах с тем же подготовленным ассортиментом. "
             "Для нового чтения из 1С нажмите «Подготовить выгрузку»."
         )
         self.retry_button.clicked.connect(self.retry)
-        self.check_button = button("Проверить связь", "secondaryButton")
+        self.check_button = icon_button(
+            "Проверить связь", "diagnostics", "secondaryButton"
+        )
         self.check_button.clicked.connect(self.check)
-        self.settings_button = button("Перейти в настройки", "primaryButton")
+        self.settings_button = icon_button(
+            "Перейти в настройки", "settings", "primaryButton"
+        )
         self.settings_button.clicked.connect(self.open_settings)
         for control in (
             self.prepare_button,
@@ -268,9 +250,13 @@ class ExchangePage(QWidget):
         selection.setSpacing(8)
         selection.addWidget(label("Весы для выгрузки", "subtitle"))
         selection.addStretch()
-        self.select_all_button = button("Отметить все", "secondaryButton")
+        self.select_all_button = icon_button(
+            "Отметить все", "select", "secondaryButton"
+        )
         self.select_all_button.clicked.connect(self.select_all)
-        self.clear_selection_button = button("Снять отметки", "secondaryButton")
+        self.clear_selection_button = icon_button(
+            "Снять отметки", "clear", "secondaryButton"
+        )
         self.clear_selection_button.clicked.connect(self.clear_selection)
         selection.addWidget(self.select_all_button)
         selection.addWidget(self.clear_selection_button)
@@ -280,10 +266,11 @@ class ExchangePage(QWidget):
             ["", "Весы", "Ассортимент", "Результат", "Последняя выгрузка"], 3
         )
         self.scales.horizontalHeader().setMinimumSectionSize(32)
+        self.scales.setWordWrap(False)
         self.scales.setColumnWidth(0, 34)
-        self.scales.setColumnWidth(1, 150)
-        self.scales.setColumnWidth(2, 170)
-        self.scales.setColumnWidth(4, 155)
+        self.scales.setColumnWidth(1, 112)
+        self.scales.setColumnWidth(2, 124)
+        self.scales.setColumnWidth(4, 148)
         self.scales.itemChanged.connect(self.check_changed)
         self.scales.itemSelectionChanged.connect(self.show_details)
         layout.addWidget(self.scales, 1)
@@ -452,6 +439,7 @@ class ExchangePage(QWidget):
         role = "secondaryButton" if ready else "primaryButton"
         if self.prepare_button.objectName() != role:
             self.prepare_button.setObjectName(role)
+            set_button_icon(self.prepare_button, "prepare")
             style = self.prepare_button.style()
             style.unpolish(self.prepare_button)
             style.polish(self.prepare_button)
@@ -893,6 +881,10 @@ class ExchangePage(QWidget):
         item = QTableWidgetItem(first_line(message))
         item.setToolTip(detail or message)
         item.setForeground(QColor(color))
+        if color == OK_COLOR:
+            item.setIcon(glyph_icon("success"))
+        elif color == ERROR_COLOR:
+            item.setIcon(glyph_icon("error", color.name()))
         self.scales.setItem(row, 3, item)
         self.details_text[key] = detail if detail is not None else message
 
@@ -958,7 +950,7 @@ class JournalPage(QWidget):
         self.entries = table(["Дата", "Весы", "Операция", "Итог"], 1)
         self.entries.setColumnWidth(0, 133)
         self.entries.setColumnWidth(2, 95)
-        self.entries.setColumnWidth(3, 92)
+        self.entries.setColumnWidth(3, 105)
         self.entries.itemSelectionChanged.connect(self.show_entry)
         body.addWidget(self.entries)
         side = QWidget()
@@ -971,7 +963,9 @@ class JournalPage(QWidget):
         self.details.setPlaceholderText("Выберите операцию, чтобы увидеть подробности.")
         self.details.setMinimumWidth(220)
         side_layout.addWidget(self.details, 1)
-        self.copy_report = button("Скопировать диагностику", "secondaryButton")
+        self.copy_report = icon_button(
+            "Скопировать диагностику", "copy", "secondaryButton"
+        )
         self.copy_report.setEnabled(False)
         self.copy_report.clicked.connect(self.copy_diagnostics)
         side_layout.addWidget(self.copy_report)
@@ -1008,6 +1002,9 @@ class JournalPage(QWidget):
             )
             entry.setToolTip(first_line(result))
             entry.setForeground(QColor(OK_COLOR if ok else ERROR_COLOR))
+            entry.setIcon(
+                glyph_icon("success") if ok else glyph_icon("error", ERROR_COLOR.name())
+            )
             self.entries.setItem(row, 3, entry)
         if rows:
             self.entries.selectRow(0)
@@ -1066,13 +1063,13 @@ class OperatorWindow(QMainWindow):
         self.settings = SettingsPage(storage)
         self.navigation = QButtonGroup(self)
         self.nav_buttons: list[QPushButton] = []
-        for text, page in (
-            ("Выгрузка", self.exchange),
-            ("Журнал", self.journal),
-            ("Настройки", self.settings),
+        for text, glyph, page in (
+            ("Выгрузка", "export", self.exchange),
+            ("Журнал", "journal", self.journal),
+            ("Настройки", "settings", self.settings),
         ):
             index = self.pages.addWidget(page)
-            item = button(text, "navButton")
+            item = icon_button(text, glyph, "navButton")
             item.setCheckable(True)
             self.navigation.addButton(item, index)
             self.nav_buttons.append(item)
@@ -1093,13 +1090,17 @@ class OperatorWindow(QMainWindow):
         self.update_message = label("")
         self.update_message.setWordWrap(True)
         update_layout.addWidget(self.update_message, 1)
-        self.update_install = button("Установить и перезапустить", "primaryButton")
+        self.update_install = icon_button(
+            "Установить и перезапустить", "export", "primaryButton"
+        )
         self.update_install.clicked.connect(self.install_update)
         update_layout.addWidget(self.update_install)
-        self.update_release = button("Открыть страницу релиза", "secondaryButton")
+        self.update_release = icon_button(
+            "Открыть страницу релиза", "external", "secondaryButton"
+        )
         self.update_release.clicked.connect(self.open_update_release)
         update_layout.addWidget(self.update_release)
-        later = button("Позже", "secondaryButton")
+        later = icon_button("Позже", "later", "secondaryButton")
         later.clicked.connect(self.defer_update)
         update_layout.addWidget(later)
         update_wrapper = QVBoxLayout()
@@ -1113,10 +1114,12 @@ class OperatorWindow(QMainWindow):
         notice_layout = QHBoxLayout(self.close_notice)
         self.close_message = label("")
         notice_layout.addWidget(self.close_message, 1)
-        self.close_discard = button("Закрыть без сохранения", "dangerButton")
+        self.close_discard = icon_button(
+            "Закрыть без сохранения", "close", "dangerButton"
+        )
         self.close_discard.clicked.connect(self.discard_and_close)
         notice_layout.addWidget(self.close_discard)
-        cancel = button("Отмена", "secondaryButton")
+        cancel = icon_button("Отмена", "back", "secondaryButton")
         cancel.clicked.connect(self.close_notice.hide)
         notice_layout.addWidget(cancel)
         notice_wrapper = QVBoxLayout()

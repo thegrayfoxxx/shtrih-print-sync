@@ -21,7 +21,6 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMessageBox,
     QPlainTextEdit,
-    QPushButton,
     QScrollArea,
     QSpinBox,
     QTabWidget,
@@ -49,6 +48,7 @@ from .diagnostic_settings import (
     save_log_settings,
 )
 from .diagnostics import Trace
+from .icons import glyph_icon, icon_button
 from .jobs import (
     SOURCE_ERRORS,
     SecretReader,
@@ -194,13 +194,13 @@ class SettingsPage(QWidget):
         editor.setContentsMargins(0, 0, 0, 0)
         editor.setSpacing(12)
         self._tabs = QTabWidget()
-        for title, panel in (
-            ("Подключение к 1С", self._build_source_panel()),
-            ("Ассортимент", self._build_profiles_panel()),
-            ("Весы", self._build_scales_panel()),
-            ("Доступ", self._build_password_panel()),
-            ("Диагностика", self._build_diagnostics_panel()),
-            ("Обновления", self._build_updates_panel()),
+        for title, glyph, panel in (
+            ("Подключение к 1С", "source", self._build_source_panel()),
+            ("Ассортимент", "catalog", self._build_profiles_panel()),
+            ("Весы", "scale", self._build_scales_panel()),
+            ("Доступ", "lock", self._build_password_panel()),
+            ("Диагностика", "diagnostics", self._build_diagnostics_panel()),
+            ("Обновления", "refresh", self._build_updates_panel()),
         ):
             content = QWidget()
             content.setObjectName("settingsTab")
@@ -212,7 +212,7 @@ class SettingsPage(QWidget):
             scroll.setWidgetResizable(True)
             scroll.setFrameShape(QFrame.Shape.NoFrame)
             scroll.setWidget(content)
-            index = self._tabs.addTab(scroll, title)
+            index = self._tabs.addTab(scroll, glyph_icon(glyph), title)
             if title == "Подключение к 1С":
                 self._source_tab = index
             elif title == "Ассортимент":
@@ -267,8 +267,7 @@ class SettingsPage(QWidget):
         form.addRow(self._auth_confirm_label, self._auth_confirm)
 
         self._auth_error = self._error_label()
-        self._auth_button = QPushButton()
-        self._auth_button.setObjectName("primaryButton")
+        self._auth_button = icon_button("", "lock", "primaryButton")
         self._auth_button.clicked.connect(self._submit_auth)
 
         layout.addWidget(self._auth_title)
@@ -285,8 +284,7 @@ class SettingsPage(QWidget):
         self._source_label.setTextFormat(Qt.TextFormat.PlainText)
         self._source_label.setWordWrap(True)
         row.addWidget(self._source_label, 1)
-        self._source_button = QPushButton("Подключить 1С…")
-        self._source_button.setObjectName("primaryButton")
+        self._source_button = icon_button("Подключить 1С…", "source", "primaryButton")
         self._source_button.clicked.connect(self._open_source_form)
         row.addWidget(self._source_button)
         layout.addLayout(row)
@@ -316,11 +314,11 @@ class SettingsPage(QWidget):
         layout.addWidget(self._source_error)
         self._source_form.hide()
 
-        self._source_check = QPushButton("Проверить подключение")
+        self._source_check = icon_button("Проверить подключение", "diagnostics")
         self._source_check.clicked.connect(self._check_source)
         layout.addWidget(self._source_check)
 
-        advanced_button = QPushButton("Расширенные настройки")
+        advanced_button = icon_button("Расширенные настройки", "settings")
         advanced_button.setCheckable(True)
         layout.addWidget(advanced_button)
         advanced = QWidget()
@@ -332,8 +330,9 @@ class SettingsPage(QWidget):
         metadata = QHBoxLayout()
         self._metadata_entity = QLineEdit()
         self._metadata_entity.setPlaceholderText("Имя набора; пусто — список наборов")
-        self._metadata_button = QPushButton("Посмотреть метаданные")
-        self._metadata_button.setObjectName("secondaryButton")
+        self._metadata_button = icon_button(
+            "Посмотреть метаданные", "view", "secondaryButton"
+        )
         self._metadata_button.clicked.connect(self._read_metadata)
         metadata.addWidget(self._metadata_entity, 1)
         metadata.addWidget(self._metadata_button)
@@ -368,15 +367,16 @@ class SettingsPage(QWidget):
         self._profile_list.setMinimumHeight(110)
         row.addWidget(self._profile_list, 1)
         side = QVBoxLayout()
-        self._profile_wizard_button = QPushButton("Создать ассортимент…")
-        self._profile_wizard_button.setObjectName("primaryButton")
+        self._profile_wizard_button = icon_button(
+            "Создать ассортимент…", "add", "primaryButton"
+        )
         self._profile_wizard_button.clicked.connect(lambda: self._start_wizard())
         side.addWidget(self._profile_wizard_button)
-        self._profile_edit_button = QPushButton("Изменить ассортимент…")
+        self._profile_edit_button = icon_button("Изменить ассортимент…", "edit")
         self._profile_edit_button.clicked.connect(self._edit_profile)
         side.addWidget(self._profile_edit_button)
         self._profile_list.itemSelectionChanged.connect(self._update_actions_enabled)
-        advanced_button = QPushButton("Расширенные настройки")
+        advanced_button = icon_button("Расширенные настройки", "settings")
         advanced_button.setCheckable(True)
         side.addWidget(advanced_button)
         manual = QWidget()
@@ -385,13 +385,11 @@ class SettingsPage(QWidget):
         manual.hide()
         advanced_button.toggled.connect(manual.setVisible)
         side.addWidget(manual)
-        add = QPushButton("Добавить вручную…")
-        add.setObjectName("secondaryButton")
+        add = icon_button("Добавить вручную…", "add", "secondaryButton")
         add.clicked.connect(lambda: self._open_profile_form(None))
-        edit = QPushButton("Изменить поля вручную…")
+        edit = icon_button("Изменить поля вручную…", "edit")
         edit.clicked.connect(self._edit_profile_fields)
-        remove = QPushButton("Убрать")
-        remove.setObjectName("dangerButton")
+        remove = icon_button("Убрать", "remove", "dangerButton")
         remove.clicked.connect(self._remove_profile)
         manual_layout.addWidget(add)
         manual_layout.addWidget(edit)
@@ -424,8 +422,9 @@ class SettingsPage(QWidget):
 
         preview_row = QHBoxLayout()
         preview_row.addStretch(1)
-        self._preview_button = QPushButton("Посмотреть товары")
-        self._preview_button.setObjectName("secondaryButton")
+        self._preview_button = icon_button(
+            "Посмотреть товары", "view", "secondaryButton"
+        )
         self._preview_button.clicked.connect(self._read_preview)
         preview_row.addWidget(self._preview_button)
         layout.addLayout(preview_row)
@@ -447,21 +446,18 @@ class SettingsPage(QWidget):
         self._scale_list.itemSelectionChanged.connect(self._update_actions_enabled)
         row.addWidget(self._scale_list, 1)
         side = QVBoxLayout()
-        self._scale_add = QPushButton("Добавить весы…")
-        self._scale_add.setObjectName("primaryButton")
+        self._scale_add = icon_button("Добавить весы…", "add", "primaryButton")
         self._scale_add.clicked.connect(lambda: self._open_scale_form(None))
-        edit = QPushButton("Изменить…")
-        edit.setObjectName("secondaryButton")
+        edit = icon_button("Изменить…", "edit", "secondaryButton")
         edit.clicked.connect(self._edit_scale)
-        remove = QPushButton("Убрать")
-        remove.setObjectName("dangerButton")
+        remove = icon_button("Убрать", "remove", "dangerButton")
         remove.clicked.connect(self._remove_scale)
         side.addWidget(self._scale_add)
         side.addWidget(edit)
-        self._scale_check = QPushButton("Проверить связь")
+        self._scale_check = icon_button("Проверить связь", "diagnostics")
         self._scale_check.clicked.connect(self._check_selected_scale)
         side.addWidget(self._scale_check)
-        self._scale_diagnose = QPushButton("Диагностика связи…")
+        self._scale_diagnose = icon_button("Диагностика связи…", "diagnostics")
         self._scale_diagnose.clicked.connect(self._open_scale_diagnostics)
         side.addWidget(self._scale_diagnose)
         side.addWidget(remove)
@@ -579,7 +575,7 @@ class SettingsPage(QWidget):
         self._diagnostic_output.setReadOnly(True)
         self._diagnostic_output.setMaximumHeight(210)
         diagnostic_layout.addWidget(self._diagnostic_output)
-        self._diagnostic_copy = QPushButton("Скопировать отчёт")
+        self._diagnostic_copy = icon_button("Скопировать отчёт", "copy")
         self._diagnostic_copy.setEnabled(False)
         self._diagnostic_copy.clicked.connect(
             lambda: QApplication.clipboard().setText(self._scale_report)
@@ -608,8 +604,7 @@ class SettingsPage(QWidget):
         self._password_error = self._error_label()
         row = QHBoxLayout()
         row.addStretch(1)
-        button = QPushButton("Сменить пароль")
-        button.setObjectName("secondaryButton")
+        button = icon_button("Сменить пароль", "lock", "secondaryButton")
         button.clicked.connect(self._change_password)
         row.addWidget(button)
         layout.addWidget(hint)
@@ -654,21 +649,20 @@ class SettingsPage(QWidget):
 
         preferences_row = QHBoxLayout()
         preferences_row.addStretch(1)
-        self._updates_save = QPushButton("Сохранить")
-        self._updates_save.setObjectName("primaryButton")
+        self._updates_save = icon_button("Сохранить", "save", "primaryButton")
         self._updates_save.clicked.connect(self._save_update_preferences)
         preferences_row.addWidget(self._updates_save)
         layout.addLayout(preferences_row)
 
         row = QHBoxLayout()
-        self._check_update = QPushButton("Проверить обновления")
+        self._check_update = icon_button("Проверить обновления", "refresh")
         self._check_update.clicked.connect(self.update_requested.emit)
         row.addWidget(self._check_update)
-        self._install_update = QPushButton("Установить обновление")
+        self._install_update = icon_button("Установить обновление", "export")
         self._install_update.clicked.connect(self.install_requested.emit)
         self._install_update.hide()
         row.addWidget(self._install_update)
-        self._open_release = QPushButton("Открыть страницу релиза")
+        self._open_release = icon_button("Открыть страницу релиза", "external")
         self._open_release.clicked.connect(self.release_requested.emit)
         self._open_release.hide()
         row.addWidget(self._open_release)
@@ -776,13 +770,16 @@ class SettingsPage(QWidget):
 
         row = QHBoxLayout()
         row.addStretch(1)
-        self._diagnostics_save = QPushButton("Сохранить диагностику")
-        self._diagnostics_save.setObjectName("primaryButton")
+        self._diagnostics_save = icon_button(
+            "Сохранить диагностику", "save", "primaryButton"
+        )
         self._diagnostics_save.clicked.connect(self._save_diagnostics)
         row.addWidget(self._diagnostics_save)
         layout.addLayout(row)
 
-        self._report_button = QPushButton("Скопировать последний отчёт настроек")
+        self._report_button = icon_button(
+            "Скопировать последний отчёт настроек", "copy"
+        )
         self._report_button.setEnabled(False)
         self._report_button.clicked.connect(self._copy_last_report)
         layout.addWidget(self._report_button)
@@ -853,10 +850,9 @@ class SettingsPage(QWidget):
         row = QWidget()
         layout = QHBoxLayout(row)
         layout.setContentsMargins(0, 0, 0, 0)
-        save = QPushButton(save_text)
-        save.setObjectName("primaryButton")
+        save = icon_button(save_text, "save", "primaryButton")
         save.clicked.connect(save_slot)
-        cancel = QPushButton("Отмена")
+        cancel = icon_button("Отмена", "back")
         cancel.setObjectName("secondaryButton")
         cancel.clicked.connect(cancel_slot)
         layout.addStretch(1)

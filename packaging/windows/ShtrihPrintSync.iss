@@ -10,7 +10,10 @@
 ;     restarts the app after a successful silent update; normal installs keep
 ;     the existing unchecked launch entry and are otherwise unchanged;
 ;   * does not install, replace or modify DrvLP / AddIn.DrvLP;
-;   * creates a Start menu shortcut and an optional desktop shortcut.
+;   * creates a Start menu shortcut and an optional desktop shortcut;
+;   * uses the same multi-size icon as the portable executable: the EXE
+;     resource drives Explorer, the taskbar and shortcuts, while
+;     SetupIconFile gives the installer and its uninstall entry the same mark.
 ;
 ; Build (from the repository root, after PyInstaller):
 ;   ISCC.exe /DAppVersion=<version> packaging\windows\ShtrihPrintSync.iss
@@ -22,6 +25,9 @@
 #define ProjectRoot "..\.."
 #define AppName "Shtrih Print Sync"
 #define AppExeName "ShtrihPrintSync.exe"
+; Relative to this script, so ISCC resolves it from the script's directory
+; regardless of the current working directory or a /DPortableExe override.
+#define AppIcon ProjectRoot + "\src\shtrih_print_sync\assets\icon.ico"
 #ifndef PortableExe
   #define PortableExe ProjectRoot + "\dist\windows\" + AppExeName
 #endif
@@ -36,6 +42,7 @@ AppId={#AppId}
 AppName={#AppName}
 AppVersion={#AppVersion}
 AppVerName={#AppName} {#AppVersion}
+SetupIconFile={#AppIcon}
 AppPublisher={#Publisher}
 AppPublisherURL={#ProjectUrl}
 AppSupportURL={#ProjectUrl}/issues
@@ -79,8 +86,10 @@ Source: "{#PortableExe}"; DestDir: "{app}"; DestName: "{#AppExeName}"; Flags: ig
 Source: "{#ProjectRoot}\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExeName}"; WorkingDir: "{app}"; Comment: "{#AppName}"
-Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; WorkingDir: "{app}"; Comment: "{#AppName}"; Tasks: desktopicon
+; IconFilename points at the installed EXE, whose embedded icon is the same
+; multi-size icon.ico used by the installer, Explorer and the taskbar.
+Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExeName}"; IconFilename: "{app}\{#AppExeName}"; WorkingDir: "{app}"; Comment: "{#AppName}"
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; IconFilename: "{app}\{#AppExeName}"; WorkingDir: "{app}"; Comment: "{#AppName}"; Tasks: desktopicon
 
 [Run]
 ; Normal interactive install: unchanged and unchecked.

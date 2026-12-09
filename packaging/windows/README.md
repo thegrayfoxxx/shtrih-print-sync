@@ -9,19 +9,38 @@ optional desktop shortcut, and leaves `%LOCALAPPDATA%\shtrih-print-sync`
 The installer installs only `ShtrihPrintSync.exe` and `LICENSE.txt`. It does not
 install, replace or modify DrvLP / `AddIn.DrvLP`.
 
+## Icon
+
+`src\shtrih_print_sync\assets\icon.ico` is the multi-size Windows icon
+(16–256 px), based on `icon-small.svg` at 16–24 px and `icon.svg` above
+that range. It is used in two places:
+
+- PyInstaller embeds it into `ShtrihPrintSync.exe`, so Explorer, the taskbar,
+  Start menu/desktop shortcuts and `UninstallDisplayIcon` all read the same
+  mark from the executable;
+- Inno Setup's `SetupIconFile` compiles it into the installer and uninstaller.
+
+The ICO is a build input only; it is not copied into `{app}` as an extra file.
+The icon path in `ShtrihPrintSync.iss` is relative to the script, so it works
+from the repository root, from `packaging\windows`, and in GitHub Actions
+regardless of `/DPortableExe`.
+
 ## Prerequisites
 
 Build the portable executable first, from the repository root:
 
 ```powershell
 uv sync --locked
-uv run --locked --group build pyinstaller --onefile --windowed --name ShtrihPrintSync --copy-metadata shtrih-print-sync --collect-data shtrih_print_sync --collect-data shtrih_print_sdk --specpath build --distpath dist/windows src/shtrih_print_sync/__main__.py
+$icon = (Resolve-Path 'src/shtrih_print_sync/assets/icon.ico').Path
+uv run --locked --group build pyinstaller --onefile --windowed --name ShtrihPrintSync --icon $icon --copy-metadata shtrih-print-sync --collect-data shtrih_print_sync --collect-data shtrih_print_sdk --specpath build --distpath dist/windows src/shtrih_print_sync/__main__.py
 ```
 
 Requirements for the installer step:
 
 - `dist\windows\ShtrihPrintSync.exe` exists;
 - the repository root contains `LICENSE` (it is installed as `LICENSE.txt`);
+- `src\shtrih_print_sync\assets\icon.ico` exists and contains the multi-size
+  images (16, 20, 24, 32, 40, 48, 64, 128 and 256 px are recommended);
 - Inno Setup 6.3 or newer is installed (required for
   `x64compatible`). In CI, `ISCC.exe` is discovered on
   `PATH`, in `%ProgramFiles%\Inno Setup*\`, or in
@@ -70,5 +89,8 @@ uploaded unchanged as `ShtrihPrintSync.exe`.
 - No `LicenseFile` page; MIT text is installed as `LICENSE.txt`, not used as a
   blocking acceptance step.
 - No silent-install directives or unattended deployment flags.
+- `SetupIconFile` points at `src\shtrih_print_sync\assets\icon.ico`; the
+  shortcut `IconFilename`s point at the installed EXE, so the EXE resource and
+  installer share one icon. Do not add the ICO to `[Files]`.
 - No signing configuration. Add a `SignTool` only when a real trusted code
   signing certificate is available; do not assume one exists.

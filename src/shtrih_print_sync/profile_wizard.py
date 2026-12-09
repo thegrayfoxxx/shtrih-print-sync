@@ -15,7 +15,6 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
-    QPushButton,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -24,6 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from .catalog import LABEL_NAME_LENGTH, CatalogResult, Product
+from .icons import glyph_icon, icon_button
 from .odata import UNF_CATALOG, UNF_PRICES, UNF_SKU
 from .profile_discovery import (
     BOOLEAN,
@@ -111,7 +111,7 @@ class CatalogPreview(QWidget):
         products_layout.setContentsMargins(0, 0, 0, 0)
         self.table = product_table()
         products_layout.addWidget(self.table)
-        self.tabs.addTab(products_page, "Товары")
+        self.tabs.addTab(products_page, glyph_icon("catalog"), "Товары")
         skipped_page = QWidget()
         skipped_layout = QVBoxLayout(skipped_page)
         skipped_layout.setContentsMargins(0, 0, 0, 0)
@@ -122,7 +122,7 @@ class CatalogPreview(QWidget):
         self.skipped.setAlternatingRowColors(True)
         self.skipped.setFixedHeight(180)
         skipped_layout.addWidget(self.skipped)
-        self.tabs.addTab(skipped_page, "Пропущено")
+        self.tabs.addTab(skipped_page, glyph_icon("error", "#a84e44"), "Пропущено")
         layout.addWidget(self.tabs)
 
     def show_catalog(self, catalog: CatalogResult) -> None:
@@ -203,7 +203,7 @@ class ProfileWizard(QWidget):
         self.sku_hint = QLabel("ПЛУ и код этикетки берутся из SKU УНФ.")
         self.sku_hint.setWordWrap(True)
         self.sku_hint.setObjectName("subtitle")
-        self.goods_mapping = QPushButton("Поля товара")
+        self.goods_mapping = icon_button("Поля товара", "prepare")
         self.goods_mapping.setCheckable(True)
         technical_layout.addWidget(self.goods_mapping)
         goods = QWidget()
@@ -235,7 +235,7 @@ class ProfileWizard(QWidget):
         search_row = QHBoxLayout()
         self.product_search = QLineEdit()
         self.product_search.setPlaceholderText("Поиск по названию товара")
-        self.load_products = QPushButton("Загрузить товары")
+        self.load_products = icon_button("Загрузить товары", "export")
         self.load_products.clicked.connect(self._request_products)
         search_row.addWidget(self.product_search, 1)
         search_row.addWidget(self.load_products)
@@ -284,7 +284,7 @@ class ProfileWizard(QWidget):
         self.price_technical = QWidget()
         price_settings = QVBoxLayout(self.price_technical)
         price_settings.setContentsMargins(0, 0, 0, 0)
-        self.price_mapping = QPushButton("Поля набора цен")
+        self.price_mapping = icon_button("Поля набора цен", "prepare")
         self.price_mapping.setCheckable(True)
         price_settings.addWidget(self.price_mapping)
         price_fields = QWidget()
@@ -308,7 +308,7 @@ class ProfileWizard(QWidget):
         )
         layout.addWidget(self.shorten_names)
         layout.addWidget(self.sku_hint)
-        self.advanced_button = QPushButton("Расширенные настройки")
+        self.advanced_button = icon_button("Расширенные настройки", "settings")
         self.advanced_button.setCheckable(True)
         layout.addWidget(self.advanced_button)
         self.advanced = QWidget()
@@ -333,23 +333,21 @@ class ProfileWizard(QWidget):
         self.navigation = QWidget()
         controls = QHBoxLayout(self.navigation)
         controls.setContentsMargins(0, 0, 0, 0)
-        preview = QPushButton("Проверить ассортимент")
-        preview.setObjectName("primaryButton")
+        preview = icon_button("Проверить ассортимент", "view", "primaryButton")
         preview.clicked.connect(self.preview_requested.emit)
         self.next = preview
         controls.addWidget(preview)
 
-        self.confirm = QPushButton("Сохранить ассортимент")
-        self.confirm.setObjectName("primaryButton")
+        self.confirm = icon_button("Сохранить ассортимент", "save", "primaryButton")
         self.confirm.setEnabled(False)
         self.confirm.clicked.connect(self.profile_confirmed.emit)
         self.confirm.hide()
         controls.addWidget(self.confirm)
-        self.back = QPushButton("Назад")
+        self.back = icon_button("Назад", "back")
         self.back.clicked.connect(self.invalidate)
         self.back.hide()
         controls.addWidget(self.back)
-        cancel = QPushButton("Отмена")
+        cancel = icon_button("Отмена", "back")
         cancel.clicked.connect(self.cancelled.emit)
         controls.addWidget(cancel)
 
