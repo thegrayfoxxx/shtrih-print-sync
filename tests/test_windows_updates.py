@@ -98,7 +98,9 @@ def test_installer_target_accepts_extended_length_local_path(
     installed: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(
-        windows_updates, "_registry_install_locations", lambda: ("\\\\?\\" + INSTALL_DIR,)
+        windows_updates,
+        "_registry_install_locations",
+        lambda: ("\\\\?\\" + INSTALL_DIR,),
     )
 
     assert windows_updates.installer_target() == Path(INSTALL_DIR)
