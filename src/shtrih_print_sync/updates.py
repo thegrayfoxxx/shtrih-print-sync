@@ -4,24 +4,55 @@ import json
 import re
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
 
-from aiohttp import ClientError, ClientSession, ClientTimeout
+from aiohttp import ClientError, ClientSession, ClientSSLError, ClientTimeout
+
+from .config import write_json
 
 REPOSITORY = "thegrayfoxxx/shtrih-print-sync"
-LATEST_RELEASE_URL = f"https://api.github.com/repos/{REPOSITORY}/releases/latest"
+RELEASES_PATH = f"/{REPOSITORY}/releases"
+GITHUB_ORIGIN = "https://github.com"
+LATEST_RELEASE_URL = f"{GITHUB_ORIGIN}{RELEASES_PATH}/latest"
 INSTALLER_NAME = "ShtrihPrintSync-Setup.exe"
 VERSION = re.compile(r"(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})")
-MAX_RELEASE_BYTES = 1024 * 1024
+REDIRECT_STATUS = (301, 302, 303, 307, 308)
+CHECK_TIMEOUT = 12
+CHECK_CACHE = "update-check.json"
 
 
 class UpdateCheckError(Exception):
-    """Не удалось прочитать список обновлений."""
+    """Безопасное для показа сообщение об ошибке обновления."""
+
+    def __init__(self, message: str, *, http_status: int | None = None):
+        super().__init__(message)
+        self.http_status = http_status
 
 
 @dataclass(frozen=True)
 class Update:
     version: str
     url: str
+
+
+@dataclass(frozen=True)
+class ReleaseCheck:
+    latest_version: str
+    http_status: int
+
+    def update_for(self, current_version: str) -> Update | None:
+        if version_parts(self.latest_version) <= version_parts(current_version):
+            return None
+        return Update(
+            self.latest_version,
+            f"{GITHUB_ORIGIN}{RELEASES_PATH}/tag/v{self.latest_version}",
+        )
+
+
+@dataclass(frozen=True)
+class CachedReleaseCheck:
+    checked_at: int
+    release: ReleaseCheck
 
 
 def installed_version() -> str | None:
@@ -39,60 +70,73 @@ def version_parts(value: str) -> tuple[int, int, int]:
     return int(major), int(minor), int(patch)
 
 
-def update_from_release(payload: object, current_version: str) -> Update | None:
-    current = version_parts(current_version)
-    if (
-        not isinstance(payload, dict)
-        or payload.get("draft")
-        or payload.get("prerelease")
-    ):
-        return None
-    tag = payload.get("tag_name")
-    if not isinstance(tag, str) or not tag.startswith("v"):
-        return None
-    release_version = tag[1:]
-    if VERSION.fullmatch(release_version) is None:
-        return None
-    if version_parts(release_version) <= current:
-        return None
-    assets = payload.get("assets")
-    if not isinstance(assets, list) or not any(
-        isinstance(asset, dict)
-        and asset.get("name") == INSTALLER_NAME
-        and asset.get("state") == "uploaded"
-        and type(size := asset.get("size")) is int
-        and size > 0
-        for asset in assets
-    ):
-        return None
-    return Update(
-        release_version, f"https://github.com/{REPOSITORY}/releases/tag/{tag}"
-    )
+def _release_version(location: str) -> str | None:
+    # Exact prefixes also reject other hosts, repositories, credentials and ports.
+    prefix = f"{RELEASES_PATH}/tag/v"
+    path = location.removeprefix(GITHUB_ORIGIN)
+    if path.startswith(prefix) and VERSION.fullmatch(value := path[len(prefix) :]):
+        return value
+    return None
 
 
-async def check_for_update(current_version: str) -> Update | None:
+async def check_for_update(current_version: str) -> ReleaseCheck:
     version_parts(current_version)
     try:
         async with (
-            ClientSession(timeout=ClientTimeout(total=4)) as session,
-            session.get(
-                LATEST_RELEASE_URL,
-                headers={"Accept": "application/vnd.github+json"},
-                allow_redirects=False,
-            ) as response,
+            ClientSession(timeout=ClientTimeout(total=CHECK_TIMEOUT)) as session,
+            session.get(LATEST_RELEASE_URL, allow_redirects=False) as response,
         ):
-            if response.status == 404:
-                return None
-            if response.status != 200:
-                raise UpdateCheckError("Не удалось проверить обновления на GitHub.")
-            body = bytearray()
-            async for chunk in response.content.iter_chunked(16 * 1024):
-                body.extend(chunk)
-                if len(body) > MAX_RELEASE_BYTES:
-                    raise UpdateCheckError("GitHub вернул слишком большой ответ.")
-            payload = json.loads(body)
-    except (ClientError, TimeoutError, ValueError):
-        raise UpdateCheckError("Не удалось проверить обновления на GitHub.") from None
-    if not isinstance(payload, dict):
-        raise UpdateCheckError("GitHub вернул неверные данные о выпуске.")
-    return update_from_release(payload, current_version)
+            status = response.status
+            if status >= 400:
+                raise UpdateCheckError(
+                    f"GitHub ответил ошибкой HTTP {status}.", http_status=status
+                )
+            locations = response.headers.getall("Location", [])
+            if status in REDIRECT_STATUS and len(locations) == 1:
+                if latest := _release_version(locations[0]):
+                    return ReleaseCheck(latest, status)
+            raise UpdateCheckError(
+                f"GitHub вернул неожиданный ответ (HTTP {status}).",
+                http_status=status,
+            )
+    except TimeoutError:
+        raise UpdateCheckError("GitHub не ответил вовремя.") from None
+    except ClientSSLError:
+        raise UpdateCheckError(
+            "Не удалось установить защищённое соединение с GitHub."
+        ) from None
+    except ClientError:
+        raise UpdateCheckError("Не удалось подключиться к GitHub.") from None
+
+
+def load_cached_check(directory: Path) -> CachedReleaseCheck | None:
+    try:
+        data = json.loads((directory / CHECK_CACHE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    checked_at = data.get("checked_at")
+    latest_version = data.get("latest_version")
+    status = data.get("http_status")
+    if (
+        type(checked_at) is int
+        and checked_at > 0
+        and isinstance(latest_version, str)
+        and VERSION.fullmatch(latest_version)
+        and type(status) is int
+        and status in REDIRECT_STATUS
+    ):
+        return CachedReleaseCheck(checked_at, ReleaseCheck(latest_version, status))
+    return None
+
+
+def save_cached_check(directory: Path, check: CachedReleaseCheck) -> None:
+    write_json(
+        directory / CHECK_CACHE,
+        {
+            "checked_at": check.checked_at,
+            "latest_version": check.release.latest_version,
+            "http_status": check.release.http_status,
+        },
+    )

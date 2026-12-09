@@ -684,10 +684,20 @@ class SettingsPage(QWidget):
         self._install_update.clicked.connect(self.install_requested.emit)
         self._install_update.hide()
         row.addWidget(self._install_update)
-        self._open_release = icon_button("Открыть страницу релиза", "external")
+        row.addStretch()
+        layout.addLayout(row)
+
+        row = QHBoxLayout()
+        self._open_release = icon_button("Открыть страницу релизов", "external")
         self._open_release.clicked.connect(self.release_requested.emit)
-        self._open_release.hide()
         row.addWidget(self._open_release)
+        self._update_diagnostics = ""
+        self._copy_update_diagnostics = icon_button("Скопировать диагностику", "copy")
+        self._copy_update_diagnostics.setEnabled(False)
+        self._copy_update_diagnostics.clicked.connect(
+            lambda: QApplication.clipboard().setText(self._update_diagnostics)
+        )
+        row.addWidget(self._copy_update_diagnostics)
         row.addStretch()
         layout.addLayout(row)
         return panel
@@ -699,9 +709,9 @@ class SettingsPage(QWidget):
         self._update_status.setText(message)
         self._check_update.setEnabled(not checking)
 
-    def set_update_link(self, *, available: bool, enabled: bool) -> None:
-        self._open_release.setVisible(available)
-        self._open_release.setEnabled(enabled)
+    def set_update_diagnostics(self, report: str) -> None:
+        self._update_diagnostics = report
+        self._copy_update_diagnostics.setEnabled(bool(report))
 
     def set_update_install(self, available: bool, enabled: bool) -> None:
         self._install_update.setVisible(available)

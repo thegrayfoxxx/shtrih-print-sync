@@ -25,7 +25,14 @@ from shtrih_print_sync.gui import (
 )
 from shtrih_print_sync.jobs import Action, Outcome, SecretReader
 from shtrih_print_sync.local import History, LocalSettings, write_json
-from shtrih_print_sync.updates import Update, UpdateCheckError
+from shtrih_print_sync.updates import (
+    LATEST_RELEASE_URL,
+    CachedReleaseCheck,
+    ReleaseCheck,
+    UpdateCheckError,
+    load_cached_check,
+    save_cached_check,
+)
 
 
 @pytest.fixture(scope="module")
@@ -726,14 +733,14 @@ def test_manual_update_check_shows_banner_and_opens_release(
         "shtrih_print_sync.local.WinVaultKeyring",
         lambda: SimpleNamespace(get_password=lambda *_: "test-secret"),
     )
-    release = Update(
-        "0.2.0",
-        "https://github.com/thegrayfoxxx/shtrih-print-sync/releases/tag/v0.2.0",
+    release = ReleaseCheck("0.2.0", 302)
+    release_url = (
+        "https://github.com/thegrayfoxxx/shtrih-print-sync/releases/tag/v0.2.0"
     )
     checked: list[str] = []
     gate = Event()
 
-    async def check(current_version: str) -> Update:
+    async def check(current_version: str) -> ReleaseCheck:
         checked.append(current_version)
         gate.wait(timeout=5)
         return release
@@ -788,10 +795,29 @@ def test_manual_update_check_shows_banner_and_opens_release(
 
         page._open_release.click()
         window.update_release.click()
-        assert opened == [release.url, release.url]
+        assert opened == [release_url, release_url]
+        cached = load_cached_check(tmp_path)
+        assert cached is not None and cached.release == release
+        page._copy_update_diagnostics.click()
+        assert "HTTP: 302" in qt.clipboard().text()
+        assert "Длительность:" in qt.clipboard().text()
     finally:
         gate.set()
         window.discard_and_close()
+
+    restarted = OperatorWindow(storage, History(tmp_path / "updates.sqlite3"))
+    try:
+        restarted.start_update_checks()
+        assert restarted._update_job is None
+        assert checked == ["0.1.0"]
+        assert restarted.settings._update_status.text() == "Доступна версия 0.2.0."
+        assert "предыдущей успешной проверки" in restarted.settings._update_diagnostics
+
+        restarted.check_updates()
+        wait_for(lambda: restarted._update_job is None)
+        assert checked == ["0.1.0", "0.1.0"]
+    finally:
+        restarted.discard_and_close()
 
 
 def test_update_check_failure_keeps_application_usable(
@@ -801,15 +827,22 @@ def test_update_check_failure_keeps_application_usable(
         "shtrih_print_sync.local.WinVaultKeyring",
         lambda: SimpleNamespace(get_password=lambda *_: "test-secret"),
     )
-    message = "Не удалось проверить обновления на GitHub."
+    message = "GitHub ответил ошибкой HTTP 429."
     checked: list[str] = []
+    opened: list[str] = []
 
-    async def check(current_version: str) -> Update | None:
+    async def check(current_version: str) -> ReleaseCheck:
         checked.append(current_version)
-        raise UpdateCheckError(message)
+        raise UpdateCheckError(message, http_status=429)
 
     monkeypatch.setattr("shtrih_print_sync.gui.installed_version", lambda: "0.1.0")
     monkeypatch.setattr("shtrih_print_sync.gui.check_for_update", check)
+    monkeypatch.setattr(
+        "shtrih_print_sync.gui.QDesktopServices",
+        SimpleNamespace(openUrl=lambda url: opened.append(url.toString()) or True),
+    )
+    cached = CachedReleaseCheck(12345, ReleaseCheck("0.1.0", 302))
+    save_cached_check(tmp_path, cached)
     storage = LocalSettings(tmp_path)
     storage.set_admin_password("test-password")
     window = OperatorWindow(storage, History(tmp_path / "offline.sqlite3"))
@@ -827,7 +860,13 @@ def test_update_check_failure_keeps_application_usable(
         assert page._update_status.text() == message
         assert page._check_update.isEnabled()
         assert not window.update_notice.isVisible()
-        assert not page._open_release.isVisible()
+        assert page._open_release.isVisible()
+        assert page._open_release.isEnabled()
+        page._open_release.click()
+        assert opened == [LATEST_RELEASE_URL]
+        page._copy_update_diagnostics.click()
+        assert "HTTP: 429" in qt.clipboard().text()
+        assert load_cached_check(tmp_path) == cached
         assert window.isEnabled()
         assert window.nav_buttons[0].isEnabled()
 

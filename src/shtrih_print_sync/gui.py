@@ -8,7 +8,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from queue import Empty, SimpleQueue
-from time import monotonic
+from time import monotonic, time
 from typing import Any
 
 from filelock import Timeout
@@ -61,7 +61,18 @@ from .jobs import (
 from .local import History, LocalSettings
 from .update_package import download_update
 from .update_preferences import load_update_preferences
-from .updates import Update, UpdateCheckError, check_for_update, installed_version
+from .updates import (
+    LATEST_RELEASE_URL,
+    VERSION,
+    CachedReleaseCheck,
+    ReleaseCheck,
+    Update,
+    UpdateCheckError,
+    check_for_update,
+    installed_version,
+    load_cached_check,
+    save_cached_check,
+)
 from .windows_updates import installer_target, launch_installer
 
 TITLE = "Выгрузка в весы ШТРИХ-ПРИНТ"
@@ -1188,7 +1199,8 @@ class OperatorWindow(QMainWindow):
         self._update_preferences = load_update_preferences(self._data_directory)
         self._install_target = installer_target()
         self._update: Update | None = None
-        self._update_job: Future[Update | None] | None = None
+        self._update_job: Future[ReleaseCheck] | None = None
+        self._check_started = 0.0
         self._download_job: Future[Path] | None = None
         self._downloaded_installer: Path | None = None
         self._manual_install = False
@@ -1202,8 +1214,7 @@ class OperatorWindow(QMainWindow):
         self._update_timer.setInterval(100)
         self._update_timer.timeout.connect(self.collect_update)
         self._background_update_timer = QTimer(self)
-        self._background_update_timer.setInterval(UPDATE_CHECK_INTERVAL_MS)
-        self._background_update_timer.timeout.connect(self.check_updates)
+        self._background_update_timer.timeout.connect(self.check_background_updates)
         self._install_timer = QTimer(self)
         self._install_timer.setInterval(1000)
         self._install_timer.timeout.connect(self.try_install_update)
@@ -1217,41 +1228,123 @@ class OperatorWindow(QMainWindow):
     def start_update_checks(self) -> None:
         self._update_preferences = load_update_preferences(self._data_directory)
         if self._update_preferences.background:
-            self._background_update_timer.start()
-            self.check_updates()
+            self.check_background_updates()
         else:
             self._background_update_timer.stop()
         self._refresh_update_link()
 
+    def check_background_updates(self) -> None:
+        self._background_update_timer.start(UPDATE_CHECK_INTERVAL_MS)
+        if self._update_job is not None or self._download_job is not None:
+            return
+        cached = load_cached_check(self._data_directory)
+        now = time()
+        interval = UPDATE_CHECK_INTERVAL_MS / 1000
+        if (
+            cached is not None
+            and self._version
+            and VERSION.fullmatch(self._version)
+            and now - interval < cached.checked_at <= now
+        ):
+            remaining_ms = int((cached.checked_at + interval - now) * 1000)
+            self._background_update_timer.start(max(1, remaining_ms))
+            self._show_update_check(cached, reused=True)
+            self._refresh_update_link()
+            return
+        self.check_updates()
+
     def check_updates(self) -> None:
         if self._update_job is not None or self._download_job is not None:
             return
-        if self._version is None:
-            self.settings.set_update_status("Не удалось определить текущую версию.")
+        if not self._version or not VERSION.fullmatch(self._version):
+            message = "Не удалось определить текущую версию."
+            self.settings.set_update_status(message)
+            self._report_update_check(message, checked_at=int(time()))
             return
+        self._check_started = monotonic()
         self.settings.set_update_status("Проверяем обновления…", checking=True)
         self._update_job = self._update_executor.submit(
             asyncio.run, check_for_update(self._version)
         )
         self._update_timer.start()
 
+    def _show_update_check(
+        self,
+        check: CachedReleaseCheck,
+        *,
+        duration: float | None = None,
+        reused: bool = False,
+    ) -> None:
+        assert self._version is not None
+        update = check.release.update_for(self._version)
+        if update != self._update:
+            self._downloaded_installer = None
+            self._manual_install = False
+        self._update = update
+        if update is None:
+            message = "Новых стабильных версий нет."
+            self.settings.set_update_status(message)
+        else:
+            message = f"Доступна версия {update.version}."
+            self._update_message(message)
+        self._report_update_check(
+            message,
+            checked_at=check.checked_at,
+            http_status=check.release.http_status,
+            duration=duration,
+            reused=reused,
+        )
+
+    def _report_update_check(
+        self,
+        message: str,
+        *,
+        checked_at: int,
+        http_status: int | None = None,
+        duration: float | None = None,
+        reused: bool = False,
+    ) -> None:
+        lines = [
+            "Проверка обновлений",
+            f"Адрес: {LATEST_RELEASE_URL}",
+            f"Текущая версия: {self._version or 'не определена'}",
+            f"Время: {datetime.fromtimestamp(checked_at).astimezone().isoformat(timespec='seconds')}",
+            f"Результат: {message}",
+        ]
+        if http_status is not None:
+            lines.append(f"HTTP: {http_status}")
+        if duration is not None:
+            lines.append(f"Длительность: {duration:.2f} с")
+        if reused:
+            lines.append("Использован результат предыдущей успешной проверки.")
+        self.settings.set_update_diagnostics("\n".join(lines))
+
     def collect_update(self) -> None:
         job = self._update_job
         if job is not None and job.done():
             self._update_job = None
+            checked_at = int(time())
+            duration = monotonic() - self._check_started
             try:
-                update = job.result()
-            except (UpdateCheckError, ValueError) as error:
-                self.settings.set_update_status(str(error))
+                release = job.result()
+            except UpdateCheckError as error:
+                message = str(error)
+                self.settings.set_update_status(message)
+                self._report_update_check(
+                    message,
+                    checked_at=checked_at,
+                    http_status=error.http_status,
+                    duration=duration,
+                )
             else:
-                if update != self._update:
-                    self._downloaded_installer = None
-                    self._manual_install = False
-                self._update = update
-                if update is None:
-                    self.settings.set_update_status("Новых стабильных версий нет.")
-                else:
-                    self._update_message(f"Доступна версия {update.version}.")
+                check = CachedReleaseCheck(checked_at, release)
+                try:
+                    save_cached_check(self._data_directory, check)
+                except OSError:
+                    pass
+                if self._background_update_timer.isActive():
+                    self._background_update_timer.start(UPDATE_CHECK_INTERVAL_MS)
+                self._show_update_check(check, duration=duration)
 
         download = self._download_job
         if download is not None and download.done():
@@ -1301,7 +1394,6 @@ class OperatorWindow(QMainWindow):
             not can_install or self._failed_update is not None
         )
         self.update_release.setEnabled(enabled)
-        self.settings.set_update_link(available=available, enabled=enabled)
         self.settings.set_update_install(available=can_install, enabled=install_enabled)
         if self._manual_install or self._auto_install_enabled():
             if not self._install_timer.isActive():
@@ -1381,9 +1473,8 @@ class OperatorWindow(QMainWindow):
         self._update_message(message)
 
     def open_update_release(self) -> None:
-        if self._update is None or self.exchange.job is not None or self.settings_busy:
-            return
-        if not QDesktopServices.openUrl(QUrl(self._update.url)):
+        url = self._update.url if self._update is not None else LATEST_RELEASE_URL
+        if not QDesktopServices.openUrl(QUrl(url)):
             self.settings.set_update_status("Не удалось открыть браузер.")
             self.update_message.setText("Не удалось открыть браузер.")
 
