@@ -47,7 +47,7 @@ from PySide6.QtWidgets import (
 from .admin import SettingsPage
 from .catalog import CatalogResult
 from .config import Scale, Settings, parse_settings
-from .diagnostics import Trace
+from .diagnostics import Trace, resolve_report
 from .jobs import (
     Action,
     HistoryAction,
@@ -576,7 +576,7 @@ class ExchangePage(QWidget):
             result = asyncio.run(
                 prepare_upload(settings, keys, get_secret, trace=trace)
             )
-        return result, trace.report
+        return result, trace.reference
 
     def upload(self) -> None:
         """Выгрузить подготовленный снимок на выбранные весы."""
@@ -747,7 +747,7 @@ class ExchangePage(QWidget):
             self.retry_keys.append(key)
 
     def finish_prepare(
-        self, prepared: dict[str, CatalogResult | str], report: str
+        self, prepared: dict[str, CatalogResult | str], reference: str
     ) -> None:
         settings = self.settings
         if settings is None:
@@ -771,7 +771,7 @@ class ExchangePage(QWidget):
                     key,
                     f"Ошибка подготовки · {first_line(result)}",
                     ERROR_COLOR,
-                    detail=result,
+                    detail=detail,
                 )
             else:
                 ready += 1
@@ -795,7 +795,7 @@ class ExchangePage(QWidget):
                     settings.scales[key].name,
                     not isinstance(result, str),
                     detail,
-                    report,
+                    reference,
                 ),
                 journal_target(key, settings.scales[key]),
             )
@@ -1001,17 +1001,22 @@ class JournalPage(QWidget):
             self.entries.setItem(row, 3, entry)
         if rows:
             self.entries.selectRow(0)
-            self.show_entry()
         else:
             self.entries.clearSelection()
             self.details.setPlainText("Операций пока нет.")
 
+    def resolved_report(self, stored: str) -> str:
+        if not stored:
+            return ""
+        return resolve_report(self.history.path.parent, stored)
+
     def show_entry(self) -> None:
         selected = self.entries.selectedItems()
         entry = self.entries.item(selected[0].row(), 3) if selected else None
-        text, self._selected_report = (
+        text, stored = (
             entry.data(Qt.ItemDataRole.UserRole) if entry is not None else ("", "")
         )
+        self._selected_report = self.resolved_report(stored)
         if self._selected_report:
             text += f"\n\nДиагностика\n{self._selected_report}"
         self.details.setPlainText(text)

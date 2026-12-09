@@ -1,45 +1,347 @@
 """Локальные отчёты операций без сетевых пакетов и учётных данных."""
 
-from collections import deque
-from collections.abc import Generator
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+import json
+import logging
+import re
+import threading
+from collections.abc import Callable, Generator
+from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from datetime import UTC, datetime
-from math import ceil
 from pathlib import Path
 from time import monotonic
-from typing import Self
+from typing import Self, cast
 from uuid import uuid4
 
-MAX_EVENTS = 160
-MAX_REPORTS = 30
-VERBOSE_SECONDS = 15 * 60
-_verbose_until = 0.0
+from filelock import FileLock, Timeout
+
+from .diagnostic_settings import load_log_settings
+
+MIB = 1024 * 1024
+SEGMENT_BYTES = 8 * MIB
+LOG_DIRECTORY = "diagnostics"
+EVENT_PREFIX = "events-"
+EVENT_SUFFIX = ".jsonl"
+_LEGACY_REPORT = re.compile(r"operation-\d{8}T\d{12}-[0-9a-f]{12}\.txt")
+LEVELS = {
+    "DEBUG": logging.DEBUG,
+    "INFO": logging.INFO,
+    "WARNING": logging.WARNING,
+    "ERROR": logging.ERROR,
+}
+
+type ErrorLevel = str | int | Callable[[Exception], str | int]
 
 
-def set_verbose(enabled: bool) -> None:
-    global _verbose_until
-    _verbose_until = monotonic() + VERBOSE_SECONDS if enabled else 0.0
+def _level_value(level: str | int) -> int:
+    if isinstance(level, int):
+        return level
+    return LEVELS.get(str(level).strip().upper(), logging.INFO)
 
 
-def verbose_remaining() -> int:
-    return max(0, ceil(_verbose_until - monotonic()))
+def _level_name(value: int) -> str:
+    return logging.getLevelName(value)
+
+
+def _resolve_error_level(error_level: ErrorLevel, error: Exception) -> str:
+    try:
+        level = error_level(error) if callable(error_level) else error_level
+    except Exception:
+        return "ERROR"
+    if isinstance(level, int):
+        name = _level_name(level)
+        return name if name in LEVELS else "ERROR"
+    name = str(level).strip().upper()
+    return name if name in LEVELS else "ERROR"
+
+
+def _iso(moment: datetime) -> str:
+    return moment.isoformat(timespec="milliseconds")
 
 
 def error_summary(error: Exception) -> str:
     # Исключения HTTP и драйвера могут содержать URL и данные запроса.
     # В отчёт попадают только тип исключения и числовые коды.
-    cause = error.__cause__ or getattr(error, "reason", None)
-    descriptions = []
-    for item in (error, cause):
-        if not isinstance(item, Exception):
+    try:
+        cause = error.__cause__ or getattr(error, "reason", None)
+        descriptions = []
+        for item in (error, cause):
+            if not isinstance(item, Exception):
+                continue
+            parts = [type(item).__name__]
+            for attr in ("status", "code", "internal_code"):
+                value = getattr(item, attr, None)
+                if type(value) is int:
+                    parts.append(f"{attr}={value}")
+            descriptions.append(", ".join(parts))
+        return " → ".join(descriptions)
+    except Exception:
+        return type(error).__name__
+
+
+def _segment_seq(name: str) -> int | None:
+    if not (name.startswith(EVENT_PREFIX) and name.endswith(EVENT_SUFFIX)):
+        return None
+    middle = name[len(EVENT_PREFIX) : -len(EVENT_SUFFIX)]
+    if len(middle) <= 16 and middle.isascii() and middle.isdecimal():
+        return int(middle)
+    return None
+
+
+def _segments(directory: Path) -> list[tuple[int, Path]]:
+    try:
+        paths = list(directory.glob(f"{EVENT_PREFIX}*{EVENT_SUFFIX}"))
+    except OSError:
+        return []
+    segments = []
+    for path in paths:
+        seq = _segment_seq(path.name)
+        if seq is not None:
+            segments.append((seq, path))
+    segments.sort(key=lambda item: item[0])
+    return segments
+
+
+def _rotation_candidates(directory: Path) -> list[tuple[Path, float, int]]:
+    """Только известные файлы диагностики: сегменты событий и старые отчёты."""
+    try:
+        entries = list(directory.iterdir())
+    except OSError:
+        return []
+    candidates = []
+    for path in entries:
+        name = path.name
+        if _segment_seq(name) is None and not _LEGACY_REPORT.fullmatch(name):
             continue
-        parts = [type(item).__name__]
-        for attr in ("status", "code", "internal_code"):
-            value = getattr(item, attr, None)
-            if type(value) is int:
-                parts.append(f"{attr}={value}")
-        descriptions.append(", ".join(parts))
-    return " → ".join(descriptions)
+        try:
+            if not path.is_file():
+                continue
+            stat = path.stat()
+        except OSError:
+            continue
+        candidates.append((path, stat.st_mtime, stat.st_size))
+    candidates.sort(key=lambda item: (item[1], item[0].name))
+    return candidates
+
+
+def _operation_records(directory: Path, op: str) -> list[dict[str, object]]:
+    """Читать сегменты от новых к старым, пока не найдено начало операции."""
+    records: list[dict[str, object]] = []
+    marker = f'"op":"{op}"'.encode()
+    for _, path in reversed(_segments(directory)):
+        segment: list[dict[str, object]] = []
+        try:
+            with path.open("rb") as handle:
+                for line in handle:
+                    if marker not in line:
+                        continue
+                    try:
+                        record = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(record, dict) and record.get("op") == op:
+                        segment.append(record)
+        except OSError:
+            pass
+        records[:0] = segment
+        if any(record.get("type") == "start" for record in segment):
+            # Начало операции — первая её запись, старше него искать нечего.
+            break
+    return records
+
+
+class _LogStore:
+    """Небольшие JSONL-сегменты с общим бюджетом и ротацией старых файлов."""
+
+    def __init__(self, directory: Path, max_mib: int) -> None:
+        self.directory = directory
+        self.max_bytes = max(1, int(max_mib)) * MIB
+        self.segment_limit = min(SEGMENT_BYTES, self.max_bytes // 4)
+        self._lock = FileLock(directory / "events.lock", timeout=1.0)
+        self._thread_lock = threading.Lock()
+
+    @contextmanager
+    def _guard(self) -> Generator[bool]:
+        with self._thread_lock:
+            try:
+                self._lock.acquire()
+            except (Timeout, OSError):
+                yield False
+                return
+            try:
+                yield True
+            finally:
+                with suppress(OSError):
+                    self._lock.release()
+
+    def prepare(self) -> None:
+        try:
+            self.directory.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return
+        with self._guard() as acquired:
+            if acquired:
+                self._enforce_locked()
+
+    def append(self, record: dict[str, object]) -> None:
+        try:
+            self.directory.mkdir(parents=True, exist_ok=True)
+            payload = (
+                json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
+            ).encode("utf-8")
+        except (OSError, TypeError, ValueError):
+            return
+        if len(payload) > self.max_bytes:
+            return
+        with self._guard() as acquired:
+            if not acquired:
+                return
+            try:
+                path = self._current_path(len(payload))
+                # Бинарная запись не зависит от перевода строк Windows.
+                with path.open("ab") as handle:
+                    handle.write(payload)
+                    handle.flush()
+                self._enforce_locked(protected=path)
+            except OSError:
+                return
+
+    def _current_path(self, line_size: int) -> Path:
+        segments = _segments(self.directory)
+        if not segments:
+            return self._new_path(1)
+        seq, path = segments[-1]
+        try:
+            size = path.stat().st_size
+        except OSError:
+            size = 0
+        if size and size + line_size > self.segment_limit:
+            return self._new_path(seq + 1)
+        return path
+
+    def _new_path(self, seq: int) -> Path:
+        return self.directory / f"{EVENT_PREFIX}{seq:08d}{EVENT_SUFFIX}"
+
+    def _enforce_locked(self, protected: Path | None = None) -> None:
+        candidates = _rotation_candidates(self.directory)
+        total = sum(size for _, _, size in candidates)
+        if total <= self.max_bytes:
+            return
+        for path, _, size in candidates:
+            if total <= self.max_bytes:
+                break
+            if protected is not None and path == protected:
+                continue
+            try:
+                path.unlink()
+            except OSError:
+                continue
+            total -= size
+
+
+class _StoreHandler(logging.Handler):
+    def __init__(self, store: _LogStore) -> None:
+        super().__init__()
+        self._store = store
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            payload = getattr(record, "diag_payload", None)
+            if isinstance(payload, dict):
+                self._store.append(cast(dict[str, object], payload))
+        except Exception:
+            # Диагностика не должна влиять на обмен с весами или 1С.
+            pass
+
+
+def _render_event(event: dict[str, object]) -> str:
+    level = event.get("level", "INFO")
+    elapsed = event.get("elapsed_ms", 0)
+    message = event.get("message", "")
+    plu = event.get("plu")
+    product = f"ПЛУ {plu} · " if plu is not None else ""
+    return f"[{level}] +{elapsed} мс · {product}{message}"
+
+
+def _event_seq(record: dict[str, object]) -> int:
+    value = record.get("seq")
+    return value if isinstance(value, int) else 0
+
+
+def _render_report(
+    op: str,
+    start: dict[str, object] | None,
+    end: dict[str, object] | None,
+    events: list[dict[str, object]],
+    notes: list[str],
+) -> str:
+    ts = start.get("ts") if start else None
+    if ts is None and events:
+        ts = events[0].get("ts")
+    lines = [f"Операция {op}" + (f" · {ts}" if ts else "")]
+    action = start.get("action") if start else None
+    lines.append(f"Действие: {action if action else '(не сохранилось)'}")
+    if start and start.get("channel"):
+        lines.append(f"Канал: {start['channel']}")
+    level = start.get("level") if start else None
+    if start is not None and level:
+        budget = start.get("max_mib")
+        suffix = f" · Бюджет: {budget} МиБ" if budget is not None else ""
+        lines.append(f"Уровень: {level}{suffix}")
+    if end:
+        lines.append(f"Длительность: {end.get('duration_ms', 0)} мс")
+        lines.append(
+            f"События: {end.get('events', len(events))} · "
+            f"Предупреждений: {end.get('warnings', 0)} · "
+            f"Ошибок: {end.get('errors', 0)}"
+        )
+    else:
+        lines.append("Длительность: (не сохранилось)")
+        lines.append(f"События: {len(events)}")
+    lines.extend(_render_event(event) for event in events)
+    if end and end.get("ts"):
+        lines.append(f"Завершение: {end['ts']}")
+    if notes:
+        lines.extend(f"Сохранность: {note}" for note in notes)
+    elif start is not None and end is not None and end.get("ts"):
+        lines.append("Сохранность: полная (начало и конец записи найдены).")
+    return "\n".join(lines)
+
+
+def _render_records(
+    op: str,
+    records: list[dict[str, object]],
+    *,
+    fallback: str | None = None,
+) -> str:
+    if not records:
+        return fallback or (
+            f"Отчёт операции {op} недоступен: срок хранения истёк "
+            "или файлы диагностики удалены."
+        )
+    start = next((record for record in records if record.get("type") == "start"), None)
+    end = next((record for record in records if record.get("type") == "end"), None)
+    events = [record for record in records if record.get("type") == "event"]
+    events.sort(key=_event_seq)
+    notes: list[str] = []
+    if start is None:
+        notes.append("начало операции не сохранилось: часть журнала удалена ротацией.")
+    if end is None:
+        notes.append(
+            "завершение операции не сохранилось: операция ещё выполняется "
+            "или журнал удалён."
+        )
+    expected = end.get("events") if end else None
+    if isinstance(expected, int) and len(events) < expected:
+        notes.append(
+            f"часть событий удалена ротацией: сохранилось {len(events)} из {expected}."
+        )
+    elif not isinstance(expected, int):
+        seqs = [seq for record in events if (seq := _event_seq(record))]
+        if seqs:
+            missing = max(seqs) - len(set(seqs))
+            if missing > 0:
+                notes.append(f"часть событий удалена ротацией: не хватает {missing}.")
+    return _render_report(op, start, end, events, notes)
 
 
 class Trace:
@@ -48,45 +350,116 @@ class Trace:
     def __init__(
         self, action: str, directory: Path, *, transport: str | None = None
     ) -> None:
-        self._directory = directory / "diagnostics"
+        self._directory = directory / LOG_DIRECTORY
         self._date = datetime.now(UTC)
         self._id = uuid4().hex[:12]
-        self._action = action
-        self._transport = transport
         self._start = monotonic()
-        self._events: deque[str] = deque(maxlen=MAX_EVENTS)
-        self._discarded = 0
-        self._debug = bool(verbose_remaining())
+        settings = load_log_settings(directory)
+        self._level_value = _level_value(settings.level)
+        self._level_name = _level_name(self._level_value)
+        self._max_mib = max(1, int(settings.max_mib))
+        self._seq = 0
+        self._warnings = 0
+        self._errors = 0
+        self._max_level_value = logging.NOTSET
+        self._end_record: dict[str, object] | None = None
+        self._ended = False
         self._finished = ""
+        self._store = _LogStore(self._directory, self._max_mib)
+        self._logger = logging.Logger(
+            f"shtrih_print_sync.diagnostics.{self._id}", level=self._level_value
+        )
+        self._logger.propagate = False
+        self._handler = _StoreHandler(self._store)
+        self._logger.addHandler(self._handler)
+        self._start_record: dict[str, object] = {
+            "type": "start",
+            "op": self._id,
+            "seq": 0,
+            "ts": _iso(self._date),
+            "action": action,
+            "channel": transport,
+            "level": self._level_name,
+            "max_mib": self._max_mib,
+        }
+        self._store.prepare()
+        self._append_record(self._start_record)
 
     def __enter__(self) -> Self:
         return self
 
     def __exit__(self, exc_type, error, traceback) -> None:
-        if isinstance(error, Exception):
-            self.note(f"Операция прервана ({error_summary(error)}).")
-        self._finished = self.report
         try:
-            self._directory.mkdir(parents=True, exist_ok=True)
-            filename = f"operation-{self._date:%Y%m%dT%H%M%S%f}-{self._id}.txt"
-            (self._directory / filename).write_text(self._finished, encoding="utf-8")
-            reports = sorted(self._directory.glob("operation-*.txt"), reverse=True)
-            for old in reports[MAX_REPORTS:]:
-                old.unlink(missing_ok=True)
-        except OSError:
+            if isinstance(error, Exception):
+                self.note(f"Операция прервана ({error_summary(error)}).", level="ERROR")
+            end: dict[str, object] = {
+                "type": "end",
+                "op": self._id,
+                "seq": self._seq + 1,
+                "ts": _iso(datetime.now(UTC)),
+                "duration_ms": round((monotonic() - self._start) * 1000),
+                "events": self._seq,
+                "warnings": self._warnings,
+                "errors": self._errors,
+                "max_level": (
+                    _level_name(self._max_level_value)
+                    if self._max_level_value
+                    else None
+                ),
+            }
+            self._end_record = end
+            self._append_record(end)
+        except Exception:
+            pass
+        finally:
+            self._ended = True
+            with suppress(Exception):
+                self._logger.removeHandler(self._handler)
+
+    def _append_record(self, record: dict[str, object]) -> None:
+        try:
+            self._store.append(record)
+        except Exception:
+            pass
+
+    def note(
+        self, label: str, *, plu: int | None = None, level: str | int = "INFO"
+    ) -> None:
+        try:
+            value = _level_value(level)
+            if value < self._level_value:
+                return
+            self._seq += 1
+            message = str(label)
+            payload: dict[str, object] = {
+                "type": "event",
+                "op": self._id,
+                "seq": self._seq,
+                "ts": _iso(datetime.now(UTC)),
+                "level": _level_name(value),
+                "elapsed_ms": round((monotonic() - self._start) * 1000),
+                "message": message,
+                "plu": plu,
+            }
+            if value == logging.WARNING:
+                self._warnings += 1
+            if value >= logging.ERROR:
+                self._errors += 1
+            if value > self._max_level_value:
+                self._max_level_value = value
+            self._logger.log(value, message, extra={"diag_payload": payload})
+        except Exception:
             # Диагностика не должна прерывать чтение или запись товаров.
             pass
 
-    def note(self, label: str, *, plu: int | None = None) -> None:
-        if len(self._events) == MAX_EVENTS:
-            self._discarded += 1
-        elapsed = round((monotonic() - self._start) * 1000)
-        product = f"ПЛУ {plu} · " if plu is not None else ""
-        self._events.append(f"+{elapsed} мс · {product}{label}")
-
     @contextmanager
     def step(
-        self, label: str, *, plu: int | None = None, verbose: bool = False
+        self,
+        label: str,
+        *,
+        plu: int | None = None,
+        verbose: bool = False,
+        error_level: ErrorLevel = "ERROR",
     ) -> Generator[None]:
         start = monotonic()
         try:
@@ -94,34 +467,65 @@ class Trace:
         except Exception as error:
             elapsed = round((monotonic() - start) * 1000)
             self.note(
-                f"{label}: ошибка за {elapsed} мс ({error_summary(error)}).", plu=plu
+                f"{label}: ошибка за {elapsed} мс ({error_summary(error)}).",
+                plu=plu,
+                level=_resolve_error_level(error_level, error),
             )
             raise
         else:
-            if self._debug or not verbose:
-                elapsed = round((monotonic() - start) * 1000)
-                self.note(f"{label}: {elapsed} мс.", plu=plu)
+            elapsed = round((monotonic() - start) * 1000)
+            self.note(
+                f"{label}: {elapsed} мс.",
+                plu=plu,
+                level="DEBUG" if verbose else "INFO",
+            )
+
+    @property
+    def reference(self) -> str:
+        return f"trace:{self._id}"
+
+    def _render_current(self) -> str:
+        fallback = _render_report(
+            self._id,
+            self._start_record,
+            self._end_record,
+            [],
+            ["файлы диагностики недоступны или уже удалены."],
+        )
+        records = _operation_records(self._directory, self._id)
+        return _render_records(self._id, records, fallback=fallback)
 
     @property
     def report(self) -> str:
         if self._finished:
             return self._finished
-        lines = [
-            f"Операция {self._id} · {self._date.isoformat(timespec='seconds')}",
-            f"Действие: {self._action}",
-        ]
-        if self._transport:
-            lines.append(f"Канал: {self._transport}")
-        lines.append(
-            f"Длительность: {round((monotonic() - self._start) * 1000)} мс · "
-            f"Подробный режим: {'включён' if self._debug else 'выключен'}"
-        )
-        if self._discarded:
-            lines.append(f"Ранних событий вне отчёта: {self._discarded}.")
-        return "\n".join((*lines, *self._events))
+        text = self._render_current()
+        if self._ended:
+            self._finished = text
+        return text
 
 
 def step(
-    trace: Trace | None, label: str, *, plu: int | None = None, verbose: bool = False
+    trace: Trace | None,
+    label: str,
+    *,
+    plu: int | None = None,
+    verbose: bool = False,
+    error_level: ErrorLevel = "ERROR",
 ) -> AbstractContextManager[None]:
-    return trace.step(label, plu=plu, verbose=verbose) if trace else nullcontext()
+    if trace is None:
+        return nullcontext()
+    return trace.step(label, plu=plu, verbose=verbose, error_level=error_level)
+
+
+def resolve_report(directory: Path, stored: str) -> str:
+    """Вернуть отчёт по ссылке ``trace:<id>``; старый текст пропустить как есть."""
+    if not stored:
+        return ""
+    if not stored.startswith("trace:"):
+        return stored
+    op = stored[len("trace:") :].strip()
+    if not op:
+        return "Отчёт недоступен: в ссылке не указан номер операции."
+    records = _operation_records(directory / LOG_DIRECTORY, op)
+    return _render_records(op, records)

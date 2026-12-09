@@ -1,9 +1,10 @@
 """Правила выгрузки на весы через SDK."""
 
 import os
-from collections.abc import Generator
-from contextlib import ExitStack, contextmanager
+from collections.abc import Callable, Generator
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
+from functools import partial
 
 from shtrih_print_sdk import (
     CatalogEntryResult,
@@ -70,9 +71,10 @@ def scale_step(
     *,
     plu: int | None = None,
     verbose: bool = False,
+    error_level: str | Callable[[Exception], str] = "ERROR",
 ) -> Generator[None]:
     try:
-        with step(trace, label, plu=plu, verbose=verbose):
+        with step(trace, label, plu=plu, verbose=verbose, error_level=error_level):
             yield
     except SDKError as error:
         prefix = f"ПЛУ {plu} · " if plu is not None else ""
@@ -127,7 +129,11 @@ def diagnose_scale(
                     lines.append(str(error))
                 lines.append("Поиск по коду не выполнен: не удалось прочитать ПЛУ.")
                 if trace:
-                    trace.note("Поиск по коду не выполнен: ПЛУ недоступен.", plu=plu)
+                    trace.note(
+                        "Поиск по коду не выполнен: ПЛУ недоступен.",
+                        plu=plu,
+                        level="WARNING",
+                    )
             else:
                 try:
                     with scale_step(trace, "Поиск по коду товара", plu=plu):
@@ -158,38 +164,17 @@ def read_matching_plu(client: ScaleClient, desired: ExtendedPlu) -> ExtendedPlu 
     return record
 
 
-def preflight(
-    client: ScaleClient, records: list[ExtendedPlu], trace: Trace | None = None
-) -> None:
-    with scale_step(trace, "Чтение вместимости ПЛУ"):
-        capacity = bounded_integer(
-            client.read_plu_capacity(), "Вместимость весов", 65535
-        )
-    with scale_step(trace, "Чтение статуса весов"):
-        if client.read_status().decimal_places != 2:
+def check_item_code(client: ScaleClient, record: ExtendedPlu) -> None:
+    try:
+        assigned = client.find_plu_by_item_code(record.item_code)
+    except DeviceError as error:
+        if error.code not in (139, 156):
+            raise
+    else:
+        if assigned != record.number:
             raise ScaleError(
-                "На весах должно быть настроено два знака после запятой для цен."
+                f"Код товара {record.item_code} уже используется в ПЛУ {assigned}."
             )
-    for record in records:
-        if record.number > capacity:
-            raise ScaleError(
-                f"ПЛУ {record.number} превышает вместимость весов ({capacity})."
-            )
-        with scale_step(
-            trace, "Чтение расширенного ПЛУ", plu=record.number, verbose=True
-        ):
-            read_matching_plu(client, record)
-        with scale_step(trace, "Поиск по коду товара", plu=record.number, verbose=True):
-            try:
-                assigned = client.find_plu_by_item_code(record.item_code)
-            except DeviceError as error:
-                if error.code not in (139, 156):
-                    raise
-            else:
-                if assigned != record.number:
-                    raise ScaleError(
-                        f"Код товара {record.item_code} уже используется в ПЛУ {assigned}."
-                    )
 
 
 def planned_product(product: Product) -> ExtendedPlu:
@@ -209,29 +194,140 @@ def open_checked_scale(
     password: str,
     records: list[ExtendedPlu],
     trace: Trace | None,
-    skip_preflight: bool = False,
-) -> ScaleClient:
+) -> tuple[ScaleClient, list[ExtendedPlu]]:
+    """Проверить весь ассортимент и вернуть открытый сеанс и изменённые записи."""
     client = session.enter_context(open_scale(scale, password))
-    if skip_preflight:
-        return client
+    retries = scale.udp_read_retries if scale.transport is ScaleTransport.UDP else 0
+
+    def read[T](
+        label: str, operation: Callable[[ScaleClient], T], *, plu: int | None = None
+    ) -> T:
+        nonlocal client
+        attempt = 0
+
+        def read_error_level(error: Exception) -> str:
+            if attempt < retries and isinstance(error, ResponseTimeoutError):
+                return "WARNING"
+            return "ERROR"
+
+        while True:
+            try:
+                with scale_step(
+                    trace,
+                    label,
+                    plu=plu,
+                    verbose=plu is not None,
+                    error_level=read_error_level,
+                ):
+                    return operation(client)
+            except ScaleError as error:
+                if attempt >= retries or not isinstance(
+                    error.__cause__, ResponseTimeoutError
+                ):
+                    raise
+            attempt += 1
+            if trace:
+                trace.note(
+                    f"Таймаут чтения. Повтор запроса в новом UDP-сеансе "
+                    f"({attempt} из {retries}).",
+                    plu=plu,
+                    level="WARNING",
+                )
+            # SDK закрывает UDP-сеанс после таймаута ответа.
+            with scale_step(trace, "Открытие нового UDP-сеанса", plu=plu):
+                session.close()
+                client = session.enter_context(open_scale(scale, password))
+
+    changes: list[ExtendedPlu] = []
+    with step(trace, "Проверка перед записью"):
+        capacity = bounded_integer(
+            read("Чтение вместимости ПЛУ", lambda device: device.read_plu_capacity()),
+            "Вместимость весов",
+            65535,
+        )
+        status = read("Чтение статуса весов", lambda device: device.read_status())
+        if status.decimal_places != 2:
+            raise ScaleError(
+                "На весах должно быть настроено два знака после запятой для цен."
+            )
+        for record in records:
+            if record.number > capacity:
+                raise ScaleError(
+                    f"ПЛУ {record.number} превышает вместимость весов ({capacity})."
+                )
+            previous = read(
+                "Чтение расширенного ПЛУ",
+                partial(read_matching_plu, desired=record),
+                plu=record.number,
+            )
+            if previous is None or not scale.lookup_new_plu_only:
+                read(
+                    "Поиск по коду товара",
+                    partial(check_item_code, record=record),
+                    plu=record.number,
+                )
+            target = record
+            if previous is not None:
+                target = replace(
+                    previous,
+                    name=record.name,
+                    second_name=record.second_name,
+                    price_minor=record.price_minor,
+                    piece_goods=False,
+                )
+            if target != previous:
+                changes.append(target)
+    return client, changes
+
+
+@contextmanager
+def fast_load_mode(
+    session: ExitStack,
+    client: ScaleClient,
+    scale: Scale,
+    password: str,
+    trace: Trace | None,
+) -> Generator[None]:
+    failure: BaseException | None = None
     try:
-        with step(trace, "Проверка перед записью"):
-            preflight(client, records, trace)
-        return client
-    except ScaleError as error:
-        if scale.transport is not ScaleTransport.UDP or not isinstance(
-            error.__cause__, ResponseTimeoutError
-        ):
-            raise
-    # После таймаута SDK закрывает UDP-сеанс. Выгрузка ещё не началась:
-    # можно заново выполнить проверку, но нельзя повторять так запись.
-    session.close()
-    if trace:
-        trace.note("Таймаут чтения. Один повтор проверки в новом UDP-сеансе.")
-    client = session.enter_context(open_scale(scale, password))
-    with step(trace, "Повторная проверка перед записью"):
-        preflight(client, records, trace)
-    return client
+        with scale_step(trace, "Включение режима быстрой загрузки"):
+            client.set_fast_load(True)
+        yield
+    except BaseException as error:
+        failure = error
+        raise
+    finally:
+        # Даже если ответ на включение потерян, весы могли принять команду.
+        try:
+            with scale_step(
+                trace, "Выключение режима быстрой загрузки", error_level="WARNING"
+            ):
+                client.set_fast_load(False)
+        except ScaleError:
+            # DrvLP может вернуть ошибку при закрытии, даже если его процесс
+            # уже остановлен. Это не должно мешать открыть новое соединение.
+            with (
+                suppress(ScaleError, OSError),
+                scale_step(trace, "Закрытие прежнего канала", error_level="WARNING"),
+            ):
+                session.close()
+            try:
+                # После таймаута сеанс может быть закрыт. Повторяем только
+                # выключение режима, не запись товаров.
+                with scale_step(trace, "Выключение быстрой загрузки в новом сеансе"):
+                    recovery = session.enter_context(open_scale(scale, password))
+                    recovery.set_fast_load(False)
+            except (OSError, ScaleError) as error:
+                message = (
+                    "Не удалось подтвердить выключение режима быстрой загрузки. "
+                    "Если режим ещё активен, нажмите «Отмена» на весах."
+                )
+                if isinstance(failure, Exception):
+                    raise ScaleError(f"{failure}\n{message}") from failure
+                if failure is not None:
+                    failure.add_note(message)
+                else:
+                    raise ScaleError(f"Данные записаны и сверены. {message}") from error
 
 
 def write_failure(entry: CatalogEntryResult) -> str:
@@ -244,6 +340,8 @@ def write_failure(entry: CatalogEntryResult) -> str:
             cause = "проверка после записи не прошла"
         case CatalogEntryStatus.REJECTED:
             cause = "весы отклонили запись"
+        case CatalogEntryStatus.SKIPPED:
+            cause = "весы пропустили запись"
         case _:
             cause = "запись не отправлена"
     details = f". {describe_sdk_error(entry.error)}" if entry.error else "."
@@ -256,72 +354,8 @@ def upload_scale(
     products: list[Product],
     *,
     trace: Trace | None = None,
-    skip_preflight: bool = False,
 ) -> UploadResult:
-    with step(trace, "Подготовка записей весов"):
-        records = [planned_product(product) for product in validate_catalog(products)]
-    confirmed = written = 0
-    writing = False
-    try:
-        with ExitStack() as session:
-            client = open_checked_scale(
-                session, scale, password, records, trace, skip_preflight=skip_preflight
-            )
-            for record in records:
-                with scale_step(
-                    trace,
-                    "Перечитывание перед записью",
-                    plu=record.number,
-                    verbose=True,
-                ):
-                    previous = read_matching_plu(client, record)
-                target = record
-                if previous is not None:
-                    target = replace(
-                        previous,
-                        name=record.name,
-                        second_name=record.second_name,
-                        price_minor=record.price_minor,
-                        piece_goods=False,
-                    )
-                if target != previous:
-                    writing = True
-                    with scale_step(
-                        trace,
-                        "Запись и контрольное чтение",
-                        plu=record.number,
-                        verbose=True,
-                    ):
-                        (entry,) = client.upload_catalog([target]).entries
-                        if entry.status is not CatalogEntryStatus.VERIFIED:
-                            if trace:
-                                status = entry.status.name
-                                detail = (
-                                    f" ({error_summary(entry.error)})"
-                                    if entry.error
-                                    else ""
-                                )
-                                trace.note(
-                                    f"Результат записи: {status}{detail}.",
-                                    plu=record.number,
-                                )
-                            raise ScaleError(write_failure(entry))
-                    written += 1
-                    writing = False
-                confirmed += 1
-    except (SDKError, ScaleError) as error:
-        progress = (
-            f"Выгрузка не завершена. Подтверждено {confirmed} из {len(records)}. "
-            if (writing or written) and confirmed < len(records)
-            else ""
-        )
-        message = (
-            f"Открытие канала: {describe_sdk_error(error)}"
-            if isinstance(error, SDKError)
-            else str(error)
-        )
-        raise ScaleError(progress + message) from error
-    return UploadResult(confirmed, written)
+    return _upload_scale(scale, password, products, trace=trace, batch=False)
 
 
 def upload_scale_batch(
@@ -330,45 +364,101 @@ def upload_scale_batch(
     products: list[Product],
     *,
     trace: Trace | None = None,
-    skip_preflight: bool = False,
+) -> UploadResult:
+    return _upload_scale(scale, password, products, trace=trace, batch=True)
+
+
+def _upload_scale(
+    scale: Scale,
+    password: str,
+    products: list[Product],
+    *,
+    trace: Trace | None,
+    batch: bool,
 ) -> UploadResult:
     with step(trace, "Подготовка записей весов"):
         records = [planned_product(product) for product in validate_catalog(products)]
+    confirmed = written = 0
+    writing = False
     try:
         with ExitStack() as session:
-            client = open_checked_scale(
-                session, scale, password, records, trace, skip_preflight=skip_preflight
+            client, changes = open_checked_scale(
+                session, scale, password, records, trace
             )
-            with scale_step(
-                trace, "Запись каталога и контрольное чтение", verbose=True
+            confirmed = len(records) - len(changes)
+            if not changes:
+                return UploadResult(confirmed, 0)
+            upload = client.upload_catalog_blocks if batch else client.upload_catalog
+            groups = (changes,) if batch else ([record] for record in changes)
+            remaining = len(changes)
+            with (
+                fast_load_mode(session, client, scale, password, trace)
+                if scale.fast_load
+                else nullcontext()
             ):
-                entries = client.upload_catalog(records).entries
+                for group in groups:
+                    remaining -= len(group)
+                    writing = True
+                    with scale_step(
+                        trace,
+                        "Запись блоками и контрольное чтение"
+                        if batch
+                        else "Запись и контрольное чтение",
+                        plu=None if batch else group[0].number,
+                        verbose=not batch,
+                    ):
+                        entries = upload(group).entries
+                        verified = sum(
+                            entry.status is CatalogEntryStatus.VERIFIED
+                            for entry in entries
+                        )
+                        written += verified
+                        confirmed += verified
+                        if verified != len(group):
+                            raise ScaleError(
+                                _report_write_failures(entries, remaining, trace)
+                            )
+                    writing = False
     except (SDKError, ScaleError) as error:
+        progress = (
+            f"Выгрузка не завершена. Подтверждено {confirmed} из {len(records)}. "
+            f"Записано и сверено: {written}. "
+            if (writing or written) and confirmed < len(records)
+            else ""
+        )
         message = (
             f"Открытие канала: {describe_sdk_error(error)}"
             if isinstance(error, SDKError)
             else str(error)
         )
-        raise ScaleError(message) from error
-    confirmed = written = 0
+        if progress and trace:
+            trace.note(progress.rstrip(), level="ERROR")
+        raise ScaleError(progress + message) from error
+    return UploadResult(confirmed, written)
+
+
+def _report_write_failures(
+    entries: tuple[CatalogEntryResult, ...], not_sent: int, trace: Trace | None
+) -> str:
     failures: list[str] = []
     for entry in entries:
         if entry.status is CatalogEntryStatus.VERIFIED:
-            confirmed += 1
-            written += 1
-        elif entry.status is CatalogEntryStatus.ACKNOWLEDGED:
-            confirmed += 1
-        else:
-            failures.append(write_failure(entry))
-            if trace:
-                detail = f" ({error_summary(entry.error)})" if entry.error else ""
-                trace.note(
-                    f"Результат записи: {entry.status.name}{detail}.",
-                    plu=entry.plu_number,
-                )
-    if failures:
-        raise ScaleError(
-            f"Выгрузка не завершена. Подтверждено {confirmed} из {len(records)}. "
-            + "\n".join(failures)
-        )
-    return UploadResult(confirmed, written)
+            continue
+        failures.append(write_failure(entry))
+        if entry.status in (CatalogEntryStatus.NOT_SENT, CatalogEntryStatus.SKIPPED):
+            not_sent += 1
+            if entry.error is None:
+                continue
+        if trace:
+            detail = f" ({error_summary(entry.error)})" if entry.error else ""
+            trace.note(
+                f"Результат записи: {entry.status.name}{detail}.",
+                plu=entry.plu_number,
+                level="ERROR",
+            )
+    if not_sent:
+        message = f"Не отправлено на запись: {not_sent}."
+        failures.append(message)
+        if trace:
+            trace.note(message, level="ERROR")
+    return "\n".join(failures)

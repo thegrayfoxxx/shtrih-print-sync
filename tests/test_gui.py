@@ -15,7 +15,14 @@ from PySide6.QtWidgets import QApplication
 
 from shtrih_print_sync.catalog import CatalogResult, Product
 from shtrih_print_sync.config import ScaleTransport, Settings, parse_settings
-from shtrih_print_sync.gui import OperatorWindow, initialize_style
+from shtrih_print_sync.diagnostic_settings import LogSettings, load_log_settings
+from shtrih_print_sync.diagnostics import Trace, resolve_report
+from shtrih_print_sync.gui import (
+    ExchangePage,
+    JournalPage,
+    OperatorWindow,
+    initialize_style,
+)
 from shtrih_print_sync.jobs import Action, Outcome, SecretReader
 from shtrih_print_sync.local import History, LocalSettings, write_json
 
@@ -182,22 +189,44 @@ def test_retry_selects_only_failed_scales(
 
         page._auth_password.setText("test-password")
         page._auth_button.click()
-        assert page._tabs.count() == 4
-        page._tabs.setCurrentIndex(2)
+        assert page._tabs.count() >= 4
+        page._tabs.setCurrentIndex(page._scales_tab)
         page._open_scale_form(None)
         assert page._scale_transport.currentData() == "udp"
+        assert not page._scale_batch.isChecked()
+        assert not page._scale_fast_load.isChecked()
+        assert not page._scale_lookup_new_only.isChecked()
+        assert page._scale_udp_read_retries.isEnabled()
+        assert page._scale_udp_read_retries.currentData() == 1
         page._cancel_scale()
         page._open_scale_form("front")
-        page._scale_transport.setCurrentIndex(page._scale_transport.findData("driver"))
-        page._scale_edits["timeout"].setText("2.5")
-        page._save_scale()
-        assert page._scales["front"]["transport"] == "driver"
-        assert page._scales["front"]["timeout"] == 2.5
-        assert (
-            parse_settings(storage.read()).scales["front"].transport
-            is ScaleTransport.DRIVER
+        page._scale_udp_read_retries.setCurrentIndex(
+            page._scale_udp_read_retries.findData(3)
         )
-        assert parse_settings(storage.read()).scales["front"].timeout == 2.5
+        page._scale_transport.setCurrentIndex(page._scale_transport.findData("driver"))
+        assert not page._scale_udp_read_retries.isEnabled()
+        page._scale_edits["timeout"].setText("2.5")
+        page._scale_batch.setChecked(True)
+        page._scale_fast_load.setChecked(True)
+        page._scale_lookup_new_only.setChecked(True)
+        page._save_scale()
+        saved = parse_settings(storage.read()).scales["front"]
+        assert saved.transport is ScaleTransport.DRIVER
+        assert saved.timeout == 2.5
+        assert saved.batch_upload is True
+        assert saved.fast_load is True
+        assert saved.lookup_new_plu_only is True
+        assert saved.udp_read_retries == 3
+        page._open_scale_form("front")
+        assert page._scale_batch.isChecked()
+        assert page._scale_fast_load.isChecked()
+        assert page._scale_lookup_new_only.isChecked()
+        assert page._scale_udp_read_retries.currentData() == 3
+        assert not page._scale_udp_read_retries.isEnabled()
+        page._scale_fast_load.setChecked(False)
+        assert page.dirty
+        page._save_scale()
+        assert not parse_settings(storage.read()).scales["front"].fast_load
         page._scale_diagnose.click()
         assert page._scale_diagnostics.isVisible()
         page._diagnostic_plu.setText("42")
@@ -207,7 +236,7 @@ def test_retry_selects_only_failed_scales(
         page._diagnostic_copy.click()
         assert "Канал: driver" in qt.clipboard().text()
         assert "test-secret" not in qt.clipboard().text()
-        page._tabs.setCurrentIndex(0)
+        page._tabs.setCurrentIndex(page._source_tab)
         page._source_button.click()
         page._source_url.setText("https://example.com/a/sbm/new")
         assert page.dirty
@@ -443,3 +472,166 @@ def test_unf_wizard_previews_selected_price_before_saving(
             window.discard_and_close()
             server.shutdown()
             worker.join()
+
+
+def _diagnostics_settings_data() -> dict[str, object]:
+    return {
+        "source": {
+            "url": "https://example.com/a/sbm/demo",
+            "username_env": "user",
+            "password_env": "password",
+        },
+        "profiles": {
+            "retail": {
+                "entity": "Catalog_Goods",
+                "filter": "IsWeighted eq true",
+                "plu": "PLU",
+                "code": "Code",
+                "name": "Description",
+                "price": "Price",
+            },
+        },
+        "scales": {
+            "front": {
+                "name": "front",
+                "host": "127.0.0.1",
+                "port": 1111,
+                "profile": "retail",
+                "password_env": "front",
+            },
+        },
+    }
+
+
+def test_journal_resolves_trace_reference_for_display_and_copy(
+    tmp_path: Path, qt: QApplication
+) -> None:
+    with Trace("Проверка", tmp_path) as trace:
+        trace.note("Метка отчёта")
+    stored = trace.reference
+    assert stored.startswith("trace:")
+
+    history = History(tmp_path / "journal.sqlite3")
+    history.record("check", Outcome("key", "Весы", True, "Итог", stored), "key")
+    journal = JournalPage(history)
+    journal.reload()
+
+    text = journal.details.toPlainText()
+    assert "Метка отчёта" in text
+    assert stored not in text
+    assert journal.copy_report.isEnabled()
+    journal.copy_report.click()
+    copied = qt.clipboard().text()
+    assert "Метка отчёта" in copied
+    assert stored not in copied
+
+
+def test_journal_keeps_legacy_plain_report(tmp_path: Path, qt: QApplication) -> None:
+    stored = "Старый отчёт без ссылки"
+    history = History(tmp_path / "journal.sqlite3")
+    history.record("check", Outcome("key", "Весы", True, "Итог", stored), "key")
+    journal = JournalPage(history)
+    journal.reload()
+
+    assert stored in journal.details.toPlainText()
+    assert journal.copy_report.isEnabled()
+    journal.copy_report.click()
+    assert qt.clipboard().text() == stored
+
+
+def test_journal_explains_lost_trace_after_rotation(
+    tmp_path: Path, qt: QApplication
+) -> None:
+    with Trace("Старая проверка", tmp_path) as old:
+        old.note("Старая метка")
+    stored = old.reference
+
+    # Ротация удаляет старые сегменты журнала вместе со ссылкой на операцию.
+    for segment in (tmp_path / "diagnostics").glob("events-*.jsonl"):
+        segment.unlink()
+
+    history = History(tmp_path / "journal.sqlite3")
+    history.record("check", Outcome("key", "Весы", True, "Итог", stored), "key")
+    journal = JournalPage(history)
+    journal.reload()
+
+    text = journal.details.toPlainText()
+    assert "Старая метка" not in text
+    assert stored not in text
+    assert "Диагностика" in text
+    assert journal.copy_report.isEnabled()
+    journal.copy_report.click()
+    copied = qt.clipboard().text()
+    assert copied and stored not in copied
+
+
+def test_prepare_records_trace_reference_not_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qt: QApplication
+) -> None:
+    monkeypatch.setattr(
+        "shtrih_print_sync.local.WinVaultKeyring",
+        lambda: SimpleNamespace(get_password=lambda *_: "test-secret"),
+    )
+    storage = LocalSettings(tmp_path)
+    write_json(storage.path, _diagnostics_settings_data())
+    settings = parse_settings(storage.read())
+    history = History(tmp_path / "prepare.sqlite3")
+    prepared = {"retail": CatalogResult([Product(4, 1234, "Яблоки", 12990)], [])}
+
+    async def prepare(settings, keys, get_secret, *, trace):
+        trace.note("Подготовка проверена")
+        return prepared
+
+    monkeypatch.setattr("shtrih_print_sync.gui.prepare_upload", prepare)
+    page = ExchangePage(storage, history)
+    try:
+        result, reference = page._prepare(settings, ["front"], storage.get_secret)
+        assert result == prepared
+        assert reference.startswith("trace:")
+        assert "Подготовка проверена" in resolve_report(storage.path.parent, reference)
+
+        page.settings = settings
+        page.active_keys = ["front"]
+        page.finish_prepare(result, reference)
+
+        row = history.recent_detailed()[0]
+        assert row[2] == "prepare"
+        assert row[4] == "Ассортимент: retail.\nПодготовлено товаров: 1."
+        assert "Диагностика" not in row[4]
+        assert row[-1] == reference
+    finally:
+        page.executor.shutdown(wait=True)
+
+
+def test_diagnostics_settings_persist_from_gui(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qt: QApplication
+) -> None:
+    monkeypatch.setattr(
+        "shtrih_print_sync.local.WinVaultKeyring",
+        lambda: SimpleNamespace(get_password=lambda *_: "test-secret"),
+    )
+    storage = LocalSettings(tmp_path)
+    storage.set_admin_password("test-password")
+    window = OperatorWindow(storage, History(tmp_path / "diagnostics.sqlite3"))
+    page = window.settings
+    try:
+        page._auth_password.setText("test-password")
+        page._auth_button.click()
+        assert page._tabs.count() == 5
+        assert page._diagnostics_tab == 4
+        page._tabs.setCurrentIndex(page._diagnostics_tab)
+        assert load_log_settings(tmp_path) == LogSettings()
+
+        page._log_level.setCurrentIndex(page._log_level.findData("DEBUG"))
+        page._log_limit.setValue(200)
+        assert page.dirty
+        page._diagnostics_save.click()
+
+        assert load_log_settings(tmp_path) == LogSettings(level="DEBUG", max_mib=200)
+        assert not page.dirty
+
+        page._load_diagnostics()
+        assert page._log_level.currentData() == "DEBUG"
+        assert page._log_limit.value() == 200
+    finally:
+        window.discard_and_close()

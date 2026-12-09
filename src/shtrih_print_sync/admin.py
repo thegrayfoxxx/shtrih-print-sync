@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
+    QSpinBox,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -30,6 +31,8 @@ from PySide6.QtWidgets import (
 
 from .catalog import CatalogResult, bounded_integer
 from .config import (
+    DEFAULT_UDP_READ_RETRIES,
+    MAX_UDP_READ_RETRIES,
     Scale,
     ScaleTransport,
     load_profile,
@@ -37,7 +40,15 @@ from .config import (
     parse_settings,
     section,
 )
-from .diagnostics import Trace, set_verbose, verbose_remaining
+from .diagnostic_settings import (
+    LOG_LEVELS,
+    MAX_LOG_MIB,
+    MIN_LOG_MIB,
+    LogSettings,
+    load_log_settings,
+    save_log_settings,
+)
+from .diagnostics import Trace
 from .jobs import (
     SOURCE_ERRORS,
     SecretReader,
@@ -119,11 +130,6 @@ class SettingsPage(QWidget):
         self._wizard_profile: str | None = None
         self._editing_scale: str | None = None
         self._build()
-        self._diagnostics_clock = QTimer(self)
-        self._diagnostics_clock.setInterval(1000)
-        self._diagnostics_clock.timeout.connect(self._refresh_diagnostics_mode)
-        self._diagnostics_clock.start()
-        self._refresh_diagnostics_mode()
         self._lock()
 
     @property
@@ -137,6 +143,7 @@ class SettingsPage(QWidget):
                 "source": self._source_tab,
                 "profiles": self._profiles_tab,
                 "scales": self._scales_tab,
+                "diagnostics": self._diagnostics_tab,
             }[section]
         )
 
@@ -181,6 +188,7 @@ class SettingsPage(QWidget):
             ("Ассортимент", self._build_profiles_panel()),
             ("Весы", self._build_scales_panel()),
             ("Доступ", self._build_password_panel()),
+            ("Диагностика", self._build_diagnostics_panel()),
         ):
             content = QWidget()
             content.setObjectName("settingsTab")
@@ -200,6 +208,8 @@ class SettingsPage(QWidget):
                 self._profiles_scroll = scroll
             elif title == "Весы":
                 self._scales_tab = index
+            elif title == "Диагностика":
+                self._diagnostics_tab = index
         editor.addWidget(self._tabs, 1)
         self._operation_error = self._error_label()
         editor.addWidget(self._operation_error)
@@ -478,15 +488,51 @@ class SettingsPage(QWidget):
             lambda _text: self._mark_form_edited("scale")
         )
         form.addRow("Пароль (пусто — оставить прежний)", self._scale_password)
-        self._scale_batch = QCheckBox("Пакетная выгрузка всех товаров сразу")
+        self._scale_batch = QCheckBox("Записывать товары блоками")
         self._scale_batch.setToolTip(
-            "Отправлять весь ассортимент одним пакетом и проверять "
-            "подтверждение записи весами."
+            "Записывать изменённые товары группами до шести и сверять "
+            "каждую запись после отправки."
         )
         self._scale_batch.toggled.connect(
             lambda _checked: self._mark_form_edited("scale")
         )
         form.addRow(self._scale_batch)
+        self._scale_fast_load = QCheckBox("Использовать режим быстрой загрузки")
+        self._scale_fast_load.setToolTip(
+            "На время записи и сверки весы приостанавливают взвешивание и печать. "
+            "Для массовой выгрузки можно сочетать с записью блоками."
+        )
+        self._scale_fast_load.toggled.connect(
+            lambda _checked: self._mark_form_edited("scale")
+        )
+        form.addRow(self._scale_fast_load)
+        self._scale_lookup_new_only = QCheckBox(
+            "Искать код товара только для новых ПЛУ"
+        )
+        self._scale_lookup_new_only.setToolTip(
+            "Если в ячейке ПЛУ уже записан правильный код, пропустить поиск по "
+            "всей базе. Для пустых ячеек поиск по коду выполняется всегда."
+        )
+        self._scale_lookup_new_only.toggled.connect(
+            lambda _checked: self._mark_form_edited("scale")
+        )
+        form.addRow(self._scale_lookup_new_only)
+        self._scale_udp_read_retries = QComboBox()
+        for retries in range(MAX_UDP_READ_RETRIES + 1):
+            self._scale_udp_read_retries.addItem(str(retries), retries)
+        self._scale_udp_read_retries.setToolTip(
+            "Число дополнительных попыток для каждого запроса предварительной "
+            "проверки. 0 — без повторов. Команды записи не повторяются."
+        )
+        self._scale_udp_read_retries.currentIndexChanged.connect(
+            lambda _index: self._mark_form_edited("scale")
+        )
+        self._scale_transport.currentIndexChanged.connect(
+            lambda _index: self._scale_udp_read_retries.setEnabled(
+                self._scale_transport.currentData() == ScaleTransport.UDP.value
+            )
+        )
+        form.addRow("Повторы чтения при таймауте UDP", self._scale_udp_read_retries)
         form.addRow(
             self._form_buttons("Сохранить весы", self._save_scale, self._cancel_scale)
         )
@@ -556,34 +602,83 @@ class SettingsPage(QWidget):
         layout.addLayout(form)
         layout.addWidget(self._password_error)
         layout.addLayout(row)
-        diagnostics, diagnostics_layout = self._panel("Диагностика")
-        self._verbose_status = QLabel()
-        self._verbose_status.setWordWrap(True)
-        diagnostics_layout.addWidget(self._verbose_status)
-        self._verbose_button = QPushButton()
-        self._verbose_button.clicked.connect(self._toggle_diagnostics_mode)
-        diagnostics_layout.addWidget(self._verbose_button)
+        return panel
+
+    def _build_diagnostics_panel(self) -> QFrame:
+        panel, layout = self._panel("Диагностика")
+        hint = QLabel(
+            "Настройки действуют со следующей операции и сохраняются после "
+            "перезапуска. Сводки в журнале кассира сохраняются при любом уровне."
+        )
+        hint.setObjectName("subtitle")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        form = self._form()
+        self._log_level = QComboBox()
+        for level in LOG_LEVELS:
+            self._log_level.addItem(level, level)
+        self._log_level.setToolTip(
+            "DEBUG — самые подробные технические записи, INFO — основные "
+            "события, WARNING — предупреждения и ошибки, ERROR — только ошибки."
+        )
+        self._log_level.currentIndexChanged.connect(
+            lambda _index: self._mark_form_edited("diagnostics")
+        )
+        form.addRow("Уровень технических журналов", self._log_level)
+
+        self._log_limit = QSpinBox()
+        self._log_limit.setRange(MIN_LOG_MIB, MAX_LOG_MIB)
+        self._log_limit.setSuffix(" МиБ")
+        self._log_limit.setValue(LogSettings().max_mib)
+        self._log_limit.setToolTip(
+            "Общий предельный размер технических журналов. При превышении "
+            "старые записи удаляются."
+        )
+        self._log_limit.valueChanged.connect(
+            lambda _value: self._mark_form_edited("diagnostics")
+        )
+        form.addRow("Предельный размер журналов", self._log_limit)
+        layout.addLayout(form)
+
+        self._diagnostics_error = self._error_label()
+        layout.addWidget(self._diagnostics_error)
+
+        row = QHBoxLayout()
+        row.addStretch(1)
+        self._diagnostics_save = QPushButton("Сохранить диагностику")
+        self._diagnostics_save.setObjectName("primaryButton")
+        self._diagnostics_save.clicked.connect(self._save_diagnostics)
+        row.addWidget(self._diagnostics_save)
+        layout.addLayout(row)
+
         self._report_button = QPushButton("Скопировать последний отчёт настроек")
         self._report_button.setEnabled(False)
         self._report_button.clicked.connect(self._copy_last_report)
-        diagnostics_layout.addWidget(self._report_button)
-        layout.addWidget(diagnostics)
+        layout.addWidget(self._report_button)
         return panel
 
-    def _toggle_diagnostics_mode(self) -> None:
-        set_verbose(not verbose_remaining())
-        self._refresh_diagnostics_mode()
+    def _load_diagnostics(self) -> None:
+        settings = load_log_settings(self.storage.path.parent)
+        self._log_level.setCurrentIndex(self._log_level.findData(settings.level))
+        self._log_limit.setValue(settings.max_mib)
+        self._set_error(self._diagnostics_error, "")
+        self._edited_forms.discard("diagnostics")
 
-    def _refresh_diagnostics_mode(self) -> None:
-        remaining = verbose_remaining()
-        self._verbose_status.setText(
-            f"Подробный режим включён: осталось {remaining // 60:02d}:{remaining % 60:02d}."
-            if remaining
-            else "Подробный режим выключен. Ошибки и основные этапы всё равно записываются."
-        )
-        self._verbose_button.setText(
-            "Выключить подробный режим" if remaining else "Подробный режим на 15 минут"
-        )
+    def _save_diagnostics(self) -> None:
+        level = self._log_level.currentData()
+        if level not in LOG_LEVELS:
+            self._set_error(self._diagnostics_error, "Выберите уровень журналов.")
+            return
+        try:
+            settings = LogSettings(level=level, max_mib=self._log_limit.value())
+            save_log_settings(self.storage.path.parent, settings)
+        except (OSError, ValueError) as error:
+            self._set_error(self._diagnostics_error, describe_error(error))
+            return
+        self._set_error(self._diagnostics_error, "")
+        self._edited_forms.discard("diagnostics")
+        self._status.setText("Настройки диагностики сохранены.")
 
     def _copy_last_report(self) -> None:
         if self._last_report:
@@ -740,6 +835,7 @@ class SettingsPage(QWidget):
         self._pending.clear()
         self._loaded = True
         self._reset_forms()
+        self._load_diagnostics()
         self._refresh()
         self._status.setText("")
         return None
@@ -1042,6 +1138,9 @@ class SettingsPage(QWidget):
             "timeout": 1.0,
             "transport": ScaleTransport.UDP.value,
             "batch_upload": False,
+            "fast_load": False,
+            "lookup_new_plu_only": False,
+            "udp_read_retries": DEFAULT_UDP_READ_RETRIES,
             "profile": next(iter(self._profiles)) if len(self._profiles) == 1 else "",
             **old,
         }
@@ -1061,7 +1160,15 @@ class SettingsPage(QWidget):
             max(0, self._scale_profile.findData(values["profile"]))
         )
         self._scale_enabled.setCurrentText(str(values["enabled"]))
-        self._scale_batch.setChecked(bool(values["batch_upload"]))
+        self._scale_batch.setChecked(values["batch_upload"] is True)
+        self._scale_fast_load.setChecked(values["fast_load"] is True)
+        self._scale_lookup_new_only.setChecked(values["lookup_new_plu_only"] is True)
+        retries_index = self._scale_udp_read_retries.findData(
+            values["udp_read_retries"]
+        )
+        self._scale_udp_read_retries.setCurrentIndex(
+            retries_index if retries_index >= 0 else DEFAULT_UDP_READ_RETRIES
+        )
         self._scale_password.clear()
         self._edited_forms.discard("scale")
         self._set_error(self._scale_error, "")
@@ -1084,22 +1191,14 @@ class SettingsPage(QWidget):
         except ValueError as error:
             self._set_error(self._scale_error, str(error))
             return
-        raw: dict[str, Any] = {
-            field: edit.text() for field, edit in self._scale_edits.items()
-        }
+        raw = {field: edit.text() for field, edit in self._scale_edits.items()}
         raw["profile"] = self._scale_profile.currentData()
         raw["enabled"] = self._scale_enabled.currentText()
-        raw["batch_upload"] = self._scale_batch.isChecked()
         before = self._pending.copy()
         try:
             transport = self._scale_transport.currentData()
             if transport not in SCALE_TRANSPORT_NAMES:
                 raise ValueError("Выберите способ связи.")
-            batch_upload = raw.get("batch_upload")
-            if not isinstance(batch_upload, bool):
-                raise ValueError(
-                    "Пакетная выгрузка: ожидается значение да или нет."
-                )
             if raw["profile"] not in self._profiles:
                 raise ValueError("Выберите ассортимент.")
             name = key or f"scale_{uuid4().hex}"
@@ -1127,7 +1226,10 @@ class SettingsPage(QWidget):
                 "transport": transport,
                 "timeout": timeout,
                 "enabled": raw["enabled"] == "Да",
-                "batch_upload": batch_upload,
+                "batch_upload": self._scale_batch.isChecked(),
+                "fast_load": self._scale_fast_load.isChecked(),
+                "lookup_new_plu_only": self._scale_lookup_new_only.isChecked(),
+                "udp_read_retries": self._scale_udp_read_retries.currentData(),
                 "password_env": self._secret_ref(password, old.get("password_env")),
             }
             self._persist(scales={**self._scales, name: entry})
@@ -1366,11 +1468,10 @@ class SettingsPage(QWidget):
             state = "" if scale.get("enabled", True) else " (отключены)"
             transport = str(scale.get("transport", ScaleTransport.UDP))
             mode = SCALE_TRANSPORT_NAMES.get(transport, "способ связи не выбран")
-            batch = (
-                " · пакетный режим" if scale.get("batch_upload", False) else ""
-            )
+            batch = " · пакетный режим" if scale.get("batch_upload") is True else ""
+            fast = " · быстрая загрузка" if scale.get("fast_load") is True else ""
             profile = self._profile_title(str(scale.get("profile", "")))
-            item = QListWidgetItem(f"{name} · {profile} · {mode}{batch}{state}")
+            item = QListWidgetItem(f"{name} · {profile} · {mode}{batch}{fast}{state}")
             item.setData(Qt.ItemDataRole.UserRole, key)
             self._scale_list.addItem(item)
 

@@ -1,5 +1,6 @@
 """Настройки технического запуска; секреты передаются через окружение."""
 
+import json
 import os
 import tomllib
 from collections.abc import Mapping
@@ -7,10 +8,22 @@ from dataclasses import dataclass
 from enum import StrEnum
 from ipaddress import IPv4Address
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from urllib.parse import urlsplit
 from uuid import UUID
 
 from .catalog import bounded_integer
+
+
+def write_json(path: Path, data: Mapping[str, object]) -> None:
+    file = NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False)
+    temporary = Path(file.name)
+    try:
+        with file:
+            json.dump(data, file, ensure_ascii=False, indent=2)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 @dataclass(frozen=True)
@@ -53,6 +66,10 @@ class ScaleTransport(StrEnum):
     DRIVER = "driver"
 
 
+DEFAULT_UDP_READ_RETRIES = 1
+MAX_UDP_READ_RETRIES = 5
+
+
 @dataclass(frozen=True)
 class Scale:
     name: str
@@ -64,6 +81,9 @@ class Scale:
     transport: ScaleTransport = ScaleTransport.UDP
     timeout: float = 1.0
     batch_upload: bool = False
+    fast_load: bool = False
+    lookup_new_plu_only: bool = False
+    udp_read_retries: int = DEFAULT_UDP_READ_RETRIES
 
 
 @dataclass(frozen=True)
@@ -225,6 +245,27 @@ def parse_settings(data: Mapping[str, object]) -> Settings:
         enabled = scale.get("enabled", True)
         if not isinstance(enabled, bool):
             raise ValueError(f"Весы «{key}»: enabled должно быть true или false.")
+        batch_upload = scale.get("batch_upload", False)
+        if not isinstance(batch_upload, bool):
+            raise ValueError(f"Весы «{key}»: batch_upload должно быть true или false.")
+        fast_load = scale.get("fast_load", False)
+        if not isinstance(fast_load, bool):
+            raise ValueError(f"Весы «{key}»: fast_load должно быть true или false.")
+        lookup_new_plu_only = scale.get("lookup_new_plu_only", False)
+        if not isinstance(lookup_new_plu_only, bool):
+            raise ValueError(
+                f"Весы «{key}»: lookup_new_plu_only должно быть true или false."
+            )
+        udp_read_retries = scale.get("udp_read_retries", DEFAULT_UDP_READ_RETRIES)
+        if (
+            isinstance(udp_read_retries, bool)
+            or not isinstance(udp_read_retries, int)
+            or not 0 <= udp_read_retries <= MAX_UDP_READ_RETRIES
+        ):
+            raise ValueError(
+                f"Весы «{key}»: udp_read_retries должно быть целым числом "
+                f"от 0 до {MAX_UDP_READ_RETRIES}."
+            )
         if not enabled:
             continue
         profile = required(scale, "profile")
@@ -271,6 +312,9 @@ def parse_settings(data: Mapping[str, object]) -> Settings:
             profile,
             transport,
             timeout,
-            batch_upload=bool(scale.get("batch_upload", False)),
+            batch_upload=batch_upload,
+            fast_load=fast_load,
+            lookup_new_plu_only=lookup_new_plu_only,
+            udp_read_retries=udp_read_retries,
         )
     return Settings(source, profiles, scales)

@@ -184,8 +184,20 @@ def run_scales(
                             )
                             if isinstance(catalog, str):
                                 raise ValueError(catalog)
-                            mode = "пакетная" if scale.batch_upload else "последовательная"
+                            mode = (
+                                "пакетный" if scale.batch_upload else "последовательный"
+                            )
                             trace.note(f"Режим выгрузки: {mode}.")
+                            lookup_scope = (
+                                "для пустых ПЛУ"
+                                if scale.lookup_new_plu_only
+                                else "для всех ПЛУ"
+                            )
+                            trace.note(
+                                f"Поиск по коду: {lookup_scope}. "
+                                f"Таймаут ответа: {scale.timeout:g} с.",
+                                level="DEBUG",
+                            )
                             upload = (
                                 upload_scale_batch
                                 if scale.batch_upload
@@ -196,11 +208,17 @@ def run_scales(
                                 get_secret(scale.password_env),
                                 catalog.products,
                                 trace=trace,
-                                skip_preflight=scale.batch_upload,
                             )
-                            message = f"Подтверждено {result.confirmed}, записано {result.written} ({mode} режим)."
-                            trace.note(message + f" Пропущено: {len(catalog.skipped)}.")
+                            message = (
+                                f"Подтверждено {result.confirmed}, записано {result.written} "
+                                f"({mode} режим)."
+                            )
+                            trace.note(message)
                             if catalog.skipped:
+                                trace.note(
+                                    f"Пропущено товаров: {len(catalog.skipped)}.",
+                                    level="WARNING",
+                                )
                                 message += (
                                     f" Пропущено товаров: {len(catalog.skipped)}."
                                 )
@@ -209,4 +227,4 @@ def run_scales(
                     ok, message = False, describe_error(error)
                 else:
                     ok = True
-            on_result(Outcome(key, scale.name, ok, message, trace.report))
+            on_result(Outcome(key, scale.name, ok, message, trace.reference))

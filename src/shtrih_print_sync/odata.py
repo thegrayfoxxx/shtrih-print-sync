@@ -364,9 +364,9 @@ async def read_catalog(
     with step(trace, "Проверка ассортимента"):
         result = validate_products(profile, entries, codes, prices, wrong_units)
     if trace:
-        trace.note(
-            f"Готово товаров: {len(result.products)}. Пропущено: {len(result.skipped)}."
-        )
+        trace.note(f"Готово товаров: {len(result.products)}.")
+        if result.skipped:
+            trace.note(f"Пропущено товаров: {len(result.skipped)}.", level="WARNING")
     return result
 
 

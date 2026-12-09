@@ -1,159 +1,378 @@
-from contextlib import contextmanager, nullcontext
-from pathlib import Path
+from collections import Counter
+from contextlib import nullcontext
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 from shtrih_print_sdk import (
     CatalogEntryResult,
     CatalogEntryStatus,
+    DeviceError,
     ExtendedPlu,
+    ResponseTimeoutError,
 )
 
-from shtrih_print_sync.catalog import Product
-from shtrih_print_sync.config import Scale
-from shtrih_print_sync.diagnostics import Trace
-from shtrih_print_sync.scale import ScaleError, upload_scale_batch
+from shtrih_print_sync import jobs
+from shtrih_print_sync import scale as scale_module
+from shtrih_print_sync.catalog import CatalogResult, Product
+from shtrih_print_sync.config import Profile, Scale, ScaleTransport, Settings, Source
+from shtrih_print_sync.diagnostics import resolve_report
 
 DEVICE = Scale("Весы", "127.0.0.1", 1111, 0, "unused", "retail")
+SOURCE = Source("http://127.0.0.1", "base", "USER", "PASSWORD")
+PROFILE = Profile(
+    entity="Catalog_Товары",
+    filter="Вес",
+    plu="ПЛУ",
+    code="Код",
+    name="Наименование",
+    price="Цена",
+    product_key=None,
+    prices=None,
+)
 
 
-def _make_client(plu_to_item_code):
-    """plu_to_item_code: dict mapping PLU number -> item code on the scale."""
+class FakeScale:
+    def __init__(self, records=(), *, capacity=100, decimal_places=2, failure=None):
+        self.records = {record.number: record for record in records}
+        self.capacity = capacity
+        self.decimal_places = decimal_places
+        self.failure = failure
+        self.plu_reads = Counter()
+        self.lookups = Counter()
+        self.writes = []
+        self.events = []
 
-    def upload_catalog(records):
-        expected_numbers = sorted(plu_to_item_code.keys())
-        actual_numbers = sorted(record.number for record in records)
-        assert actual_numbers == expected_numbers, (
-            actual_numbers,
-            expected_numbers,
-        )
-        results = []
-        for record in records:
-            item_code = plu_to_item_code[record.number]
-            results.append(
-                CatalogEntryResult(
-                    record.number,
-                    CatalogEntryStatus.VERIFIED
-                    if item_code == record.item_code
-                    else CatalogEntryStatus.REJECTED,
+    def set_fast_load(self, enabled):
+        self.events.append(("fast_load", enabled))
+
+    def read_plu_capacity(self):
+        return self.capacity
+
+    def read_status(self):
+        return SimpleNamespace(decimal_places=self.decimal_places)
+
+    def read_extended_plu(self, plu):
+        self.plu_reads[plu] += 1
+        if plu not in self.records:
+            raise DeviceError("read_extended_plu", 139)
+        return self.records[plu]
+
+    def find_plu_by_item_code(self, code):
+        self.lookups[code] += 1
+        for record in self.records.values():
+            if record.item_code == code:
+                return record.number
+        raise DeviceError("find_plu_by_item_code", 156)
+
+    def upload_catalog_blocks(self, records):
+        return self._upload("blocks", records)
+
+    def upload_catalog(self, records):
+        return self._upload("single", records)
+
+    def _upload(self, method, records):
+        self.events.append(("upload", method))
+        self.writes.append((method, records.copy()))
+        entries = []
+        for index, record in enumerate(records):
+            if self.failure is not None and record.number == self.failure.plu_number:
+                entries.append(self.failure)
+                entries.extend(
+                    CatalogEntryResult(item.number, CatalogEntryStatus.NOT_SENT)
+                    for item in records[index + 1 :]
                 )
+                break
+            self.records[record.number] = record
+            entries.append(
+                CatalogEntryResult(record.number, CatalogEntryStatus.VERIFIED)
             )
-        return SimpleNamespace(entries=tuple(results))
+        return SimpleNamespace(entries=tuple(entries))
 
-    return SimpleNamespace(
-        read_plu_capacity=lambda: 100,
-        read_status=lambda: SimpleNamespace(decimal_places=2),
-        read_extended_plu=lambda plu: ExtendedPlu(
-            number=plu,
-            item_code=plu_to_item_code[plu],
-            name="Товар",
-            price_minor=1000,
-        ),
-        find_plu_by_item_code=lambda code: next(
-            plu for plu, ic in plu_to_item_code.items() if ic == code
-        ),
-        upload_catalog=upload_catalog,
+
+def _run_scales(tmp_path, monkeypatch, fake, device, products):
+    monkeypatch.setattr(scale_module, "open_scale", lambda *_: nullcontext(fake))
+    monkeypatch.setattr(jobs, "operation_lock", lambda _name: nullcontext())
+    outcomes = []
+    settings = Settings(SOURCE, {"retail": PROFILE}, {"scale": device})
+    jobs.run_scales(
+        settings,
+        ["scale"],
+        "sync",
+        lambda _env: "1234",
+        lambda _message: None,
+        outcomes.append,
+        prepared={"retail": CatalogResult(products, [])},
+        diagnostics_directory=tmp_path,
     )
+    (outcome,) = outcomes
+    return outcome
 
 
-@contextmanager
-def _fake_open_scale(plu_to_item_code):
-    client = _make_client(plu_to_item_code)
-    try:
-        yield client
-    finally:
-        pass
+@pytest.mark.parametrize(
+    ("transport", "batch_upload", "fast_load", "method"),
+    [
+        (ScaleTransport.UDP, True, False, "blocks"),
+        (ScaleTransport.DRIVER, True, True, "blocks"),
+        (ScaleTransport.UDP, False, True, "single"),
+    ],
+)
+def test_upload_preserves_fields_and_only_writes_changes(
+    tmp_path, monkeypatch, transport, batch_upload, fast_load, method
+):
+    existing = ExtendedPlu(
+        number=1,
+        item_code=100,
+        name="Старое название",
+        price_minor=8000,
+        tare_grams=150,
+        shelf_life_days=3,
+        group_code_or_date=42,
+        barcode_format=2,
+    )
+    unchanged = ExtendedPlu(number=2, item_code=200, name="Товар 2", price_minor=20000)
+    fake = FakeScale([existing, unchanged])
+    device = replace(
+        DEVICE, transport=transport, batch_upload=batch_upload, fast_load=fast_load
+    )
+    products = [Product(1, 100, "Товар 1", 12900), Product(2, 200, "Товар 2", 20000)]
 
+    outcome = _run_scales(tmp_path, monkeypatch, fake, device, products)
 
-def test_batch_upload_all_verified(monkeypatch):
-    products = [
-        Product(1, 100, "Товар 1", 10000),
-        Product(2, 200, "Товар 2", 20000),
-        Product(3, 300, "Товар 3", 30000),
+    assert outcome.ok
+    assert "Подтверждено 2, записано 1" in outcome.message
+    assert fake.writes == [
+        (method, [replace(existing, name="Товар 1", price_minor=12900)])
     ]
-    plu_to_item_code = {1: 100, 2: 200, 3: 300}
+    assert fake.plu_reads == Counter({1: 1, 2: 1})
+    expected_events = [("upload", method)]
+    if fast_load:
+        expected_events = [("fast_load", True), *expected_events, ("fast_load", False)]
+    assert fake.events == expected_events
 
-    monkeypatch.setattr(
-        "shtrih_print_sync.scale.open_scale",
-        lambda *args, **kwargs: _fake_open_scale(plu_to_item_code),
+    fake.writes.clear()
+    fake.events.clear()
+    outcome = _run_scales(tmp_path, monkeypatch, fake, device, products)
+
+    assert outcome.ok
+    assert "Подтверждено 2, записано 0" in outcome.message
+    assert fake.writes == []
+    assert fake.events == []
+    assert fake.plu_reads == Counter({1: 2, 2: 2})
+
+
+@pytest.mark.parametrize("batch_upload", [False, True])
+@pytest.mark.parametrize(
+    ("existing_code", "expected"),
+    [
+        (999, "ПЛУ 2 занят другим товаром"),
+        (100, "Код товара 100 уже используется в ПЛУ 2"),
+    ],
+)
+def test_upload_checks_entire_catalog_before_writing(
+    tmp_path, monkeypatch, batch_upload, existing_code, expected
+):
+    fake = FakeScale(
+        [ExtendedPlu(number=2, item_code=existing_code, name="Товар", price_minor=5000)]
     )
-    with Trace("Тест", Path("/tmp")) as trace:
-        result = upload_scale_batch(DEVICE, "1234", products, trace=trace)
-    assert result.confirmed == 3
-    assert result.written == 3
+    device = replace(DEVICE, batch_upload=batch_upload, fast_load=True)
+    if existing_code == 999:
+        products = [
+            Product(1, 100, "Товар 1", 10000),
+            Product(2, 200, "Товар 2", 20000),
+        ]
+    else:
+        products = [Product(1, 100, "Товар 1", 10000)]
+
+    outcome = _run_scales(tmp_path, monkeypatch, fake, device, products)
+
+    assert not outcome.ok
+    assert expected in outcome.message
+    assert fake.events == []
 
 
-def test_batch_upload_some_failed(monkeypatch):
+@pytest.mark.parametrize(
+    ("capacity", "decimal_places", "expected"),
+    [(1, 2, "превышает вместимость весов"), (100, 3, "два знака после запятой")],
+)
+def test_batch_upload_checks_scale_settings_before_writing(
+    tmp_path, monkeypatch, capacity, decimal_places, expected
+):
+    fake = FakeScale(capacity=capacity, decimal_places=decimal_places)
+    outcome = _run_scales(
+        tmp_path,
+        monkeypatch,
+        fake,
+        replace(DEVICE, batch_upload=True),
+        [Product(1, 100, "Товар 1", 10000), Product(2, 200, "Товар 2", 20000)],
+    )
+
+    assert not outcome.ok
+    assert expected in outcome.message
+    assert fake.writes == []
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [
+        (
+            CatalogEntryStatus.ACKNOWLEDGED,
+            "запись подтверждена, но данные не удалось проверить",
+        ),
+        (CatalogEntryStatus.UNKNOWN, "результат записи неизвестен"),
+        (CatalogEntryStatus.VERIFICATION_FAILED, "проверка после записи не прошла"),
+        (CatalogEntryStatus.REJECTED, "весы отклонили запись"),
+        (CatalogEntryStatus.NOT_SENT, "запись не отправлена"),
+    ],
+)
+def test_batch_upload_reports_failure_and_does_not_retry(
+    tmp_path, monkeypatch, status, expected
+):
+    error = (
+        ResponseTimeoutError() if status is CatalogEntryStatus.ACKNOWLEDGED else None
+    )
+    fake = FakeScale(failure=CatalogEntryResult(7, status, error))
     products = [
-        Product(1, 100, "Товар 1", 10000),
-        Product(2, 200, "Товар 2", 20000),
+        Product(number, 100 + number, f"Товар {number}", 10000 + number)
+        for number in range(1, 9)
     ]
-    plu_to_item_code = {1: 100, 2: 200}
 
-    def upload_catalog(records):
-        results = []
-        for record in records:
-            status = (
-                CatalogEntryStatus.VERIFIED
-                if record.number == 1
-                else CatalogEntryStatus.REJECTED
-            )
-            results.append(CatalogEntryResult(record.number, status))
-        return SimpleNamespace(entries=tuple(results))
-
-    client = SimpleNamespace(
-        read_plu_capacity=lambda: 100,
-        read_status=lambda: SimpleNamespace(decimal_places=2),
-        read_extended_plu=lambda plu: ExtendedPlu(
-            number=plu,
-            item_code=plu_to_item_code[plu],
-            name="Товар",
-            price_minor=1000,
-        ),
-        find_plu_by_item_code=lambda code: next(
-            plu for plu, ic in plu_to_item_code.items() if ic == code
-        ),
-        upload_catalog=upload_catalog,
+    outcome = _run_scales(
+        tmp_path,
+        monkeypatch,
+        fake,
+        replace(DEVICE, batch_upload=True, fast_load=True),
+        products,
     )
 
+    assert not outcome.ok
+    assert "Подтверждено 6 из 8" in outcome.message
+    assert f"ПЛУ 7: {expected}" in outcome.message
+    assert "ПЛУ 8: запись не отправлена" in outcome.message
+    report = resolve_report(tmp_path, outcome.diagnostics)
+    assert "Не отправлено на запись:" in report
+    if status is not CatalogEntryStatus.NOT_SENT:
+        assert f"Результат записи: {status.name}" in report
+    [(method, records)] = fake.writes
+    assert method == "blocks"
+    assert [record.number for record in records] == list(range(1, 9))
+    assert fake.events == [
+        ("fast_load", True),
+        ("upload", "blocks"),
+        ("fast_load", False),
+    ]
+
+
+@pytest.mark.parametrize("recovery_fails", [False, True])
+def test_lost_fast_load_reply_triggers_recovery(monkeypatch, recovery_fails):
+    class DisconnectedScale(FakeScale):
+        def set_fast_load(self, enabled):
+            super().set_fast_load(enabled)
+            raise ResponseTimeoutError()
+
+    initial = DisconnectedScale()
+    recovery = DisconnectedScale() if recovery_fails else FakeScale()
+    clients = iter([initial, recovery])
     monkeypatch.setattr(
-        "shtrih_print_sync.scale.open_scale",
-        lambda *args, **kwargs: nullcontext(client),
+        scale_module, "open_scale", lambda *_: nullcontext(next(clients))
     )
-    with pytest.raises(ScaleError, match="весы отклонили запись"):
-        with Trace("Тест", Path("/tmp")) as trace:
-            upload_scale_batch(DEVICE, "1234", products, trace=trace)
+    device = replace(DEVICE, batch_upload=True, fast_load=True)
+
+    with pytest.raises(scale_module.ScaleError) as raised:
+        scale_module.upload_scale_batch(device, "1234", [Product(1, 10, "Товар", 100)])
+
+    assert "Включение режима быстрой загрузки" in str(raised.value)
+    assert ("нажмите «Отмена»" in str(raised.value)) == recovery_fails
+    assert initial.events == [("fast_load", True), ("fast_load", False)]
+    assert recovery.events == [("fast_load", False)]
 
 
-def test_batch_upload_acknowledged_not_written(monkeypatch):
-    products = [Product(1, 100, "Товар 1", 10000)]
+def test_batch_upload_with_no_products_fails(tmp_path, monkeypatch):
+    fake = FakeScale()
+    outcome = _run_scales(
+        tmp_path, monkeypatch, fake, replace(DEVICE, batch_upload=True), []
+    )
 
-    def upload_catalog(records):
-        return SimpleNamespace(
-            entries=(CatalogEntryResult(1, CatalogEntryStatus.ACKNOWLEDGED),)
+    assert not outcome.ok
+    assert "Выборка весовых товаров пуста" in outcome.message
+    assert fake.writes == []
+
+
+@pytest.mark.parametrize("batch_upload", [False, True])
+def test_lookup_new_plu_only_skips_lookup_for_existing_plu(
+    tmp_path, monkeypatch, batch_upload
+):
+    existing = ExtendedPlu(
+        number=1, item_code=100, name="Старое название", price_minor=8000
+    )
+    fake = FakeScale([existing])
+    device = replace(DEVICE, batch_upload=batch_upload, lookup_new_plu_only=True)
+    products = [Product(1, 100, "Новое название", 12900)]
+
+    outcome = _run_scales(tmp_path, monkeypatch, fake, device, products)
+
+    assert outcome.ok
+    assert "Подтверждено 1, записано 1" in outcome.message
+    assert fake.lookups == Counter()
+    assert fake.writes == [
+        (
+            "blocks" if batch_upload else "single",
+            [replace(existing, name="Новое название", price_minor=12900)],
         )
+    ]
 
-    client = SimpleNamespace(
-        read_plu_capacity=lambda: 100,
-        read_status=lambda: SimpleNamespace(decimal_places=2),
-        read_extended_plu=lambda plu: ExtendedPlu(
-            number=plu, item_code=100, name="Товар", price_minor=1000
-        ),
-        find_plu_by_item_code=lambda code: 1,
-        upload_catalog=upload_catalog,
+    fake.writes.clear()
+    outcome = _run_scales(tmp_path, monkeypatch, fake, device, products)
+
+    assert outcome.ok
+    assert "Подтверждено 1, записано 0" in outcome.message
+    assert fake.lookups == Counter()
+    assert fake.writes == []
+
+
+def test_upload_checks_code_lookup_for_existing_plu_by_default(tmp_path, monkeypatch):
+    existing = ExtendedPlu(number=1, item_code=100, name="Товар", price_minor=8000)
+    fake = FakeScale([existing])
+
+    outcome = _run_scales(
+        tmp_path,
+        monkeypatch,
+        fake,
+        DEVICE,
+        [Product(1, 100, "Товар", 12900)],
     )
 
-    monkeypatch.setattr(
-        "shtrih_print_sync.scale.open_scale",
-        lambda *args, **kwargs: nullcontext(client),
+    assert outcome.ok
+    assert fake.lookups == Counter({100: 1})
+
+
+def test_lookup_new_plu_only_still_checks_new_plu_code(tmp_path, monkeypatch):
+    fake = FakeScale(
+        [ExtendedPlu(number=2, item_code=100, name="Другой", price_minor=5000)]
     )
-    with Trace("Тест", Path("/tmp")) as trace:
-        result = upload_scale_batch(DEVICE, "1234", products, trace=trace)
-    assert result.confirmed == 1
-    assert result.written == 0
+    device = replace(DEVICE, lookup_new_plu_only=True)
+
+    outcome = _run_scales(
+        tmp_path, monkeypatch, fake, device, [Product(1, 100, "Новый", 10000)]
+    )
+
+    assert not outcome.ok
+    assert "Код товара 100 уже используется в ПЛУ 2" in outcome.message
+    assert fake.lookups == Counter({100: 1})
+    assert fake.events == []
 
 
-def test_batch_upload_empty_products_raises(monkeypatch):
-    with pytest.raises(ValueError, match="Выборка весовых товаров пуста"):
-        with Trace("Тест", Path("/tmp")) as trace:
-            upload_scale_batch(DEVICE, "1234", [], trace=trace)
+def test_lookup_new_plu_only_rejects_plu_of_another_product(tmp_path, monkeypatch):
+    fake = FakeScale(
+        [ExtendedPlu(number=1, item_code=999, name="Другой", price_minor=5000)]
+    )
+    device = replace(DEVICE, lookup_new_plu_only=True)
+
+    outcome = _run_scales(
+        tmp_path, monkeypatch, fake, device, [Product(1, 100, "Товар", 10000)]
+    )
+
+    assert not outcome.ok
+    assert "ПЛУ 1 занят другим товаром" in outcome.message
+    assert fake.lookups == Counter()
+    assert fake.writes == []

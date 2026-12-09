@@ -9,25 +9,13 @@ from collections.abc import Mapping
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 
 from keyring.backends.Windows import WinVaultKeyring
 
-from .config import parse_settings, section
+from .config import parse_settings, section, write_json
 from .jobs import HistoryAction, Outcome
 
 VAULT_SERVICE = "shtrih-print-sync"
-
-
-def write_json(path: Path, data: Mapping[str, object]) -> None:
-    file = NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False)
-    temporary = Path(file.name)
-    try:
-        with file:
-            json.dump(data, file, ensure_ascii=False, indent=2)
-        temporary.replace(path)
-    finally:
-        temporary.unlink(missing_ok=True)
 
 
 def password_hash(password: str, salt: bytes) -> str:
