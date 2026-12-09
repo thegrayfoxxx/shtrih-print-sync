@@ -889,7 +889,9 @@ def test_update_download_shows_real_progress_and_waits_for_exchange(
     )
     window.show()
     try:
-        window._show_update_check(CachedReleaseCheck(12345, ReleaseCheck("0.2.7", 302)))
+        window._show_update_check(
+            CachedReleaseCheck(int(time.time()), ReleaseCheck("0.2.7", 302))
+        )
         window._refresh_update_link()
         window.update_install.click()
         wait_for(lambda: window.update_message.text() == "Проверяем подпись…")
