@@ -1,8 +1,9 @@
 name: Release
 
-# Stable releases only: create the tag after pyproject.toml already contains
-# the same vX.Y.Z version. The validation step rejects other v* tags.
+# A manual run builds and checks the candidate without signing or publishing.
+# A stable tag matching pyproject.toml also signs and publishes the artifacts.
 on:
+  workflow_dispatch:
   push:
     tags:
       - "v*"
@@ -23,7 +24,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
-      - name: Check out the tagged commit
+      - name: Check out the candidate
         uses: actions/checkout@v6
         with:
           persist-credentials: false
@@ -36,21 +37,19 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked
 
-      - name: Validate stable tag against pyproject.toml
+      - name: Read version and validate release tag
         id: version
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $tag = $env:GITHUB_REF_NAME
-          if ($tag -cnotmatch '^v((?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8}))\z') {
-            throw "Release tags must be stable vX.Y.Z (got '$tag')."
-          }
-          $tagVersion = $Matches[1]
           $projectVersion = (uv run --locked python -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])").Trim()
-          if ($projectVersion -ne $tagVersion) {
-            throw "Tag '$tag' does not match pyproject.toml version '$projectVersion'."
+          if ($projectVersion -cnotmatch '^(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\z') {
+            throw "The project must declare a stable X.Y.Z version (got '$projectVersion')."
           }
-          Write-Host "Releasing $tagVersion from tag $tag."
+          if ($env:GITHUB_EVENT_NAME -eq 'push' -and $env:GITHUB_REF_NAME -cne "v$projectVersion") {
+            throw "Tag '$env:GITHUB_REF_NAME' does not match pyproject.toml version '$projectVersion'."
+          }
+          Write-Host "Building $projectVersion from $env:GITHUB_REF_NAME."
           "version=$projectVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding ascii -Append
 
       - name: Run checks
@@ -71,6 +70,10 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $exe = Resolve-Path 'dist/windows/ShtrihPrintSync.exe'
+          $archive = uv run --locked --group build pyi-archive_viewer -l $exe.Path
+          if ($LASTEXITCODE -ne 0 -or !($archive | Where-Object { $_ -like '*tzdata*zoneinfo*Europe*Moscow*' })) {
+            throw 'The packaged application is missing the Europe/Moscow time-zone resource.'
+          }
           $env:QT_QPA_PLATFORM = 'offscreen'
           $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP ("shtrih-smoke-" + [guid]::NewGuid())
           $database = Join-Path $env:LOCALAPPDATA 'shtrih-print-sync/history.sqlite3'
@@ -135,6 +138,40 @@ jobs:
           }
           Write-Host "Installer ready: $($setup.FullName) ($($setup.Length) bytes, version $productVersion)."
 
+      - name: Test upgrade from installed 0.2.7
+        shell: pwsh
+        timeout-minutes: 10
+        env:
+          APP_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $download = @'
+          import asyncio
+          import os
+          from pathlib import Path
+          from shtrih_print_sync.update_package import download_update
+          from shtrih_print_sync.updates import Update
+
+          release = Update("0.2.7", "https://github.com/thegrayfoxxx/shtrih-print-sync/releases/tag/v0.2.7")
+          directory = Path(os.environ["RUNNER_TEMP"]) / "shtrih-baseline"
+          print(asyncio.run(download_update(release, directory)))
+          '@
+          $baseline = $download | uv run --locked python -
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $baseline -PathType Leaf)) {
+            throw 'Could not download and verify the baseline installer.'
+          }
+          & 'packaging\windows\test_upgrade.ps1' `
+            -Candidate 'dist\installer\ShtrihPrintSync-Setup.exe' `
+            -ExpectedVersion $env:APP_VERSION -Baseline $baseline
+
+      - name: Upload Windows upgrade logs on failure
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-upgrade-logs
+          path: ${{ runner.temp }}/shtrih-upgrade-logs/
+          if-no-files-found: ignore
+
       - name: Stage release assets and checksums
         shell: pwsh
         run: |
@@ -168,6 +205,7 @@ jobs:
 
   sign:
     name: Sign self-update manifest
+    if: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -214,6 +252,7 @@ jobs:
 
   publish:
     name: Publish GitHub release
+    if: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
     needs: sign
     runs-on: ubuntu-latest
     permissions:

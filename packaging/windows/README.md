@@ -82,15 +82,20 @@ uploaded unchanged as `ShtrihPrintSync.exe`.
 - `PrivilegesRequired=lowest`; no administrator rights, no elevation prompt.
 - `DefaultDirName={localappdata}\Programs\ShtrihPrintSync`.
 - Stable `AppId={{3A901018-B28A-4C92-B32E-A11CF8589181}`; do not change it.
-- `CloseApplications=no` and `RestartApplications=no`; a running app is never
-  force-closed or restarted.
+- `CloseApplications=no` and `RestartApplications=no`; setup never force-closes
+  the app. A self-update waits for the app to close and starts the new version
+  after installation.
 - No `[UninstallDelete]` entry for application data; uninstall removes only
   files installed into `{app}`.
 - No `LicenseFile` page; MIT text is installed as `LICENSE.txt`, not used as a
   blocking acceptance step.
-- No silent-install directives or unattended deployment flags.
+- Normal setup is interactive. The app uses `/SILENT` with `/SHTRIHUPDATE=1`
+  for self-update so the installation progress remains visible.
 - `SetupIconFile` points at `src\shtrih_print_sync\assets\icon.ico`; the
   shortcut `IconFilename`s point at the installed EXE, so the EXE resource and
   installer share one icon. Do not add the ICO to `[Files]`.
-- No signing configuration. Add a `SignTool` only when a real trusted code
-  signing certificate is available; do not assume one exists.
+- The EXE files are not Authenticode-signed. The release workflow signs the
+  self-update manifest after the Windows build and acceptance checks.
+
+See the [Windows upgrade acceptance checklist](../../docs/windows-upgrade-check.md)
+for the manual candidate workflow and the checks on installed builds.

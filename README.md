@@ -126,6 +126,10 @@ uv run --locked --group build pyinstaller --onefile --windowed --name ShtrihPrin
 Версия приложения задаётся в `pyproject.toml`. Стабильный тег должен иметь вид
 `vX.Y.Z` и совпадать с версией из `pyproject.toml`, например `v0.2.1`.
 
+До отправки тега можно запустить workflow **Release** вручную: он соберёт
+кандидата и проверит обновление установленной версии на Windows.
+См. [проверку обновления Windows](docs/windows-upgrade-check.md).
+
 Workflow выпуска запускается при отправке стабильного тега, проверяет его
 совпадение с версией из `pyproject.toml` и собирает два файла:
 
