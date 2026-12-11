@@ -1,6 +1,6 @@
 [project]
 name = "shtrih-print-sync"
-version = "0.2.7"
+version = "0.2.8"
 description = "Выгрузка весовых товаров из 1С через OData на весы ШТРИХ-ПРИНТ"
 readme = "README.md"
 license = "MIT"
@@ -15,6 +15,7 @@ dependencies = [
     "python-1c-odata>=0.6.0,<0.7",
     "shtrih-print-sdk>=1.0.0,<2",
     "truststore>=0.10,<1",
+    "tzdata>=2026.6",
 ]
 
 [project.scripts]

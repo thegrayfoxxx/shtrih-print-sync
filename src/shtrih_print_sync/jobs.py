@@ -4,6 +4,7 @@ import asyncio
 import os
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from typing import Literal
@@ -33,6 +34,7 @@ class Outcome:
     ok: bool
     message: str
     diagnostics: str = ""
+    partial: bool = False
 
 
 @dataclass(frozen=True)
@@ -87,8 +89,15 @@ async def preview_catalog(
     *,
     trace: Trace | None = None,
 ) -> CatalogResult:
+    cutoff = datetime.now(UTC)
     async with open_source(source, get_secret) as infobase:
-        return await read_catalog(infobase, profile, trace=trace)
+        return await read_catalog(
+            infobase,
+            profile,
+            trace=trace,
+            timezone=source.timezone,
+            cutoff=cutoff,
+        )
 
 
 async def list_products(
@@ -117,12 +126,17 @@ async def prepare_profiles(
     trace: Trace | None = None,
 ) -> dict[str, CatalogResult | str]:
     catalogs: dict[str, CatalogResult | str] = {}
+    cutoff = datetime.now(UTC)
     async with open_source(settings.source, get_secret) as infobase:
         for key in dict.fromkeys(keys):
             try:
                 with step(trace, "Чтение одного ассортимента"):
                     catalogs[key] = await read_catalog(
-                        infobase, settings.profiles[key], trace=trace
+                        infobase,
+                        settings.profiles[key],
+                        trace=trace,
+                        timezone=settings.source.timezone,
+                        cutoff=cutoff,
                     )
             except SOURCE_ERRORS as error:
                 catalogs[key] = describe_error(error)
@@ -182,6 +196,7 @@ def run_scales(
                 f"{scale.name}: {'проверка связи' if action == 'check' else 'выгрузка'}…"
             )
             title = "Проверка связи" if action == "check" else "Выгрузка на весы"
+            partial_result = False
             with Trace(title, directory, transport=scale.transport.value) as trace:
                 trace.note(
                     f"Порт весов: {scale.port}. Локальный порт: {scale.local_port or 'авто'}."
@@ -241,16 +256,27 @@ def run_scales(
                             )
                             trace.note(message)
                             if catalog.skipped:
+                                partial_result = True
                                 trace.note(
                                     f"Пропущено товаров: {len(catalog.skipped)}.",
                                     level="WARNING",
                                 )
                                 message += (
-                                    f" Пропущено товаров: {len(catalog.skipped)}."
+                                    f" Пропущено товаров: {len(catalog.skipped)}. "
+                                    "Ранее записанные данные этих товаров не изменились."
                                 )
                                 message += "\n\n" + "\n".join(catalog.skipped)
                 except (OSError, ValueError, ScaleError) as error:
                     ok, message = False, describe_error(error)
                 else:
                     ok = True
-            on_result(Outcome(key, scale.name, ok, message, trace.reference))
+            on_result(
+                Outcome(
+                    key,
+                    scale.name,
+                    ok,
+                    message,
+                    trace.reference,
+                    partial=ok and partial_result,
+                )
+            )

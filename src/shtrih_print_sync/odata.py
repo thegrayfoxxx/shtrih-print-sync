@@ -1,7 +1,7 @@
 """Чтение опубликованного ассортимента и цен из 1С."""
 
 from collections.abc import Mapping, Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from itertools import batched
 from uuid import UUID
 
@@ -15,7 +15,7 @@ from .catalog import (
     price_to_kopecks,
     validate_catalog,
 )
-from .config import Prices, Profile
+from .config import Prices, Profile, iana_timezone
 from .diagnostics import Trace, step
 
 type Row = Mapping[str, object]
@@ -187,20 +187,59 @@ async def read_unf_codes(
     return codes
 
 
-def price_period(value: object) -> datetime:
+def local_price_period(value: datetime, timezone: str, raw: str) -> datetime:
+    """Переводит локальную дату 1С в UTC, не угадывая часовой пояс машины."""
+    zone = iana_timezone(timezone)
+    first = value.replace(tzinfo=zone, fold=0)
+    second = value.replace(tzinfo=zone, fold=1)
+    if first.utcoffset() == second.utcoffset():
+        return first.astimezone(UTC)
+    if any(
+        candidate.astimezone(UTC).astimezone(zone).replace(tzinfo=None) != value
+        for candidate in (first, second)
+    ):
+        raise ValueError(
+            f"1С вернула несуществующую дату записи цены «{raw}» "
+            f"в часовом поясе «{timezone}» из-за перехода на летнее время. "
+            "Публикуйте даты с часовым поясом."
+        )
+    raise ValueError(
+        f"1С вернула неоднозначную дату записи цены «{raw}» "
+        f"в часовом поясе «{timezone}» из-за перехода на летнее время. "
+        "Публикуйте даты с часовым поясом."
+    )
+
+
+def price_period(value: object, *, timezone: str | None = None) -> datetime:
     if not isinstance(value, str):
         raise ValueError("1С не вернула дату записи цены.")
     try:
         period = datetime.fromisoformat(value)
     except ValueError:
         raise ValueError("1С вернула некорректную дату записи цены.") from None
-    if period.tzinfo is not None:
-        period = period.astimezone().replace(tzinfo=None)
-    return period
+    try:
+        if period.tzinfo is not None:
+            return period.astimezone(UTC)
+        if timezone is None:
+            raise ValueError(
+                f"1С вернула дату записи цены «{value}» без часового пояса. "
+                "Укажите «Часовой пояс 1С» в подключении ([source].timezone, "
+                "например Europe/Moscow) или публикуйте даты со смещением."
+            )
+        return local_price_period(period, timezone, value)
+    except OverflowError:
+        raise ValueError(
+            "Дата записи цены выходит за поддерживаемый диапазон."
+        ) from None
 
 
 async def read_prices(
-    infobase: Infobase, source: Prices, names: Mapping[str, object]
+    infobase: Infobase,
+    source: Prices,
+    names: Mapping[str, object],
+    *,
+    timezone: str | None = None,
+    cutoff: datetime | None = None,
 ) -> tuple[dict[str, object], set[str]]:
     fields = [source.product_key, source.value]
     unf = source.entity == UNF_PRICES and source.period is not None
@@ -223,7 +262,8 @@ async def read_prices(
     latest: dict[str, Row] = {}
     periods: dict[str, datetime] = {}
     ties: set[str] = set()
-    now = datetime.now()
+    if source.period and cutoff is None:
+        cutoff = datetime.now(UTC)
     for row in rows:
         key = row[source.product_key]
         if not isinstance(key, str):
@@ -240,8 +280,10 @@ async def read_prices(
                     "Для одного товара найдено несколько цен. Проверьте отбор цен."
                 )
         else:
-            period = price_period(row[source.period])
-            if period > now or (key in periods and period < periods[key]):
+            period = price_period(row[source.period], timezone=timezone)
+            if (cutoff is not None and period > cutoff) or (
+                key in periods and period < periods[key]
+            ):
                 continue
             if periods.get(key) == period:
                 ties.add(key)
@@ -311,7 +353,12 @@ async def read_catalog_products(infobase: Infobase, profile: Profile) -> list[Ro
 
 
 async def read_catalog(
-    infobase: Infobase, profile: Profile, *, trace: Trace | None = None
+    infobase: Infobase,
+    profile: Profile,
+    *,
+    trace: Trace | None = None,
+    timezone: str | None = None,
+    cutoff: datetime | None = None,
 ) -> CatalogResult:
     with step(trace, "Чтение номенклатуры"):
         rows = await read_catalog_products(infobase, profile)
@@ -330,6 +377,7 @@ async def read_catalog(
     else:
         entries = [("", row) for row in rows]
     codes: dict[str, tuple[int, int]] = {}
+    unassigned: list[str] = []
     if profile.sku_as_plu:
         with step(trace, "Чтение SKU"):
             codes = sku_codes(
@@ -350,6 +398,11 @@ async def read_catalog(
             raise ValueError(
                 "У выбранных товаров нет ПЛУ в правиле УНФ этого старого ассортимента."
             )
+        unassigned = [
+            f"«{row[profile.name]}»: нет назначения ПЛУ в правиле УНФ."
+            for key, row in entries
+            if key not in codes
+        ]
         entries = [(key, row) for key, row in entries if key in codes]
     prices: dict[str, object] = {}
     wrong_units: set[str] = set()
@@ -359,10 +412,14 @@ async def read_catalog(
                 infobase,
                 profile.prices,
                 {key: row[profile.name] for key, row in entries},
+                timezone=timezone,
+                cutoff=cutoff,
             )
 
     with step(trace, "Проверка ассортимента"):
         result = validate_products(profile, entries, codes, prices, wrong_units)
+        if unassigned:
+            result = CatalogResult(result.products, [*result.skipped, *unassigned])
     if trace:
         trace.note(f"Готово товаров: {len(result.products)}.")
         if result.skipped:

@@ -8,11 +8,15 @@ never start an installer.
 
 from __future__ import annotations
 
+import json
 import ntpath
 import os
 import subprocess
 import sys
 from pathlib import Path
+
+from .config import write_json
+from .updates import VERSION
 
 # Stable Inno Setup identity. Keep in sync with packaging/windows/ShtrihPrintSync.iss.
 APP_ID = "{3A901018-B28A-4C92-B32E-A11CF8589181}"
@@ -21,6 +25,41 @@ UNINSTALL_KEY = rf"Software\Microsoft\Windows\CurrentVersion\Uninstall\{APP_ID}_
 INSTALL_LOCATION_VALUE = "InstallLocation"
 APP_PATH_VALUE = "Inno Setup: App Path"
 UPDATE_SWITCH = "/SHTRIHUPDATE=1"
+HANDOFF_FILE = "update-handoff.json"
+
+
+def save_update_handoff(directory: Path, previous: str, target: str) -> None:
+    """Запомнить последнюю попытку до закрытия старой версии."""
+    try:
+        write_json(directory / HANDOFF_FILE, {"previous": previous, "target": target})
+    except OSError:
+        pass
+
+
+def check_update_handoff(directory: Path, current: str) -> tuple[str | None, str]:
+    path = directory / HANDOFF_FILE
+    try:
+        attempt = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None, ""
+    if not isinstance(attempt, dict):
+        return None, ""
+    previous, target = attempt.get("previous"), attempt.get("target")
+    if not isinstance(target, str) or VERSION.fullmatch(target) is None:
+        return None, ""
+    if previous == current and target != current:
+        return target, (
+            f"Установка версии {target} не завершилась. "
+            r"Журнал установщика: %TEMP%\Setup Log*.txt."
+        )
+    try:
+        path.unlink()
+    except OSError:
+        pass
+    return (
+        None,
+        f"Обновление до версии {target} завершено." if target == current else "",
+    )
 
 
 def installer_target() -> Path | None:

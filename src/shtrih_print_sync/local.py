@@ -8,6 +8,7 @@ import sqlite3
 from collections.abc import Mapping
 from contextlib import closing
 from datetime import UTC, datetime
+from enum import IntEnum
 from pathlib import Path
 
 from keyring.backends.Windows import WinVaultKeyring
@@ -110,7 +111,20 @@ class LocalSettings:
         )
 
 
+class HistoryStatus(IntEnum):
+    ERROR = 0
+    SUCCESS = 1
+    PARTIAL = 2
+
+
 class History:
+    @classmethod
+    def try_open(cls, path: Path) -> "History | None":
+        try:
+            return cls(path)
+        except sqlite3.Error:
+            return None
+
     def __init__(self, path: Path) -> None:
         self.path = path
         with closing(sqlite3.connect(path)) as database, database:
@@ -132,9 +146,25 @@ class History:
                 database.execute(
                     "ALTER TABLE results ADD COLUMN diagnostics TEXT NOT NULL DEFAULT ''"
                 )
+            # Старые версии записывали пропуски только в текст результата.
+            database.execute(
+                """
+                UPDATE results SET ok = ?
+                WHERE ok = ? AND (
+                    (action = 'sync'
+                     AND message LIKE 'Подтверждено %, записано % режим). Пропущено товаров: %')
+                    OR (action = 'prepare'
+                        AND instr(message, char(10) || char(10) || 'Пропущено товаров: ') > 0)
+                )
+                """,
+                (HistoryStatus.PARTIAL, HistoryStatus.SUCCESS),
+            )
 
     def record(self, action: HistoryAction, outcome: Outcome, target: str) -> None:
         completed_at = datetime.now(UTC).isoformat(timespec="seconds")
+        status = HistoryStatus.ERROR
+        if outcome.ok:
+            status = HistoryStatus.PARTIAL if outcome.partial else HistoryStatus.SUCCESS
         with closing(sqlite3.connect(self.path)) as database, database:
             database.execute(
                 "INSERT INTO results (completed_at, target, name, action, ok, message, diagnostics) "
@@ -144,7 +174,7 @@ class History:
                     target,
                     outcome.name,
                     action,
-                    int(outcome.ok),
+                    status,
                     outcome.message,
                     outcome.diagnostics,
                 ),

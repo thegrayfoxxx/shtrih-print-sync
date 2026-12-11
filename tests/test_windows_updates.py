@@ -14,6 +14,19 @@ EXECUTABLE = INSTALL_DIR + r"\ShtrihPrintSync.exe"
 INSTALLER = r"C:\Users\Ana\AppData\Local\Temp\ShtrihPrintSync-Setup.exe"
 
 
+def test_handoff_failure_persists_until_version_changes(tmp_path: Path) -> None:
+    windows_updates.save_update_handoff(tmp_path, "0.2.7", "0.2.8")
+    for _ in range(2):
+        failed, note = windows_updates.check_update_handoff(tmp_path, "0.2.7")
+        assert failed == "0.2.8"
+        assert "Установка версии 0.2.8 не завершилась" in note
+    assert windows_updates.check_update_handoff(tmp_path, "0.2.8") == (
+        None,
+        "Обновление до версии 0.2.8 завершено.",
+    )
+    assert windows_updates.check_update_handoff(tmp_path, "0.2.8") == (None, "")
+
+
 @pytest.fixture
 def installed(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(windows_updates, "_is_frozen_windows", lambda: True)

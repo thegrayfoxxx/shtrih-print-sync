@@ -31,11 +31,14 @@ from .updates import (
     UpdateCheckError,
     describe_update_tls_error,
     update_connector,
+    version_parts,
 )
 
 RELEASE_DOWNLOAD_URL = f"https://github.com/{REPOSITORY}/releases/download"
 MANIFEST_NAME = "update-manifest.json"
 SIGNATURE_NAME = "update-manifest.sig"
+PACKAGE_NAME_PREFIX = "ShtrihPrintSync-Setup-"
+PACKAGE_NAME_SUFFIX = ".exe"
 
 GITHUB_HOST = "github.com"
 RELEASE_ASSET_HOSTS = frozenset(
@@ -55,9 +58,12 @@ MAX_REDIRECTS = 4
 SHA256 = re.compile(r"[0-9a-f]{64}")
 REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 
+_FILE_CHUNK_SIZE = 64 * 1024
 _PROGRESS_INTERVAL = 0.1
 
 _SAFE_DOWNLOAD_ERROR = "Не удалось скачать обновление с GitHub."
+_MISSING_PACKAGE_ERROR = "Скачанный установщик обновления не найден."
+_INVALID_PACKAGE_ERROR = "Скачанный установщик обновления повреждён."
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,8 +217,94 @@ def _parse_manifest(manifest: bytes, expected_version: str) -> tuple[str, int]:
     return digest, size
 
 
+async def _fetch_signed_manifest(
+    session: ClientSession,
+    version: str,
+    *,
+    on_progress: Callable[[UpdateProgress], None] | None = None,
+) -> tuple[str, int]:
+    """Загрузить свежий манифест и вернуть проверенные SHA-256 и размер."""
+    manifest_url = _release_asset_url(version, MANIFEST_NAME)
+    signature_url = _release_asset_url(version, SIGNATURE_NAME)
+    _report_progress(on_progress, "Скачиваем манифест обновления…")
+    manifest = await _download_bytes(
+        session,
+        manifest_url,
+        MAX_MANIFEST_BYTES,
+        too_large="Манифест обновления слишком большой.",
+    )
+    _report_progress(on_progress, "Скачиваем подпись обновления…")
+    signature = await _download_bytes(
+        session,
+        signature_url,
+        MAX_SIGNATURE_BYTES,
+        too_large="Подпись обновления повреждена.",
+    )
+    _report_progress(on_progress, "Проверяем подпись обновления…")
+    _verify_manifest_signature(manifest, signature)
+    return _parse_manifest(manifest, version)
+
+
 def _package_path(data_directory: Path, version: str) -> Path:
-    return Path(data_directory) / "updates" / f"ShtrihPrintSync-Setup-{version}.exe"
+    name = f"{PACKAGE_NAME_PREFIX}{version}{PACKAGE_NAME_SUFFIX}"
+    return Path(data_directory) / "updates" / name
+
+
+def _package_version(filename: str) -> str | None:
+    if not filename.startswith(PACKAGE_NAME_PREFIX) or not filename.endswith(
+        PACKAGE_NAME_SUFFIX
+    ):
+        return None
+    version = filename[len(PACKAGE_NAME_PREFIX) : -len(PACKAGE_NAME_SUFFIX)]
+    return version if VERSION.fullmatch(version) is not None else None
+
+
+def _package_matches(path: Path, *, expected_size: int, expected_sha256: str) -> bool:
+    """Проверить локальный файл потоковым чтением, не изменяя его."""
+    digest = hashlib.sha256()
+    received = 0
+    try:
+        if not path.is_file():
+            return False
+        with path.open("rb") as file:
+            while chunk := file.read(_FILE_CHUNK_SIZE):
+                received += len(chunk)
+                if received > expected_size:
+                    return False
+                digest.update(chunk)
+    except OSError:
+        return False
+    return received == expected_size and digest.hexdigest() == expected_sha256
+
+
+def cleanup_old_installers(data_directory: Path, installed_version: str) -> None:
+    """Удалить только кэшированные установщики версий старше текущей.
+
+    Вызывается при запуске и работает по принципу best-effort: отсутствие
+    каталога, неверная версия или ошибки отдельных файлов не являются
+    ошибкой. Имена, не совпадающие ровно с кэшированным установщиком
+    ``ShtrihPrintSync-Setup-X.Y.Z.exe``, не затрагиваются.
+    """
+    try:
+        installed = version_parts(installed_version)
+    except (TypeError, ValueError):
+        return
+    directory = Path(data_directory) / "updates"
+    try:
+        if directory.is_symlink():
+            return
+        entries = list(directory.iterdir())
+    except (OSError, TypeError, ValueError):
+        return
+    for entry in entries:
+        version = _package_version(entry.name)
+        if version is None or version_parts(version) >= installed:
+            continue
+        try:
+            if entry.is_file():
+                entry.unlink()
+        except OSError:
+            pass
 
 
 def _release_asset_url(version: str, name: str) -> str:
@@ -294,6 +386,21 @@ async def _download_package(
         raise
 
 
+def _update_version(update: Update) -> str:
+    if not isinstance(update, Update) or VERSION.fullmatch(update.version) is None:
+        raise UpdateCheckError("Некорректные данные обновления.")
+    return update.version
+
+
+def _new_session() -> ClientSession:
+    return ClientSession(
+        timeout=ClientTimeout(total=None, connect=15, sock_read=60),
+        auto_decompress=False,
+        trust_env=False,
+        connector=update_connector(),
+    )
+
+
 async def download_update(
     update: Update,
     data_directory: Path,
@@ -303,52 +410,34 @@ async def download_update(
     """Скачивает проверенный установщик стабильного выпуска.
 
     Возвращает путь к одному кэшированному файлу для версии в
-    ``data_directory/updates``. Подпись манифеста, версия, размер и SHA-256
-    проверяются до атомарной замены целевого файла.
+    ``data_directory/updates``. Свежая подпись манифеста, версия, размер и
+    SHA-256 проверяются как для скачанного файла, так и для кэша. Неверный
+    кэш заменяется атомарно после успешного повторного скачивания.
 
     Необязательный ``on_progress`` вызывается с ``UpdateProgress`` на каждом
     этапе. При потоковой загрузке установщика ``received``/``total`` берутся
     из подписанного размера; уведомления ограничены по частоте.
     """
-    if not isinstance(update, Update) or VERSION.fullmatch(update.version) is None:
-        raise UpdateCheckError("Некорректные данные обновления.")
-    version = update.version
+    version = _update_version(update)
     destination = _package_path(data_directory, version)
     try:
-        if destination.is_file() and destination.stat().st_size > 0:
-            _report_progress(on_progress, "Используем уже скачанный установщик.")
-            return destination
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        manifest_url = _release_asset_url(version, MANIFEST_NAME)
-        signature_url = _release_asset_url(version, SIGNATURE_NAME)
-        package_url = _release_asset_url(version, INSTALLER_NAME)
-        timeout = ClientTimeout(total=None, connect=15, sock_read=60)
-        async with ClientSession(
-            timeout=timeout,
-            auto_decompress=False,
-            trust_env=False,
-            connector=update_connector(),
-        ) as session:
-            _report_progress(on_progress, "Скачиваем манифест обновления…")
-            manifest = await _download_bytes(
+        async with _new_session() as session:
+            expected_sha256, expected_size = await _fetch_signed_manifest(
                 session,
-                manifest_url,
-                MAX_MANIFEST_BYTES,
-                too_large="Манифест обновления слишком большой.",
+                version,
+                on_progress=on_progress,
             )
-            _report_progress(on_progress, "Скачиваем подпись обновления…")
-            signature = await _download_bytes(
-                session,
-                signature_url,
-                MAX_SIGNATURE_BYTES,
-                too_large="Подпись обновления повреждена.",
-            )
-            _report_progress(on_progress, "Проверяем подпись обновления…")
-            _verify_manifest_signature(manifest, signature)
-            expected_sha256, expected_size = _parse_manifest(manifest, version)
+            if _package_matches(
+                destination,
+                expected_size=expected_size,
+                expected_sha256=expected_sha256,
+            ):
+                _report_progress(on_progress, "Используем уже скачанный установщик.")
+                return destination
+            destination.parent.mkdir(parents=True, exist_ok=True)
             await _download_package(
                 session,
-                package_url,
+                _release_asset_url(version, INSTALLER_NAME),
                 destination,
                 expected_size=expected_size,
                 expected_sha256=expected_sha256,
@@ -360,4 +449,36 @@ async def download_update(
         raise UpdateCheckError(describe_update_tls_error(error)) from None
     except (ClientError, TimeoutError, OSError, ValueError):
         raise UpdateCheckError(_SAFE_DOWNLOAD_ERROR) from None
+    return destination
+
+
+async def verify_downloaded_update(update: Update, data_directory: Path) -> Path:
+    """Проверить уже скачанный установщик по свежему подписанному манифесту.
+
+    Возвращает путь к проверенному файлу в ``data_directory/updates``.
+    Отсутствующий файл, несовпадение размера или SHA-256 отклоняются через
+    ``UpdateCheckError``. Установщик не запускается.
+    """
+    version = _update_version(update)
+    destination = _package_path(data_directory, version)
+    try:
+        if not destination.is_file():
+            raise UpdateCheckError(_MISSING_PACKAGE_ERROR)
+        async with _new_session() as session:
+            expected_sha256, expected_size = await _fetch_signed_manifest(
+                session,
+                version,
+            )
+    except UpdateCheckError:
+        raise
+    except ClientSSLError as error:
+        raise UpdateCheckError(describe_update_tls_error(error)) from None
+    except (ClientError, TimeoutError, OSError, ValueError):
+        raise UpdateCheckError(_SAFE_DOWNLOAD_ERROR) from None
+    if not _package_matches(
+        destination,
+        expected_size=expected_size,
+        expected_sha256=expected_sha256,
+    ):
+        raise UpdateCheckError(_INVALID_PACKAGE_ERROR)
     return destination

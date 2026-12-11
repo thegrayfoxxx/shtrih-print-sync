@@ -1,5 +1,8 @@
 import asyncio
 import json
+import os
+import time
+from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 from urllib.parse import parse_qs, urlsplit
@@ -8,9 +11,35 @@ from uuid import UUID
 import pytest
 from python_1c_odata import Infobase
 
-from shtrih_print_sync import odata
-from shtrih_print_sync.config import load_profile
+from shtrih_print_sync import jobs, odata
+from shtrih_print_sync.catalog import CatalogResult
+from shtrih_print_sync.config import (
+    Prices,
+    Settings,
+    Source,
+    load_profile,
+    load_source,
+)
 from shtrih_print_sync.odata import read_catalog
+
+
+@pytest.fixture
+def local_timezone(monkeypatch):
+    original = os.environ.get("TZ")
+
+    def apply(name: str) -> None:
+        monkeypatch.setenv("TZ", name)
+        if hasattr(time, "tzset"):
+            time.tzset()
+
+    yield apply
+    if hasattr(time, "tzset"):
+        if original is None:
+            monkeypatch.delenv("TZ", raising=False)
+        else:
+            monkeypatch.setenv("TZ", original)
+        time.tzset()
+
 
 METADATA = """\
 <Schema>
@@ -120,11 +149,14 @@ def test_unf_rule_loads_assigned_plu_sku_and_latest_price(monkeypatch, price_iss
         "ЕдиницаИзмерения": kilo,
         "ЕдиницаИзмерения_Type": f"StandardODATA.{odata.UNIT_CATALOG}",
     }
-    older = dict(base_price, Period="2020-01-01T00:00:00", Цена=80)
-    latest = dict(base_price, Period="2021-01-01T00:00:00", Цена=110)
-    future = dict(base_price, Period="2999-01-01T00:00:00", Цена=140)
+    older = dict(base_price, Period="2020-01-01T00:00:00+03:00", Цена=80)
+    latest = dict(base_price, Period="2021-01-01T00:00:00+03:00", Цена=110)
+    future = dict(base_price, Period="2999-01-01T00:00:00+03:00", Цена=140)
     variant = dict(
-        base_price, Характеристика_Key=other_unit, Period="2022-01-01T00:00:00", Цена=12
+        base_price,
+        Характеристика_Key=other_unit,
+        Period="2022-01-01T00:00:00+03:00",
+        Цена=12,
     )
     name = "Я" * 60 if price_issue == "long_name" else "Яблоки"
     skip = bool(price_issue and price_issue.startswith("skip_"))
@@ -224,7 +256,7 @@ def test_unf_rule_loads_assigned_plu_sku_and_latest_price(monkeypatch, price_iss
         label = "Я" * 53 + "..." if price_issue == "long_name" else name
         result = asyncio.run(read_catalog(infobase, profile))
         assert result.products == [odata.Product(7, 501, label, 11000)]
-        assert result.skipped == []
+        assert result.skipped == ["«Груши»: нет назначения ПЛУ в правиле УНФ."]
 
 
 @pytest.mark.parametrize("base_sku_count", [0, 1, 2])
@@ -310,3 +342,233 @@ def test_saved_product_selection_is_applied_before_validation(monkeypatch, found
     else:
         with pytest.raises(ValueError, match="Не найдены выбранные товары"):
             asyncio.run(read_catalog(infobase, profile))
+
+
+def read_latest_price(
+    monkeypatch,
+    periods: list[tuple[str, object]],
+    *,
+    cutoff: datetime,
+    timezone: str | None = "Europe/Moscow",
+):
+    rows = [
+        {"Номенклатура_Key": "product", "Цена": price, "Period": period}
+        for period, price in periods
+    ]
+
+    async def read_rows(infobase, entity, fields, odata_filter):
+        return rows
+
+    monkeypatch.setattr(odata, "read_rows", read_rows)
+    source = Prices("Prices", "Номенклатура_Key", "Цена", None, "Period")
+    prices, wrong_units = asyncio.run(
+        odata.read_prices(
+            Infobase("http://127.0.0.1", "test", "u", "p"),
+            source,
+            {"product": "Яблоки"},
+            timezone=timezone,
+            cutoff=cutoff,
+        )
+    )
+    assert wrong_units == set()
+    return prices.get("product")
+
+
+def test_naive_price_without_source_timezone_has_actionable_error(monkeypatch) -> None:
+    cutoff = datetime(2024, 1, 1, 12, 0, tzinfo=UTC)
+    with pytest.raises(ValueError, match=r"\[source\]\.timezone.*Europe/Moscow"):
+        read_latest_price(
+            monkeypatch,
+            [("2024-01-01T14:00:00", 100)],
+            cutoff=cutoff,
+            timezone=None,
+        )
+
+
+def test_offset_aware_price_is_normalized_to_utc_without_source_timezone(
+    monkeypatch,
+) -> None:
+    assert odata.price_period("2024-01-01T15:00:00+03:00") == datetime(
+        2024, 1, 1, 12, 0, tzinfo=UTC
+    )
+    assert odata.price_period("2024-01-01T12:00:00Z") == datetime(
+        2024, 1, 1, 12, 0, tzinfo=UTC
+    )
+    cutoff = datetime(2024, 1, 1, 12, 0, tzinfo=UTC)
+    assert (
+        read_latest_price(
+            monkeypatch,
+            [("2024-01-01T15:00:00+03:00", 100)],
+            cutoff=cutoff,
+            timezone=None,
+        )
+        == 100
+    )
+
+
+@pytest.mark.parametrize(
+    ("local_tz", "expected"),
+    [
+        ("UTC", 100),
+        ("Pacific/Kiritimati", 100),
+        ("America/Los_Angeles", 100),
+    ],
+)
+def test_price_cutoff_ignores_machine_timezone(
+    monkeypatch, local_timezone, local_tz: str, expected: int
+) -> None:
+    local_timezone(local_tz)
+    cutoff = datetime(2024, 1, 1, 12, 0, tzinfo=UTC)
+    assert (
+        read_latest_price(
+            monkeypatch,
+            [
+                ("2024-01-01T14:00:00", 100),
+                ("2024-01-01T15:30:00", 200),
+            ],
+            cutoff=cutoff,
+        )
+        == expected
+    )
+
+
+def test_price_in_future_is_ignored(monkeypatch) -> None:
+    cutoff = datetime(2024, 1, 1, 12, 0, tzinfo=UTC)
+    assert (
+        read_latest_price(
+            monkeypatch,
+            [
+                ("2024-01-01T14:00:00+03:00", 100),
+                ("2024-01-01T15:30:00+03:00", 200),
+            ],
+            cutoff=cutoff,
+        )
+        == 100
+    )
+    assert (
+        read_latest_price(
+            monkeypatch,
+            [("2024-01-01T15:30:00+03:00", 200)],
+            cutoff=cutoff,
+        )
+        is None
+    )
+
+
+def test_price_at_cutoff_is_used_and_same_time_is_a_tie(monkeypatch) -> None:
+    cutoff = datetime(2024, 1, 1, 12, 0, tzinfo=UTC)
+    assert (
+        read_latest_price(
+            monkeypatch,
+            [("2024-01-01T15:00:00+03:00", 150)],
+            cutoff=cutoff,
+        )
+        == 150
+    )
+    with pytest.raises(ValueError, match="несколько цен"):
+        read_latest_price(
+            monkeypatch,
+            [
+                ("2024-01-01T15:00:00+03:00", 150),
+                ("2024-01-01T12:00:00Z", 160),
+            ],
+            cutoff=cutoff,
+        )
+
+
+@pytest.mark.parametrize(
+    ("period", "error"),
+    [
+        ("2021-03-14T02:30:00", "несуществующую"),
+        ("2021-11-07T01:30:00", "неоднозначную"),
+    ],
+)
+def test_naive_price_rejects_dst_gap_and_ambiguity(
+    monkeypatch, period: str, error: str
+) -> None:
+    cutoff = datetime(2024, 1, 1, 12, 0, tzinfo=UTC)
+    with pytest.raises(ValueError, match=error):
+        read_latest_price(
+            monkeypatch,
+            [(period, 100)],
+            cutoff=cutoff,
+            timezone="America/New_York",
+        )
+
+
+def test_source_timezone_is_optional_validated_and_exposed() -> None:
+    table = {
+        "url": "https://example.com/base",
+        "username_env": "SHTRIH_ODATA_USER",
+        "password_env": "SHTRIH_ODATA_PASSWORD",
+    }
+    assert load_source(table).timezone is None
+    assert (
+        load_source({**table, "timezone": " Europe/Moscow "}).timezone
+        == "Europe/Moscow"
+    )
+    with pytest.raises(ValueError, match="source.timezone"):
+        load_source({**table, "timezone": "Nowhere/Unknown"})
+
+
+def test_prepare_profiles_uses_one_cutoff_for_all_profiles(monkeypatch) -> None:
+    class FakeInfobase:
+        async def __aenter__(self):
+            return object()
+
+        async def __aexit__(self, *args):
+            return False
+
+    monkeypatch.setattr(jobs, "open_source", lambda source, get_secret: FakeInfobase())
+    seen: list[tuple[str | None, datetime | None]] = []
+
+    async def read_catalog(
+        infobase, profile, *, trace=None, timezone=None, cutoff=None
+    ):
+        seen.append((timezone, cutoff))
+        return CatalogResult([], [])
+
+    monkeypatch.setattr(jobs, "read_catalog", read_catalog)
+
+    real_datetime = datetime
+
+    class FakeDateTime(real_datetime):
+        calls = 0
+
+        @classmethod
+        def now(cls, tz=None):
+            cls.calls += 1
+            return real_datetime(2024, 1, 1, 0, 0, cls.calls, tzinfo=tz)
+
+    monkeypatch.setattr(jobs, "datetime", FakeDateTime)
+
+    profile = load_profile(
+        {
+            "entity": "Catalog_Goods",
+            "filter": "DeletionMark eq false",
+            "plu": "PLU",
+            "code": "Code",
+            "name": "Description",
+            "price": "Price",
+        }
+    )
+    settings = Settings(
+        Source(
+            "https://example.com",
+            "base",
+            "SHTRIH_ODATA_USER",
+            "SHTRIH_ODATA_PASSWORD",
+            "Europe/Moscow",
+        ),
+        {"a": profile, "b": profile},
+        {},
+    )
+    catalogs = asyncio.run(
+        jobs.prepare_profiles(settings, ["a", "b"], lambda name: "secret")
+    )
+
+    assert set(catalogs) == {"a", "b"}
+    assert len(seen) == 2
+    assert {timezone for timezone, _ in seen} == {"Europe/Moscow"}
+    assert len({cutoff for _, cutoff in seen}) == 1
+    assert FakeDateTime.calls == 1

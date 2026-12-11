@@ -52,7 +52,8 @@ DrvLP.
 
 Подробнее: [руководство кассира](docs/cashier.md) ·
 [подключение 1С и первая этикетка](docs/admin-fresh-pilot.md) ·
-[диагностика и технический запуск](docs/diagnostics.md).
+[диагностика и технический запуск](docs/diagnostics.md) ·
+[план развития](docs/roadmap.md).
 
 Логин и пароли подключений хранятся в диспетчере учётных данных Windows.
 Настройки и журнал сохраняются в локальных данных пользователя.
@@ -112,7 +113,7 @@ GitHub. Если фоновая проверка включена, програ�
 uv sync --locked
 uv run --locked python -m shtrih_print_sync
 $icon = (Resolve-Path 'src/shtrih_print_sync/assets/icon.ico').Path
-uv run --locked --group build pyinstaller --onefile --windowed --name ShtrihPrintSync --icon $icon --copy-metadata shtrih-print-sync --collect-data shtrih_print_sync --collect-data shtrih_print_sdk --specpath build --distpath dist/windows src/shtrih_print_sync/__main__.py
+uv run --locked --group build pyinstaller --onefile --windowed --name ShtrihPrintSync --icon $icon --copy-metadata shtrih-print-sync --collect-data shtrih_print_sync --collect-data shtrih_print_sdk --collect-all tzdata --specpath build --distpath dist/windows src/shtrih_print_sync/__main__.py
 ```
 
 Готовый файл: `dist/windows/ShtrihPrintSync.exe`. Параметр

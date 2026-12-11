@@ -3,6 +3,8 @@
 url = "https://example.com/base"
 username_env = "SHTRIH_ODATA_USER"
 password_env = "SHTRIH_ODATA_PASSWORD"
+# Обязательно, если даты действия цен приходят без смещения.
+# timezone = "Europe/Moscow" # укажите часовой пояс публикации 1С
 
 [profiles.retail]
 entity = "Catalog_Товары"

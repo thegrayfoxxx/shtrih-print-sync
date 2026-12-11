@@ -83,7 +83,7 @@ def fill_product_table(table: QTableWidget, products: list[Product]) -> None:
         values = (
             str(product.plu),
             str(product.code),
-            f"{rubles}.{kopecks:02d} ₽",
+            f"{rubles},{kopecks:02d} ₽",
             product.name,
         )
         for column, value in enumerate(values):
@@ -175,6 +175,7 @@ class ProfileWizard(QWidget):
         self._selected_products: set[str] = set()
         self._products_loaded = False
         self.reviewed: DraftProfile | None = None
+        self._initial_inputs: tuple[object, ...] = ()
         stages = QVBoxLayout(self)
         stages.setContentsMargins(0, 0, 0, 0)
         self.mapping = QWidget()
@@ -357,6 +358,11 @@ class ProfileWizard(QWidget):
         heading = QLabel("Сверьте ПЛУ, код для этикетки и цену за кг")
         heading.setWordWrap(True)
         results.addWidget(heading)
+        self.review_sources = QLabel()
+        self.review_sources.setTextFormat(Qt.TextFormat.PlainText)
+        self.review_sources.setWordWrap(True)
+        self.review_sources.setObjectName("subtitle")
+        results.addWidget(self.review_sources)
         self.preview = CatalogPreview()
         self.summary = self.preview.summary
         self.table = self.preview.table
@@ -416,6 +422,40 @@ class ProfileWizard(QWidget):
 
     def _specific(self) -> bool:
         return self.assortment_mode.currentData() == "specific"
+
+    def _draft_inputs(self) -> tuple[object, ...]:
+        fields = (
+            self.profile_name,
+            self.exchange_rule,
+            self.custom_goods,
+            self.custom_prices,
+        )
+        options = (
+            self.catalog,
+            self.assortment_mode,
+            self.price_mode,
+            self.register,
+            self.inline_price,
+            self.price_kind,
+            *self.goods.values(),
+            *self.external.values(),
+        )
+        switches = (
+            self.use_sku,
+            self.latest_price,
+            self.shorten_names,
+            self.skip_without_kg_price,
+        )
+        return (
+            *(field.text() for field in fields),
+            *(option.currentIndex() for option in options),
+            *(switch.isChecked() for switch in switches),
+            frozenset(self._selected_products),
+        )
+
+    @property
+    def has_changes(self) -> bool:
+        return self._draft_inputs() != self._initial_inputs
 
     def begin(
         self,
@@ -490,6 +530,7 @@ class ProfileWizard(QWidget):
             self.advanced_button.setChecked(True)
         if self._selected_products:
             QTimer.singleShot(0, lambda: self.products_requested.emit())
+        self._initial_inputs = self._draft_inputs()
 
     def _apply_existing(self) -> None:
         existing = self._existing
@@ -902,6 +943,21 @@ class ProfileWizard(QWidget):
     def show_review(self, draft: DraftProfile, catalog: CatalogResult) -> None:
         self.reviewed = draft
         self.agreed.setChecked(False)
+        profile = draft[1]
+        if profile.get("code_source") == "unf_sku":
+            codes = "ПЛУ и код этикетки: SKU УНФ"
+        elif profile.get("exchange_rule"):
+            codes = "ПЛУ: правило обмена УНФ · Код этикетки: SKU УНФ"
+        else:
+            codes = f"ПЛУ: {profile.get('plu')} · Код этикетки: {profile.get('code')}"
+        prices = profile.get("prices")
+        if isinstance(prices, dict):
+            price = f"{prices.get('entity')} → {prices.get('value')}"
+            if selected(self.price_kind):
+                price += f" ({self.price_kind.currentText()})"
+        else:
+            price = f"поле товара {profile.get('price')}"
+        self.review_sources.setText(f"{codes}\nЦена за кг: {price}")
         self.preview.show_catalog(catalog)
         self.mapping.hide()
         self.next.hide()

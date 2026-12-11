@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 import pytest
 from PySide6.QtCore import Qt, QUrl
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 from shtrih_print_sync.catalog import CatalogResult, Product
 from shtrih_print_sync.config import ScaleTransport, Settings, parse_settings
@@ -24,7 +24,7 @@ from shtrih_print_sync.gui import (
     initialize_style,
 )
 from shtrih_print_sync.jobs import Action, Outcome, ScaleProgress, SecretReader
-from shtrih_print_sync.local import History, LocalSettings, write_json
+from shtrih_print_sync.local import History, HistoryStatus, LocalSettings, write_json
 from shtrih_print_sync.update_package import UpdateProgress
 from shtrih_print_sync.updates import (
     LATEST_RELEASE_URL,
@@ -162,8 +162,9 @@ def test_retry_selects_only_failed_scales(
         wait_for(lambda: app.job is None)
         assert runs == []
         assert app.upload_button.text() == "Подтвердить частичную выгрузку"
-        assert app.write_summary.isVisible()
-        summary = app.write_summary.toPlainText()
+        assert app.summary_label.isVisible()
+        assert app.summary_button.isVisible()
+        summary = app.write_summary
         assert "К записи: 2 из 2" in summary
         assert "front, back" in summary
         assert summary.count("Товаров на каждых весах: 1, пропущено: 1.") == 1
@@ -171,12 +172,12 @@ def test_retry_selects_only_failed_scales(
         assert back is not None
         back.setCheckState(Qt.CheckState.Unchecked)
         assert app.upload_button.text() == "Выгрузить на выбранные весы"
-        assert app.write_summary.isHidden()
+        assert not app.write_summary
         app.upload_button.click()
         wait_for(lambda: app.job is None)
         assert preparations[-1] == ["front"]
         app.cancel_upload_button.click()
-        assert app.write_summary.isHidden()
+        assert not app.write_summary
         assert runs == []
         back.setCheckState(Qt.CheckState.Checked)
         catalog.skipped.clear()
@@ -184,7 +185,7 @@ def test_retry_selects_only_failed_scales(
         wait_for(lambda: "front (1 из 2): Сверка записей…" in app.status.text())
         assert set(preparations[-1]) == {"front", "back"}
         assert not app.upload_button.isEnabled()
-        assert app.write_summary.isHidden()
+        assert not app.write_summary
         front_result = app.scales.item(app.rows["front"], 3)
         back_result = app.scales.item(app.rows["back"], 3)
         assert front_result is not None and front_result.text() == "Сверка записей…"
@@ -195,14 +196,14 @@ def test_retry_selects_only_failed_scales(
         assert len(runs) == 1 and set(runs[0]) == {"front", "back"}
         assert app.retry_button.isEnabled()
         assert app.retry_button.text() == "Повторить выгрузку (1)"
-        retry_summary = app.write_summary.toPlainText()
+        retry_summary = app.write_summary
         assert "К повторной записи: весы с ошибками (1)" in retry_summary
         assert "back" in retry_summary and "front" not in retry_summary
         failed = app.scales.item(app.rows["back"], 3)
         assert failed is not None and failed.text() == "Ошибка · Тест"
         back.setCheckState(Qt.CheckState.Unchecked)
         assert not app.retry_button.isEnabled()
-        assert app.write_summary.isHidden()
+        assert not app.write_summary
         back.setCheckState(Qt.CheckState.Checked)
         app.retry_button.click()
         wait_for(lambda: app.job is None)
@@ -360,17 +361,27 @@ def test_write_summary_separates_assortments_and_excludes_failed_scales(
     page.update_buttons()
 
     assert page.upload_keys() == ["retail", "bakery"]
-    assert page.write_summary.toPlainText().splitlines() == [
+    assert page.write_summary.splitlines() == [
         "К записи: 2 из 3 отмеченных весов.",
         "«Прилавок» — Весы 1111. Товаров на каждых весах: 1, пропущено: 1.",
+        "  • Без цены",
         "«Пекарня» — Весы 1112. Товаров на каждых весах: 2, пропущено: 0.",
         "Не получат данные: Весы 1113. Подготовка не удалась.",
+        "Ранее записанные данные пропущенных товаров останутся на весах.",
     ]
 
     def exchange(settings, keys, action, get_secret, on_progress, on_result, **kwargs):
         assert keys == ["retail", "bakery"]
         for key in keys:
-            on_result(Outcome(key, settings.scales[key].name, True, "Тест"))
+            on_result(
+                Outcome(
+                    key,
+                    settings.scales[key].name,
+                    True,
+                    "Тест",
+                    partial=key == "retail",
+                )
+            )
 
     monkeypatch.setattr("shtrih_print_sync.gui.run_scales", exchange)
     try:
@@ -378,10 +389,85 @@ def test_write_summary_separates_assortments_and_excludes_failed_scales(
         wait_for(lambda: page.job is None)
         assert (
             page.status.text()
-            == "Выгрузка: успешно на 2 из 2 устройств. Не подготовлено: 1."
+            == "Выгрузка: полностью — 1, частично — 1, ошибок — 0. Не подготовлено: 1."
         )
+        partial = page.scales.item(page.rows["retail"], 3)
+        assert partial is not None and partial.text() == "Частично · Тест"
+        assert page.history is not None
+        assert {row[3] for row in page.history.recent() if row[2] == "sync"} == {
+            HistoryStatus.PARTIAL,
+            HistoryStatus.SUCCESS,
+        }
+        assert len(page.history.last_successes()) == 1
         excluded = page.scales.item(page.rows["other"], 3)
         assert excluded is not None and "Ошибка подготовки" in excluded.text()
+    finally:
+        page.executor.shutdown(wait=True)
+
+
+def test_stale_retry_prepares_all_original_scales_instead_of_writing_old_prices(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qt: QApplication
+) -> None:
+    storage = LocalSettings(tmp_path)
+    config = _diagnostics_settings_data()
+    scales = config["scales"]
+    assert isinstance(scales, dict)
+    scales["back"] = {**scales["front"], "port": 1112, "name": "back"}
+    write_json(storage.path, config)
+    page = ExchangePage(storage, None)
+    preparations = []
+    runs = []
+
+    async def prepare(settings, keys, get_secret, *, trace):
+        preparations.append(keys)
+        price = 12990 if len(preparations) == 1 else 11990
+        return {"retail": CatalogResult([Product(4, 1234, "Яблоки", price)], [])}
+
+    def exchange(
+        settings,
+        keys,
+        action,
+        get_secret,
+        on_progress,
+        on_result,
+        *,
+        prepared,
+        **kwargs,
+    ):
+        runs.append((keys, prepared["retail"].products[0].price_kopecks))
+        for key in keys:
+            on_result(
+                Outcome(
+                    key,
+                    settings.scales[key].name,
+                    len(runs) > 1 or key == "front",
+                    "Тест",
+                )
+            )
+
+    monkeypatch.setattr("shtrih_print_sync.gui.prepare_upload", prepare)
+    monkeypatch.setattr("shtrih_print_sync.gui.run_scales", exchange)
+    try:
+        page.select_all()
+        page.upload_button.click()
+        wait_for(lambda: page.job is None)
+        page.snapshot_deadline = 0
+        front = page.scales.item(page.rows["front"], 0)
+        assert front is not None
+        front.setCheckState(Qt.CheckState.Unchecked)
+        monkeypatch.setattr(
+            QMessageBox, "exec", lambda self: QMessageBox.StandardButton.No
+        )
+        page.retry_button.click()
+        assert runs == [(["front", "back"], 12990)]
+        monkeypatch.setattr(
+            QMessageBox, "exec", lambda self: QMessageBox.StandardButton.Yes
+        )
+        page.retry_button.click()
+        wait_for(lambda: page.job is None)
+        assert preparations == [["front", "back"], ["front", "back"]]
+        assert runs[-1] == (["front", "back"], 11990)
+        assert page.selected_keys() == ["front", "back"]
     finally:
         page.executor.shutdown(wait=True)
 
@@ -510,6 +596,7 @@ def test_unf_wizard_previews_selected_price_before_saving(
             page._source_url.setText(f"http://127.0.0.1:{server.server_port}/demo")
             page._source_user.setText("reader")
             page._source_password.setText("test-secret")
+            page._source_timezone.setText("Europe/Moscow")
             page._source_check.click()
             wait_for(lambda: not window.settings_busy)
             assert page._tabs.currentIndex() == page._source_tab
@@ -518,6 +605,7 @@ def test_unf_wizard_previews_selected_price_before_saving(
             assert "1С отвечает" in page._connection_result.text()
             page._save_source()
             assert storage.read()["profiles"] == {}
+            assert parse_settings(storage.read()).source.timezone == "Europe/Moscow"
             assert window.exchange.setup_section == "profiles"
             page.open_section("profiles")
             page._profile_wizard_button.click()
@@ -552,6 +640,10 @@ def test_unf_wizard_previews_selected_price_before_saving(
             wait_for(lambda: not window.settings_busy)
             name = wizard.table.item(0, 3)
             assert name is not None and name.text() == "Яблоки"
+            price = wizard.table.item(0, 2)
+            assert price is not None and price.text() == "129,90 ₽"
+            assert register in wizard.review_sources.text()
+            assert "Розничная" in wizard.review_sources.text()
             assert wizard.back.isVisible() and not wizard.mapping.isVisible()
             assert not wizard.confirm.isEnabled()
             assert storage.read()["profiles"] == {}
@@ -580,6 +672,13 @@ def test_unf_wizard_previews_selected_price_before_saving(
             assert title == "retail_new"
             assert edited["selected_products"] == [product]
             wizard.profile_name.setText("Фрукты для кассы")
+            with monkeypatch.context() as dialog:
+                dialog.setattr(
+                    QMessageBox, "question", lambda *args: QMessageBox.StandardButton.No
+                )
+                page._request_cancel_wizard()
+            assert wizard.isVisible()
+            assert wizard.profile_name.text() == "Фрукты для кассы"
             wizard.next.click()
             wait_for(lambda: not window.settings_busy)
             wizard.agreed.setChecked(True)
@@ -856,8 +955,12 @@ def test_manual_update_check_shows_banner_and_opens_release(
         restarted.discard_and_close()
 
 
+@pytest.mark.parametrize("valid_at_launch", [True, False])
 def test_update_download_shows_real_progress_and_waits_for_exchange(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qt: QApplication
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    qt: QApplication,
+    valid_at_launch: bool,
 ) -> None:
     download = Event()
     verify = Event()
@@ -884,6 +987,17 @@ def test_update_download_shows_real_progress_and_waits_for_exchange(
         return installer
 
     monkeypatch.setattr("shtrih_print_sync.gui.download_update", download_update)
+    checked = []
+
+    async def verify_downloaded_update(update, data_directory):
+        checked.append(update.version)
+        if not valid_at_launch:
+            raise UpdateCheckError("Установщик повреждён.")
+        return installer
+
+    monkeypatch.setattr(
+        "shtrih_print_sync.gui.verify_downloaded_update", verify_downloaded_update
+    )
     window = OperatorWindow(
         LocalSettings(tmp_path), History(tmp_path / "progress.sqlite3")
     )
@@ -917,8 +1031,15 @@ def test_update_download_shows_real_progress_and_waits_for_exchange(
         assert not launched
         window.exchange.prepared_keys.clear()
         window.try_install_update()
-        assert launched == [(installer, tmp_path)]
-        assert not window.isVisible()
+        wait_for(lambda: window._download_job is None)
+        assert checked == ["0.2.7"]
+        if valid_at_launch:
+            assert launched == [(installer, tmp_path)]
+            assert not window.isVisible()
+        else:
+            assert not launched
+            assert window.isVisible()
+            assert window.update_message.text() == "Установщик повреждён."
     finally:
         download.set()
         verify.set()

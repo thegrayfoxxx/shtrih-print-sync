@@ -140,6 +140,14 @@ def _download(
     )
 
 
+def _verify(data_directory: Path, version: str = VERSION) -> Path:
+    update = Update(
+        version,
+        f"{REPOSITORY}/releases/tag/v{version}",
+    )
+    return asyncio.run(update_package.verify_downloaded_update(update, data_directory))
+
+
 def _target(data_directory: Path, version: str = VERSION) -> Path:
     return data_directory / "updates" / f"ShtrihPrintSync-Setup-{version}.exe"
 
@@ -239,22 +247,77 @@ def test_download_progress_is_throttled(
     assert [item.received for item in download] == [0, len(package)]
 
 
-def test_cached_package_reports_only_cache_message_without_counts(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_cached_package_is_reused_after_fresh_signature_and_integrity_check(
+    tmp_path: Path,
+    signing_key: ed25519.Ed25519PrivateKey,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    package = b"already verified installer"
     target = _target(tmp_path)
     target.parent.mkdir(parents=True)
-    target.write_bytes(b"already verified installer")
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-    _use_server(monkeypatch, f"http://127.0.0.1:{port}")
+    target.write_bytes(package)
+    manifest = _manifest(VERSION, package)
+    routes = _routes(
+        VERSION,
+        manifest,
+        signing_key.sign(manifest),
+        Reply(b"package must not be requested"),
+    )
     progress: list[update_package.UpdateProgress] = []
 
-    assert _download(tmp_path, on_progress=progress.append) == target
-    assert progress == [
-        update_package.UpdateProgress("Используем уже скачанный установщик.")
+    with _serve(routes) as (base, requests):
+        _use_server(monkeypatch, base)
+        result = _download(tmp_path, on_progress=progress.append)
+
+    assert result == target
+    assert target.read_bytes() == package
+    assert requests == [
+        f"/v{VERSION}/update-manifest.json",
+        f"/v{VERSION}/update-manifest.sig",
     ]
+    assert progress[-1] == update_package.UpdateProgress(
+        "Используем уже скачанный установщик."
+    )
+    assert all(item.received is None and item.total is None for item in progress)
+
+
+@pytest.mark.parametrize(
+    "cached",
+    [
+        b"",
+        b"tampered cache payload",
+        b"x" * len(b"installer payload" * 100),
+    ],
+)
+def test_cached_package_with_wrong_size_or_hash_is_redownloaded(
+    tmp_path: Path,
+    signing_key: ed25519.Ed25519PrivateKey,
+    monkeypatch: pytest.MonkeyPatch,
+    cached: bytes,
+) -> None:
+    package = b"installer payload" * 100
+    target = _target(tmp_path)
+    target.parent.mkdir(parents=True)
+    target.write_bytes(cached)
+    manifest = _manifest(VERSION, package)
+    routes = _routes(VERSION, manifest, signing_key.sign(manifest), Reply(package))
+    progress: list[update_package.UpdateProgress] = []
+
+    with _serve(routes) as (base, requests):
+        _use_server(monkeypatch, base)
+        result = _download(tmp_path, on_progress=progress.append)
+
+    assert result == target
+    assert target.read_bytes() == package
+    assert list(target.parent.iterdir()) == [target]
+    assert requests == [
+        f"/v{VERSION}/update-manifest.json",
+        f"/v{VERSION}/update-manifest.sig",
+        f"/v{VERSION}/{SETUP_NAME}",
+    ]
+    messages = [item.message for item in progress]
+    assert "Используем уже скачанный установщик." not in messages
+    assert messages[-1] == "Проверяем целостность установщика…"
 
 
 def test_tampered_manifest_signature_is_rejected(
@@ -410,19 +473,80 @@ def test_offline_download_raises_safe_error(
     _assert_no_package(tmp_path)
 
 
-def test_cached_verified_package_is_returned_without_network(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_verify_downloaded_update_checks_stored_file_with_signed_manifest(
+    tmp_path: Path,
+    signing_key: ed25519.Ed25519PrivateKey,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    package = b"installer payload" * 100
     target = _target(tmp_path)
     target.parent.mkdir(parents=True)
-    target.write_bytes(b"already verified installer")
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-    _use_server(monkeypatch, f"http://127.0.0.1:{port}")
+    target.write_bytes(package)
+    manifest = _manifest(VERSION, package)
+    routes = _routes(
+        VERSION,
+        manifest,
+        signing_key.sign(manifest),
+        Reply(b"package must not be requested"),
+    )
 
-    assert _download(tmp_path) == target
-    assert target.read_bytes() == b"already verified installer"
+    with _serve(routes) as (base, requests):
+        _use_server(monkeypatch, base)
+        result = _verify(tmp_path)
+
+    assert result == target
+    assert target.read_bytes() == package
+    assert requests == [
+        f"/v{VERSION}/update-manifest.json",
+        f"/v{VERSION}/update-manifest.sig",
+    ]
+
+
+def test_verify_downloaded_update_rejects_missing_package(tmp_path: Path) -> None:
+    with pytest.raises(UpdateCheckError) as error:
+        _verify(tmp_path)
+
+    assert "не найден" in str(error.value)
+    _assert_no_package(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        b"tampered installer",
+        b"installer payload" * 100 + b"extra",
+        b"x" * len(b"installer payload" * 100),
+    ],
+)
+def test_verify_downloaded_update_rejects_tampered_package(
+    tmp_path: Path,
+    signing_key: ed25519.Ed25519PrivateKey,
+    monkeypatch: pytest.MonkeyPatch,
+    stored: bytes,
+) -> None:
+    package = b"installer payload" * 100
+    target = _target(tmp_path)
+    target.parent.mkdir(parents=True)
+    target.write_bytes(stored)
+    manifest = _manifest(VERSION, package)
+    routes = _routes(
+        VERSION,
+        manifest,
+        signing_key.sign(manifest),
+        Reply(b"package must not be requested"),
+    )
+
+    with _serve(routes) as (base, requests):
+        _use_server(monkeypatch, base)
+        with pytest.raises(UpdateCheckError) as error:
+            _verify(tmp_path)
+
+    assert "повреждён" in str(error.value)
+    assert target.read_bytes() == stored
+    assert requests == [
+        f"/v{VERSION}/update-manifest.json",
+        f"/v{VERSION}/update-manifest.sig",
+    ]
 
 
 @pytest.mark.parametrize(
@@ -512,3 +636,47 @@ def test_invalid_public_key_fails_safely(
 
     assert "Не удалось проверить подпись" in str(error.value)
     _assert_no_package(tmp_path)
+
+
+def test_cleanup_old_installers_removes_only_older_cached_installers(
+    tmp_path: Path,
+) -> None:
+    updates = tmp_path / "updates"
+    updates.mkdir()
+    older = updates / "ShtrihPrintSync-Setup-0.2.9.exe"
+    oldest = updates / "ShtrihPrintSync-Setup-0.2.8.exe"
+    current = updates / "ShtrihPrintSync-Setup-0.2.10.exe"
+    newer = updates / "ShtrihPrintSync-Setup-0.2.11.exe"
+    unrelated = [
+        updates / "ShtrihPrintSync-Setup.exe",
+        updates / "ShtrihPrintSync-Setup-0.2.8.exe.part",
+        updates / ".ShtrihPrintSync-Setup-0.2.8.exe.abc.part",
+        updates / "ShtrihPrintSync-Setup-0.2.exe",
+        updates / "Other-0.2.8.exe",
+    ]
+    for path in (older, oldest, current, newer, *unrelated):
+        path.write_bytes(b"installer")
+    old_directory = updates / "ShtrihPrintSync-Setup-0.2.7.exe"
+    old_directory.mkdir()
+
+    update_package.cleanup_old_installers(tmp_path, "0.2.10")
+
+    assert not older.exists()
+    assert not oldest.exists()
+    assert current.read_bytes() == b"installer"
+    assert newer.read_bytes() == b"installer"
+    assert old_directory.is_dir()
+    assert all(path.read_bytes() == b"installer" for path in unrelated)
+
+
+def test_cleanup_old_installers_is_best_effort_for_missing_dir_and_bad_version(
+    tmp_path: Path,
+) -> None:
+    update_package.cleanup_old_installers(tmp_path / "missing", "0.2.10")
+
+    target = _target(tmp_path, "0.2.9")
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"installer")
+    update_package.cleanup_old_installers(tmp_path, "not a version")
+
+    assert target.read_bytes() == b"installer"

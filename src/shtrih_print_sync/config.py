@@ -6,11 +6,13 @@ import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import cache
 from ipaddress import IPv4Address
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from urllib.parse import urlsplit
 from uuid import UUID
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .catalog import bounded_integer
 
@@ -32,6 +34,7 @@ class Source:
     publication: str
     username_env: str
     password_env: str
+    timezone: str | None = None
 
 
 @dataclass(frozen=True)
@@ -122,6 +125,32 @@ def secret(variable: str) -> str:
     return value
 
 
+@cache
+def iana_timezone(name: str) -> ZoneInfo:
+    """Часовой пояс IANA для дат цен без смещения."""
+    try:
+        return ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError):
+        raise ValueError(
+            f"«source.timezone»: неизвестный часовой пояс «{name}». "
+            "Укажите название IANA, например Europe/Moscow."
+        ) from None
+
+
+def load_timezone(table: Mapping[str, object]) -> str | None:
+    value = table.get("timezone")
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(
+            "«source.timezone»: укажите название часового пояса IANA, "
+            "например Europe/Moscow."
+        )
+    name = value.strip()
+    iana_timezone(name)
+    return name
+
+
 def load_source(table: Mapping[str, object]) -> Source:
     url = urlsplit(required(table, "url"))
     publication = url.path.strip("/").removesuffix("/odata/standard.odata")
@@ -148,6 +177,7 @@ def load_source(table: Mapping[str, object]) -> Source:
         publication,
         identifier(table, "username_env"),
         identifier(table, "password_env"),
+        load_timezone(table),
     )
 
 

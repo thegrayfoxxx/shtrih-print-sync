@@ -302,12 +302,23 @@ class SettingsPage(QWidget):
         self._source_url = QLineEdit()
         self._source_user = QLineEdit()
         self._source_password = QLineEdit()
+        self._source_timezone = QLineEdit()
+        self._source_timezone.setPlaceholderText("Например, Europe/Moscow")
+        self._source_timezone.setToolTip(
+            "Часовой пояс публикации 1С. Обязателен для дат цен без смещения."
+        )
         self._source_password.setEchoMode(QLineEdit.EchoMode.Password)
-        for field in (self._source_url, self._source_user, self._source_password):
+        for field in (
+            self._source_url,
+            self._source_user,
+            self._source_password,
+            self._source_timezone,
+        ):
             field.textChanged.connect(self._source_edited)
         form.addRow("HTTPS-адрес публикации 1С", self._source_url)
         form.addRow("Логин (пусто — оставить прежний)", self._source_user)
         form.addRow("Пароль (пусто — оставить прежний)", self._source_password)
+        form.addRow("Часовой пояс 1С", self._source_timezone)
         form.addRow(
             self._form_buttons(
                 "Сохранить подключение", self._save_source, self._cancel_source
@@ -363,7 +374,7 @@ class SettingsPage(QWidget):
         self._wizard.preview_requested.connect(self._review_wizard)
         self._wizard.products_requested.connect(self._read_product_choices)
         self._wizard.profile_confirmed.connect(self._confirm_wizard)
-        self._wizard.cancelled.connect(self._cancel_wizard)
+        self._wizard.cancelled.connect(self._request_cancel_wizard)
         outer.addWidget(self._wizard)
         self._wizard.hide()
         row = QHBoxLayout()
@@ -942,7 +953,10 @@ class SettingsPage(QWidget):
             self._set_error(self._auth_error, "Обратитесь к администратору.")
             return
         self._auth_title.setText("Первый запуск")
-        self._auth_hint.setText("Задайте пароль настроек (от 8 до 128 символов).")
+        self._auth_hint.setText(
+            "Задайте локальный пароль редактора настроек (от 8 до 128 символов). "
+            "Он не связан с паролями 1С и весов."
+        )
         self._auth_password_label.setText("Новый пароль")
         self._auth_fields.show()
         self._auth_confirm_label.show()
@@ -1050,6 +1064,7 @@ class SettingsPage(QWidget):
             )
             return
         self._source_url.setText(str(self._source.get("url", "")))
+        self._source_timezone.setText(str(self._source.get("timezone", "")))
         self._source_user.clear()
         self._source_password.clear()
         self._source_form_checked = False
@@ -1095,6 +1110,11 @@ class SettingsPage(QWidget):
             ),
             "password_env": self._secret_ref(
                 self._source_password.text(), self._source.get("password_env")
+            ),
+            **(
+                {"timezone": timezone}
+                if (timezone := self._source_timezone.text().strip())
+                else {}
             ),
         }
 
@@ -1390,7 +1410,7 @@ class SettingsPage(QWidget):
                 )
             timeout_text = raw.get("timeout", "").strip() or "1.0"
             try:
-                timeout = float(timeout_text)
+                timeout = float(timeout_text.replace(",", "."))
             except ValueError:
                 self._scale_advanced_button.setChecked(True)
                 raise ValueError(
@@ -1831,6 +1851,22 @@ class SettingsPage(QWidget):
         self._cancel_wizard()
         self._saved("Ассортимент сохранён. Его можно назначить на вкладке «Весы».")
         self._select_key(self._profile_list, key)
+
+    def _request_cancel_wizard(self) -> None:
+        if self._wizard.has_changes:
+            yes, no = QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No
+            if (
+                QMessageBox.question(
+                    self,
+                    "Закрыть мастер",
+                    "Отменить несохранённые изменения ассортимента?",
+                    yes | no,
+                    no,
+                )
+                != yes
+            ):
+                return
+        self._cancel_wizard()
 
     def _cancel_wizard(self) -> None:
         self._wizard.invalidate()

@@ -32,7 +32,7 @@ Build the portable executable first, from the repository root:
 ```powershell
 uv sync --locked
 $icon = (Resolve-Path 'src/shtrih_print_sync/assets/icon.ico').Path
-uv run --locked --group build pyinstaller --onefile --windowed --name ShtrihPrintSync --icon $icon --copy-metadata shtrih-print-sync --collect-data shtrih_print_sync --collect-data shtrih_print_sdk --specpath build --distpath dist/windows src/shtrih_print_sync/__main__.py
+uv run --locked --group build pyinstaller --onefile --windowed --name ShtrihPrintSync --icon $icon --copy-metadata shtrih-print-sync --collect-data shtrih_print_sync --collect-data shtrih_print_sdk --collect-all tzdata --specpath build --distpath dist/windows src/shtrih_print_sync/__main__.py
 ```
 
 Requirements for the installer step:

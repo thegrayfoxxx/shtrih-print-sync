@@ -1,3 +1,5 @@
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -8,7 +10,7 @@ from shtrih_print_sync.diagnostic_settings import (
     load_log_settings,
     save_log_settings,
 )
-from shtrih_print_sync.local import LocalSettings
+from shtrih_print_sync.local import History, HistoryStatus, LocalSettings
 
 
 def test_log_settings_are_persistent_and_default_if_damaged(tmp_path: Path) -> None:
@@ -22,6 +24,35 @@ def test_log_settings_are_persistent_and_default_if_damaged(tmp_path: Path) -> N
         '{"level":"DEBUG","max_mib":true}', encoding="utf-8"
     )
     assert load_log_settings(directory) == LogSettings("INFO", 50)
+
+
+def test_corrupt_history_can_be_left_in_place(tmp_path: Path) -> None:
+    path = tmp_path / "history.sqlite3"
+    contents = b"not a database"
+    path.write_bytes(contents)
+    assert History.try_open(path) is None
+    assert path.read_bytes() == contents
+
+
+def test_history_reclassifies_legacy_partial_result(tmp_path: Path) -> None:
+    path = tmp_path / "history.sqlite3"
+    History(path)
+    with closing(sqlite3.connect(path)) as database, database:
+        database.execute(
+            "INSERT INTO results (completed_at, target, name, action, ok, message) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                "2026-01-02T03:04:05+00:00",
+                "scale",
+                "Весы",
+                "sync",
+                1,
+                "Подтверждено 1, записано 1 (пакетный режим). Пропущено товаров: 1.",
+            ),
+        )
+    history = History(path)
+    assert history.last_successes() == {}
+    assert history.recent()[0][3] == HistoryStatus.PARTIAL
 
 
 class Vault:
