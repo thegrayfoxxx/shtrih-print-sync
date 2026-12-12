@@ -16,12 +16,16 @@ from uuid import uuid4
 from filelock import Timeout
 from PySide6.QtCore import Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
+    QAccessible,
+    QAccessibleAnnouncementEvent,
     QCloseEvent,
     QColor,
     QDesktopServices,
     QFont,
+    QKeySequence,
     QPainter,
     QPen,
+    QShortcut,
 )
 from PySide6.QtWidgets import (
     QApplication,
@@ -47,6 +51,7 @@ from .admin import SettingsPage
 from .catalog import CatalogResult
 from .config import Scale, Settings, parse_settings
 from .diagnostics import Trace
+from .help_page import HelpPage
 from .icons import app_icon, glyph_icon, icon_button
 from .jobs import (
     Action,
@@ -89,6 +94,7 @@ from .updates import (
     check_for_update,
     installed_version,
     load_cached_check,
+    read_release_notes,
     save_cached_check,
 )
 from .windows_updates import (
@@ -151,6 +157,11 @@ def _package_dir() -> Path:
 
 def journal_target(key: str, scale: Scale) -> str:
     return f"{key}@{scale.host}:{scale.port}"
+
+
+def announce(widget: QWidget, message: str) -> None:
+    if QAccessible.isActive():
+        QAccessible.updateAccessibility(QAccessibleAnnouncementEvent(widget, message))
 
 
 def profile_title(settings: Settings, key: str) -> str:
@@ -268,6 +279,7 @@ class ExchangePage(QWidget):
         self.selection_label = label("", "subtitle")
         selection.addWidget(self.selection_label)
         self.scale_group = QComboBox()
+        self.scale_group.setAccessibleName("Мои весы: выбрать группу")
         self.scale_group.setSizeAdjustPolicy(
             QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
         )
@@ -311,8 +323,13 @@ class ExchangePage(QWidget):
                 )
             )
         self.status = label("", "status")
+        self.scales.setAccessibleName("Весы для выгрузки")
+        self.scales.setAccessibleDescription(
+            "Стрелки выбирают строку. Нажмите пробел в первом столбце, чтобы отметить весы."
+        )
         layout.addWidget(self.status)
         self.progress = QProgressBar()
+        self.progress.setAccessibleName("Ход выгрузки")
         self.progress.setRange(0, 0)
         self.progress.setTextVisible(False)
         self.progress.setFixedHeight(5)
@@ -979,6 +996,7 @@ class ExchangePage(QWidget):
                 self.set_result(key, f"Ошибка подготовки · {message}", ERROR_COLOR)
                 self._record_failure("prepare", key, message)
             self.status.setText(f"Подготовка не выполнена. {message}")
+            announce(self.status, self.status.text())
             return
         self.mark_unfinished(message)
         if self.job_action == "upload":
@@ -989,6 +1007,7 @@ class ExchangePage(QWidget):
             )
         else:
             self.status.setText(f"Проверка прервана. {message}")
+        announce(self.status, self.status.text())
 
     def mark_unfinished(self, message: str = "Операция не вернула результат.") -> None:
         for key in self.active_keys:
@@ -1071,6 +1090,7 @@ class ExchangePage(QWidget):
             )
         if not ready:
             self.status.setText("Подготовка не удалась. Исправьте ошибки и повторите.")
+            announce(self.status, self.status.text())
             row = self._first_row(self._failed_keys())
             self.prepared_keys.clear()
             self.snapshot_read_at = None
@@ -1080,6 +1100,10 @@ class ExchangePage(QWidget):
         if has_skips or ready < len(self.prepared_keys):
             self.status.setText(
                 "Будет частичная выгрузка. Пропуски останутся без изменений."
+            )
+            announce(
+                self.status,
+                "Частичная выгрузка ждёт подтверждения. " + self.status.text(),
             )
             return False
         return True
@@ -1129,6 +1153,7 @@ class ExchangePage(QWidget):
             )
         else:
             self.status.setText(summary + journal)
+        announce(self.status, self.status.text())
         self.prepared_keys.clear()
 
     def _set_last_success(self, row: int, value: str | None) -> None:
@@ -1149,6 +1174,7 @@ class ExchangePage(QWidget):
             f"Проверка связи: успешно на {ok} из {len(self.active_keys)} устройств."
             f"{journal}"
         )
+        announce(self.status, self.status.text())
 
     def set_result(
         self,
@@ -1263,13 +1289,23 @@ class OperatorWindow(QMainWindow):
         self.pages = QStackedWidget()
         self.exchange = ExchangePage(storage, history)
         self.journal = JournalPage(history)
+        self.journal.search.setAccessibleName("Поиск по журналу")
+        self.journal.entries.setAccessibleName("Запуски в журнале")
+        self.journal.status_filter.setAccessibleName("Фильтр по итогу запуска")
+        self.journal.operation_filter.setAccessibleName("Фильтр по операции")
+        self.journal.details.setAccessibleName(
+            "Результаты и повторы выбранного запуска"
+        )
         self.settings = SettingsPage(storage)
+        self._version = installed_version()
+        self.help_page = HelpPage(self._version)
         self.navigation = QButtonGroup(self)
         self.nav_buttons: list[QPushButton] = []
         for text, glyph, page in (
             ("Выгрузка", "export", self.exchange),
             ("Журнал", "journal", self.journal),
             ("Настройки", "settings", self.settings),
+            ("Справка", "view", self.help_page),
         ):
             index = self.pages.addWidget(page)
             item = icon_button(text, glyph, "navButton")
@@ -1279,6 +1315,12 @@ class OperatorWindow(QMainWindow):
             navigation.addWidget(item)
         self.navigation.idClicked.connect(self.navigate)
         self.nav_buttons[0].setChecked(True)
+        for index, key in ((0, "Ctrl+1"), (1, "Ctrl+2"), (3, "F1")):
+            shortcut = QShortcut(QKeySequence(key), self)
+            shortcut.activated.connect(self.nav_buttons[index].click)
+            self.nav_buttons[index].setToolTip(
+                f"{self.nav_buttons[index].text()} ({key})"
+            )
         navigation.addStretch()
         navigation.addWidget(label("1С  /  Весы", "subtitle"))
         shell.addWidget(sidebar)
@@ -1289,30 +1331,53 @@ class OperatorWindow(QMainWindow):
         content_layout.setSpacing(0)
         self.update_notice = QFrame()
         self.update_notice.setObjectName("panel")
-        update_layout = QHBoxLayout(self.update_notice)
+        update_layout = QVBoxLayout(self.update_notice)
+        update_heading = QHBoxLayout()
         self.update_message = label("")
-        update_status = QVBoxLayout()
-        update_status.addWidget(self.update_message)
+        update_heading.addWidget(self.update_message, 1)
+        update_layout.addLayout(update_heading)
+        self.update_wait = label("", "subtitle")
+        self.update_wait.hide()
+        update_layout.addWidget(self.update_wait)
         self.update_progress = QProgressBar()
         self.update_progress.setRange(0, 100)
         self.update_progress.setTextVisible(False)
         self.update_progress.setFixedHeight(5)
         self.update_progress.hide()
-        update_status.addWidget(self.update_progress)
-        update_layout.addLayout(update_status, 1)
+        update_layout.addWidget(self.update_progress)
+        update_actions = QHBoxLayout()
         self.update_install = icon_button(
             "Установить и перезапустить", "export", "primaryButton"
         )
         self.update_install.clicked.connect(self.install_update)
-        update_layout.addWidget(self.update_install)
+        update_actions.addWidget(self.update_install)
         self.update_release = icon_button(
             "Открыть страницу релиза", "external", "secondaryButton"
         )
         self.update_release.clicked.connect(self.open_update_release)
-        update_layout.addWidget(self.update_release)
-        later = icon_button("Позже", "later", "secondaryButton")
-        later.clicked.connect(self.defer_update)
-        update_layout.addWidget(later)
+        update_heading.addWidget(self.update_release)
+        self.update_notes = icon_button("Что нового…", "view")
+        self.update_notes.clicked.connect(self.show_release_notes)
+        update_actions.addWidget(self.update_notes)
+        self.update_later = icon_button("Позже", "later", "secondaryButton")
+        self.update_later.setToolTip(
+            "Скрыть это обновление до перезапуска. Установить вручную можно в настройках."
+        )
+        self.update_later.clicked.connect(self.defer_update)
+        update_actions.addWidget(self.update_later)
+        update_actions.addStretch(1)
+        update_layout.addLayout(update_actions)
+        self._notes_dialog = QDialog(self)
+        self._notes_dialog.resize(460, 270)
+        notes_layout = QVBoxLayout(self._notes_dialog)
+        self._notes_text = QPlainTextEdit()
+        self._notes_text.setReadOnly(True)
+        self._notes_text.setAccessibleName("Изменения в новой версии")
+        notes_layout.addWidget(self._notes_text)
+        close_notes = icon_button("Закрыть", "back")
+        close_notes.clicked.connect(self._notes_dialog.accept)
+        notes_layout.addWidget(close_notes)
+        self._notes_dialog.finished.connect(self._refresh_update_link)
         update_wrapper = QVBoxLayout()
         update_wrapper.setContentsMargins(26, 12, 26, 0)
         update_wrapper.addWidget(self.update_notice)
@@ -1346,7 +1411,6 @@ class OperatorWindow(QMainWindow):
         self.exchange.settings_requested.connect(self.open_settings_section)
         self.settings_busy = False
         self.discard_confirmed = False
-        self._version = installed_version()
         self._data_directory = storage.path.parent
         self._update_preferences = load_update_preferences(self._data_directory)
         self._install_target = installer_target()
@@ -1354,6 +1418,7 @@ class OperatorWindow(QMainWindow):
             cleanup_old_installers(self._data_directory, self._version)
         self._update: Update | None = None
         self._update_job: Future[ReleaseCheck] | None = None
+        self._notes_job: Future[str] | None = None
         self._check_started = 0.0
         self._download_job: Future[Path] | None = None
         self._download_events: SimpleQueue[UpdateProgress] = SimpleQueue()
@@ -1369,7 +1434,7 @@ class OperatorWindow(QMainWindow):
             )
         self._auto_install_after = 0.0
         self._update_executor = ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix="updates"
+            max_workers=2, thread_name_prefix="updates"
         )
         self._update_timer = QTimer(self)
         self._update_timer.setInterval(100)
@@ -1387,6 +1452,7 @@ class OperatorWindow(QMainWindow):
         self.settings.update_requested.connect(self.check_updates)
         self.settings.install_requested.connect(self.install_update)
         self.settings.release_requested.connect(self.open_update_release)
+        self.settings.release_notes_requested.connect(self.show_release_notes)
         self.settings.update_preferences_saved.connect(self.start_update_checks)
 
     def start_update_checks(self) -> None:
@@ -1490,6 +1556,16 @@ class OperatorWindow(QMainWindow):
         self.settings.set_update_diagnostics("\n".join(lines))
 
     def collect_update(self) -> None:
+        notes = self._notes_job
+        if notes is not None and notes.done():
+            self._notes_job = None
+            try:
+                body = notes.result()
+            except UpdateCheckError as error:
+                body = f"Не удалось загрузить список изменений.\n{error}"
+            self._notes_text.setPlainText(
+                body or "Для этой версии список изменений не опубликован."
+            )
         job = self._update_job
         if job is not None and job.done():
             self._update_job = None
@@ -1540,11 +1616,13 @@ class OperatorWindow(QMainWindow):
                         return
                 else:
                     self._auto_install_after = monotonic() + AUTO_INSTALL_GRACE_SECONDS
-                    self._update_message(
-                        "Установщик готов. Приложение перезапустится после установки."
-                    )
+                    self._update_message("Установщик готов.")
 
-        if self._update_job is None and self._download_job is None:
+        if (
+            self._update_job is None
+            and self._download_job is None
+            and self._notes_job is None
+        ):
             self._update_timer.stop()
         self._refresh_update_link()
 
@@ -1580,7 +1658,24 @@ class OperatorWindow(QMainWindow):
             not can_install or self._failed_update is not None
         )
         self.update_release.setEnabled(enabled)
+        notes_available = available and self._notes_job is None
+        self.update_notes.setEnabled(notes_available)
+        context = ""
+        if available and not notice:
+            context = "Это обновление отложено до перезапуска."
+            context += (
+                " Здесь его можно установить вручную."
+                if can_install
+                else " Страницу релиза можно открыть вручную."
+            )
+        elif can_install and self._download_job is None:
+            reason = self._install_wait_reason()
+            if reason:
+                context = f"Установка ждёт: {reason}."
+        self.update_wait.setText(context)
+        self.update_wait.setVisible(bool(context) and notice)
         self.settings.set_update_install(available=can_install, enabled=install_enabled)
+        self.settings.set_update_context(context, notes_available=notes_available)
         if self._manual_install or self._auto_install_enabled():
             if not self._install_timer.isActive():
                 self._install_timer.start()
@@ -1614,6 +1709,20 @@ class OperatorWindow(QMainWindow):
         self._deferred_version = self._update.version
         self._manual_install = False
         self._refresh_update_link()
+        announce(self, "Обновление отложено до перезапуска. Оно доступно в настройках.")
+
+    def show_release_notes(self) -> None:
+        update = self._update
+        if update is None or self._notes_job is not None:
+            return
+        self._notes_dialog.setWindowTitle(f"Что нового в версии {update.version}")
+        self._notes_text.setPlainText("Загружаем список изменений…")
+        self._notes_job = self._update_executor.submit(
+            asyncio.run, read_release_notes(update)
+        )
+        self._notes_dialog.open()
+        self._update_timer.start()
+        self._refresh_update_link()
 
     def install_update(self) -> None:
         if self._update is None or self._install_target is None:
@@ -1637,7 +1746,7 @@ class OperatorWindow(QMainWindow):
             return
         waiting = self._install_wait_reason()
         if waiting:
-            self._update_message(f"Установка отложена: {waiting}.")
+            self._refresh_update_link()
             return
         if self._downloaded_installer is None:
             self._update_message(
@@ -1684,8 +1793,8 @@ class OperatorWindow(QMainWindow):
         ):
             self._update_message("Обновление готово. Установка отложена.")
             return
-        if waiting := self._install_wait_reason():
-            self._update_message(f"Установка отложена: {waiting}.")
+        if self._install_wait_reason():
+            self._refresh_update_link()
             return
         try:
             with operation_lock("exchange"):
@@ -1711,7 +1820,11 @@ class OperatorWindow(QMainWindow):
             return "в настройках есть несохранённые изменения"
         if QApplication.activeModalWidget() is not None:
             return "открыт диалог"
-        if not self._manual_install and self.pages.currentWidget() is self.settings:
+        if (
+            not self._manual_install
+            and self._auto_install_enabled()
+            and self.pages.currentWidget() is self.settings
+        ):
             return "открыт раздел «Настройки»"
         return ""
 
@@ -1730,6 +1843,7 @@ class OperatorWindow(QMainWindow):
 
     def navigate(self, index: int) -> None:
         if self.pages.currentIndex() == index:
+            self._focus_section(index)
             return
         self.close_notice.hide()
         if self.pages.currentWidget() is self.settings:
@@ -1740,6 +1854,21 @@ class OperatorWindow(QMainWindow):
             self.journal.reload()
         if index == 2:
             self.settings.open()
+        self._focus_section(index)
+        self._refresh_update_link()
+
+    def _focus_section(self, index: int) -> None:
+        if index == 0:
+            if self.exchange.scales.isVisible():
+                if self.exchange.scales.currentRow() < 0:
+                    self.exchange.scales.setCurrentCell(0, 0)
+                self.exchange.scales.setFocus()
+            else:
+                self.exchange.settings_button.setFocus()
+        elif index == 1:
+            self.journal.search.setFocus()
+        elif index == 3:
+            self.help_page.scroll_area.setFocus()
 
     def open_settings_section(self, section: str) -> None:
         self.navigate(2)
@@ -1750,6 +1879,7 @@ class OperatorWindow(QMainWindow):
         self.close_notice.hide()
         self.nav_buttons[0].setEnabled(not busy)
         self.nav_buttons[1].setEnabled(not busy)
+        self.nav_buttons[3].setEnabled(not busy)
         self._refresh_update_link()
 
     def exchange_busy_changed(self, busy: bool) -> None:

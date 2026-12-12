@@ -1,6 +1,8 @@
 import asyncio
+import json
 import socket
 import ssl
+import time
 from collections.abc import Generator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -22,6 +24,7 @@ from shtrih_print_sync.updates import (
     UpdateCheckError,
     check_for_update,
     load_cached_check,
+    read_release_notes,
     save_cached_check,
 )
 
@@ -59,6 +62,72 @@ def serve(
         server.shutdown()
         server.server_close()
         worker.join(timeout=5)
+
+
+@contextmanager
+def serve_json(
+    payload: object,
+    status: int = 200,
+    *,
+    headers: dict[str, str] | None = None,
+    tls: ssl.SSLContext | None = None,
+    split_at: int | None = None,
+) -> Generator[tuple[str, list[str]]]:
+    if isinstance(payload, bytes):
+        body = payload
+    elif isinstance(payload, str):
+        body = payload.encode()
+    else:
+        body = json.dumps(payload).encode()
+    requests: list[str] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            requests.append(self.path)
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            for name, value in (headers or {}).items():
+                self.send_header(name, value)
+            self.end_headers()
+            if split_at is None:
+                self.wfile.write(body)
+            else:
+                self.wfile.write(body[:split_at])
+                self.wfile.flush()
+                time.sleep(0.05)
+                self.wfile.write(body[split_at:])
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    if tls is not None:
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
+    worker = Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}", requests
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join(timeout=5)
+
+
+NOTES_PATH = "/repos/thegrayfoxxx/shtrih-print-sync/releases/tags/v1.10.0"
+
+
+def release_payload(
+    *, tag: str = "v1.10.0", body: object = "## Изменения", **overrides: object
+) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "tag_name": tag,
+        "draft": False,
+        "prerelease": False,
+        "body": body,
+    }
+    payload.update(overrides)
+    return payload
 
 
 @pytest.mark.parametrize("location", [TAG_URL, TAG_PATH])
@@ -208,3 +277,156 @@ def test_cache_saves_verified_result_without_a_url(tmp_path: Path) -> None:
 def test_corrupt_or_unsuccessful_cache_is_ignored(tmp_path: Path, content: str) -> None:
     (tmp_path / updates.CHECK_CACHE).write_text(content, encoding="utf-8")
     assert load_cached_check(tmp_path) is None
+
+
+def test_release_notes_use_fixed_official_api_not_update_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    notes = "## Изменения\n\n- Исправлено обновление."
+    with serve_json(release_payload(body=notes)) as (origin, requests):
+        monkeypatch.setattr(updates, "GITHUB_API_ORIGIN", origin)
+        update = Update("1.10.0", "https://evil.example/releases/tag/v1.10.0")
+        assert asyncio.run(read_release_notes(update)) == notes
+
+    assert requests == [NOTES_PATH]
+
+
+def test_release_notes_read_all_response_chunks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    notes = "## Изменения"
+    with serve_json(release_payload(body=notes), split_at=8) as (origin, _):
+        monkeypatch.setattr(updates, "GITHUB_API_ORIGIN", origin)
+        assert asyncio.run(read_release_notes(Update("1.10.0", TAG_URL))) == notes
+
+
+@pytest.mark.parametrize("body", [None, ""])
+def test_release_notes_without_body_are_empty(
+    monkeypatch: pytest.MonkeyPatch, body: str | None
+) -> None:
+    with serve_json(release_payload(body=body)) as (origin, requests):
+        monkeypatch.setattr(updates, "GITHUB_API_ORIGIN", origin)
+        notes = asyncio.run(read_release_notes(Update("1.10.0", TAG_URL)))
+
+    assert notes == ""
+    assert requests == [NOTES_PATH]
+
+
+@pytest.mark.parametrize(
+    "version", ["", "1.10", "1.010.0", "1.10.0-rc.1", "v1.10.0", "1.10.0+build"]
+)
+def test_release_notes_reject_invalid_version_without_a_request(
+    monkeypatch: pytest.MonkeyPatch, version: str
+) -> None:
+    with serve_json(release_payload()) as (origin, requests):
+        monkeypatch.setattr(updates, "GITHUB_API_ORIGIN", origin)
+        with pytest.raises(ValueError):
+            asyncio.run(read_release_notes(Update(version, TAG_URL)))
+
+    assert requests == []
+
+
+@pytest.mark.parametrize(
+    ("payload", "message"),
+    [
+        (release_payload(tag="v1.10.1"), "другой версии"),
+        (release_payload(tag="1.10.0"), "другой версии"),
+        (release_payload(draft=True), "нестабильного"),
+        (release_payload(prerelease=True), "нестабильного"),
+        (release_payload(draft="false"), "нестабильного"),
+        (release_payload(prerelease=None), "нестабильного"),
+    ],
+)
+def test_release_notes_reject_mismatched_or_unstable_release(
+    monkeypatch: pytest.MonkeyPatch, payload: dict[str, object], message: str
+) -> None:
+    with serve_json(payload) as (origin, requests):
+        monkeypatch.setattr(updates, "GITHUB_API_ORIGIN", origin)
+        with pytest.raises(UpdateCheckError, match=message) as error:
+            asyncio.run(read_release_notes(Update("1.10.0", TAG_URL)))
+
+    assert error.value.http_status == 200
+    assert requests == [NOTES_PATH]
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"{",
+        b"[]",
+        b"null",
+        b'"text"',
+        release_payload(body=123),
+        release_payload(body=["notes"]),
+    ],
+)
+def test_release_notes_reject_unsupported_response_shape(
+    monkeypatch: pytest.MonkeyPatch, payload: object
+) -> None:
+    with serve_json(payload) as (origin, requests):
+        monkeypatch.setattr(updates, "GITHUB_API_ORIGIN", origin)
+        with pytest.raises(UpdateCheckError, match="неожиданный ответ") as error:
+            asyncio.run(read_release_notes(Update("1.10.0", TAG_URL)))
+
+    assert error.value.http_status == 200
+    assert requests == [NOTES_PATH]
+
+
+@pytest.mark.parametrize("status", [302, 403, 404, 429, 500])
+def test_release_notes_report_http_errors_without_following_redirects(
+    monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    headers = {"Location": "https://evil.example/"} if status == 302 else None
+    with serve_json(release_payload(), status, headers=headers) as (origin, requests):
+        monkeypatch.setattr(updates, "GITHUB_API_ORIGIN", origin)
+        with pytest.raises(UpdateCheckError) as error:
+            asyncio.run(read_release_notes(Update("1.10.0", TAG_URL)))
+
+    assert error.value.http_status == status
+    assert requests == [NOTES_PATH]
+    if status in (301, 302, 303, 307, 308):
+        assert "неожиданный ответ" in str(error.value)
+    else:
+        assert f"HTTP {status}" in str(error.value)
+
+
+def test_release_notes_reject_oversized_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = release_payload(body="x" * updates.MAX_RELEASE_NOTES_BYTES)
+    with serve_json(payload) as (origin, requests):
+        monkeypatch.setattr(updates, "GITHUB_API_ORIGIN", origin)
+        with pytest.raises(UpdateCheckError, match="слишком длинное") as error:
+            asyncio.run(read_release_notes(Update("1.10.0", TAG_URL)))
+
+    assert error.value.http_status == 200
+    assert requests == [NOTES_PATH]
+
+
+def test_release_notes_timeout_uses_the_update_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(updates, "CHECK_TIMEOUT", 0.001)
+    with socket.socket() as server:
+        server.bind(("127.0.0.1", 0))
+        server.listen()
+        port = server.getsockname()[1]
+        monkeypatch.setattr(updates, "GITHUB_API_ORIGIN", f"http://127.0.0.1:{port}")
+        with pytest.raises(UpdateCheckError, match="не ответил вовремя"):
+            asyncio.run(read_release_notes(Update("1.10.0", TAG_URL)))
+
+
+def test_release_notes_failure_does_not_affect_update_discovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with serve_json({"message": "Not Found"}, status=404) as (origin, _):
+        monkeypatch.setattr(updates, "GITHUB_API_ORIGIN", origin)
+        with pytest.raises(UpdateCheckError):
+            asyncio.run(read_release_notes(Update("1.10.0", TAG_URL)))
+
+    with serve(302, TAG_URL) as (url, requests):
+        monkeypatch.setattr(updates, "LATEST_RELEASE_URL", url)
+        release = asyncio.run(check_for_update("0.2.0"))
+
+    assert release == ReleaseCheck("1.10.0", 302)
+    assert requests == ["/releases/latest"]

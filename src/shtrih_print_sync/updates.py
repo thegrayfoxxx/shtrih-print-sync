@@ -4,6 +4,7 @@ import json
 import re
 import ssl
 import sys
+from asyncio import IncompleteReadError
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -24,11 +25,14 @@ from .config import write_json
 REPOSITORY = "thegrayfoxxx/shtrih-print-sync"
 RELEASES_PATH = f"/{REPOSITORY}/releases"
 GITHUB_ORIGIN = "https://github.com"
+GITHUB_API_ORIGIN = "https://api.github.com"
+RELEASE_NOTES_PATH = f"/repos/{REPOSITORY}/releases/tags/v"
 LATEST_RELEASE_URL = f"{GITHUB_ORIGIN}{RELEASES_PATH}/latest"
 INSTALLER_NAME = "ShtrihPrintSync-Setup.exe"
 VERSION = re.compile(r"(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})")
 REDIRECT_STATUS = (301, 302, 303, 307, 308)
 CHECK_TIMEOUT = 12
+MAX_RELEASE_NOTES_BYTES = 128 * 1024
 CHECK_CACHE = "update-check.json"
 
 
@@ -135,6 +139,69 @@ async def check_for_update(current_version: str) -> ReleaseCheck:
                 f"GitHub вернул неожиданный ответ (HTTP {status}).",
                 http_status=status,
             )
+    except TimeoutError:
+        raise UpdateCheckError("GitHub не ответил вовремя.") from None
+    except ClientSSLError as error:
+        raise UpdateCheckError(describe_update_tls_error(error)) from None
+    except ClientError:
+        raise UpdateCheckError("Не удалось подключиться к GitHub.") from None
+
+
+def _release_notes_text(payload: bytes, version: str, status: int) -> str:
+    unexpected = "GitHub вернул неожиданный ответ."
+    try:
+        data = json.loads(payload)
+    except (ValueError, RecursionError):
+        raise UpdateCheckError(unexpected, http_status=status) from None
+    if not isinstance(data, dict):
+        raise UpdateCheckError(unexpected, http_status=status)
+    if data.get("tag_name") != f"v{version}":
+        raise UpdateCheckError(
+            "GitHub вернул описание другой версии обновления.", http_status=status
+        )
+    if data.get("draft") is not False or data.get("prerelease") is not False:
+        raise UpdateCheckError(
+            "GitHub вернул описание нестабильного обновления.", http_status=status
+        )
+    body = data.get("body")
+    if body is None:
+        return ""
+    if not isinstance(body, str):
+        raise UpdateCheckError(unexpected, http_status=status)
+    return body
+
+
+async def read_release_notes(update: Update) -> str:
+    """Читает описание только стабильной версии из официального GitHub API."""
+    version_parts(update.version)
+    url = f"{GITHUB_API_ORIGIN}{RELEASE_NOTES_PATH}{update.version}"
+    try:
+        async with (
+            ClientSession(
+                timeout=ClientTimeout(total=CHECK_TIMEOUT),
+                connector=update_connector(),
+            ) as session,
+            session.get(url, allow_redirects=False) as response,
+        ):
+            status = response.status
+            if status >= 400:
+                raise UpdateCheckError(
+                    f"GitHub ответил ошибкой HTTP {status}.", http_status=status
+                )
+            if status != 200:
+                raise UpdateCheckError(
+                    f"GitHub вернул неожиданный ответ (HTTP {status}).",
+                    http_status=status,
+                )
+            length = response.content_length
+            too_long = "GitHub вернул слишком длинное описание обновления."
+            if length is not None and length > MAX_RELEASE_NOTES_BYTES:
+                raise UpdateCheckError(too_long, http_status=status)
+            try:
+                await response.content.readexactly(MAX_RELEASE_NOTES_BYTES + 1)
+            except IncompleteReadError as eof:
+                return _release_notes_text(eof.partial, update.version, status)
+            raise UpdateCheckError(too_long, http_status=status)
     except TimeoutError:
         raise UpdateCheckError("GitHub не ответил вовремя.") from None
     except ClientSSLError as error:

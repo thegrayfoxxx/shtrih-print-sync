@@ -120,6 +120,7 @@ class SettingsPage(QWidget):
     busy_changed = Signal(bool)
     update_requested = Signal()
     release_requested = Signal()
+    release_notes_requested = Signal()
     install_requested = Signal()
     update_preferences_saved = Signal()
 
@@ -984,6 +985,11 @@ class SettingsPage(QWidget):
         self._update_status = QLabel()
         self._update_status.setWordWrap(True)
         layout.addWidget(self._update_status)
+        self._update_wait = QLabel()
+        self._update_wait.setWordWrap(True)
+        self._update_wait.setObjectName("subtitle")
+        self._update_wait.hide()
+        layout.addWidget(self._update_wait)
         self._update_progress = QProgressBar()
         self._update_progress.setRange(0, 100)
         self._update_progress.setTextVisible(False)
@@ -1040,6 +1046,10 @@ class SettingsPage(QWidget):
         row.addWidget(self._copy_update_diagnostics)
         row.addStretch()
         layout.addLayout(row)
+        self._release_notes = icon_button("Что нового…", "view")
+        self._release_notes.clicked.connect(self.release_notes_requested.emit)
+        self._release_notes.hide()
+        layout.addWidget(self._release_notes)
         return panel
 
     def set_installed_version(self, version: str | None) -> None:
@@ -1062,6 +1072,11 @@ class SettingsPage(QWidget):
     def set_update_install(self, available: bool, enabled: bool) -> None:
         self._install_update.setVisible(available)
         self._install_update.setEnabled(available and enabled)
+
+    def set_update_context(self, message: str, *, notes_available: bool) -> None:
+        self._update_wait.setText(message)
+        self._update_wait.setVisible(bool(message))
+        self._release_notes.setVisible(notes_available)
 
     def set_can_auto_install(self, available: bool) -> None:
         self._auto_install_available = bool(available)

@@ -1444,6 +1444,43 @@ def test_diagnostics_settings_persist_from_gui(
         window.discard_and_close()
 
 
+def test_offline_help_keyboard_navigation_and_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qt: QApplication
+) -> None:
+    monkeypatch.setattr("shtrih_print_sync.gui.installed_version", lambda: "0.2.8")
+    storage = LocalSettings(tmp_path)
+    storage.set_admin_password("test-password")
+    config = _diagnostics_settings_data()
+    scales = config["scales"]
+    assert isinstance(scales, dict)
+    scales["back"] = {**scales["front"], "port": 1112, "name": "back"}
+    write_json(storage.path, config)
+    window = OperatorWindow(storage, None)
+    window.show()
+    try:
+        window.activateWindow()
+        wait_for(window.isActiveWindow)
+        QTest.keyClick(window, Qt.Key.Key_F1)
+        assert window.pages.currentWidget() is window.help_page
+        assert window.help_page.version_label.text() == "Установленная версия: 0.2.8"
+        assert window.help_page.scroll_area.hasFocus()
+        assert not window.settings._unlocked
+        assert window._update_job is None
+
+        QTest.keyClick(window, Qt.Key.Key_2, Qt.KeyboardModifier.ControlModifier)
+        assert window.pages.currentWidget() is window.journal
+        assert window.journal.search.hasFocus()
+        QTest.keyClick(window, Qt.Key.Key_1, Qt.KeyboardModifier.ControlModifier)
+        assert window.pages.currentWidget() is window.exchange
+        assert window.exchange.scales.hasFocus()
+        assert window.exchange.selected_keys() == []
+        QTest.keyClick(window.exchange.scales, Qt.Key.Key_Space)
+        assert window.exchange.selected_keys() == ["front"]
+        assert window.exchange.upload_button.isEnabled() and window.exchange.job is None
+    finally:
+        window.discard_and_close()
+
+
 def test_manual_update_check_shows_banner_and_opens_release(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qt: QApplication
 ) -> None:
@@ -1463,6 +1500,16 @@ def test_manual_update_check_shows_banner_and_opens_release(
         gate.wait(timeout=5)
         return release
 
+    notes_requested = 0
+
+    async def notes(update) -> str:
+        nonlocal notes_requested
+        assert update.version == "0.2.0"
+        notes_requested += 1
+        if notes_requested > 1:
+            raise UpdateCheckError("GitHub не ответил вовремя.")
+        return "Изменения <b>показываются текстом</b>."
+
     opened: list[str] = []
 
     def open_url(url: QUrl) -> bool:
@@ -1471,6 +1518,7 @@ def test_manual_update_check_shows_banner_and_opens_release(
 
     monkeypatch.setattr("shtrih_print_sync.gui.installed_version", lambda: "0.1.0")
     monkeypatch.setattr("shtrih_print_sync.gui.check_for_update", check)
+    monkeypatch.setattr("shtrih_print_sync.gui.read_release_notes", notes)
     monkeypatch.setattr(
         "shtrih_print_sync.gui.QDesktopServices",
         SimpleNamespace(openUrl=open_url),
@@ -1511,9 +1559,25 @@ def test_manual_update_check_shows_banner_and_opens_release(
         assert page._open_release.isVisible()
         assert page._open_release.isEnabled()
 
+        window.update_notes.click()
+        wait_for(lambda: window._notes_job is None)
+        assert window._notes_dialog.isVisible()
+        assert (
+            window._notes_text.toPlainText() == "Изменения <b>показываются текстом</b>."
+        )
+        window._notes_dialog.accept()
+        page._release_notes.click()
+        wait_for(lambda: window._notes_job is None)
+        assert "GitHub не ответил" in window._notes_text.toPlainText()
+        assert page._update_status.text() == "Доступна версия 0.2.0."
+        window._notes_dialog.accept()
         page._open_release.click()
         window.update_release.click()
         assert opened == [release_url, release_url]
+        window.update_later.click()
+        assert not window.update_notice.isVisible()
+        assert "отложено до перезапуска" in page._update_wait.text()
+        assert page._release_notes.isVisible()
         cached = load_cached_check(tmp_path)
         assert cached is not None and cached.release == release
         page._copy_update_diagnostics.click()
@@ -1610,7 +1674,7 @@ def test_update_download_shows_real_progress_and_waits_for_exchange(
         finish.set()
         wait_for(lambda: window._download_job is None)
         window.try_install_update()
-        assert "выгрузка ждёт подтверждения" in window.update_message.text()
+        assert "выгрузка ждёт подтверждения" in window.update_wait.text()
         assert not launched
         window.exchange.prepared_keys.clear()
         window.try_install_update()
