@@ -11,6 +11,7 @@ from queue import Empty, SimpleQueue
 from threading import Event
 from time import monotonic, time
 from typing import Any
+from uuid import uuid4
 
 from filelock import Timeout
 from PySide6.QtCore import Qt, QTimer, QUrl, Signal
@@ -23,25 +24,20 @@ from PySide6.QtGui import (
     QPen,
 )
 from PySide6.QtWidgets import (
-    QAbstractItemView,
     QApplication,
     QButtonGroup,
     QComboBox,
     QDialog,
     QFrame,
     QHBoxLayout,
-    QHeaderView,
-    QLabel,
     QMainWindow,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
     QProxyStyle,
     QPushButton,
-    QSplitter,
     QStackedWidget,
     QStyle,
-    QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
@@ -50,7 +46,7 @@ from PySide6.QtWidgets import (
 from .admin import SettingsPage
 from .catalog import CatalogResult
 from .config import Scale, Settings, parse_settings
-from .diagnostics import Trace, resolve_report
+from .diagnostics import Trace
 from .icons import app_icon, glyph_icon, icon_button
 from .jobs import (
     Action,
@@ -63,7 +59,19 @@ from .jobs import (
     prepare_upload,
     run_scales,
 )
-from .local import History, HistoryStatus, LocalSettings
+from .journal import JournalPage
+from .local import History, LocalSettings
+from .operator_widgets import (
+    ERROR_COLOR,
+    OK_COLOR,
+    PARTIAL_COLOR,
+    RESULT_COLOR,
+    first_line,
+    label,
+    local_time,
+    page_layout,
+    table,
+)
 from .update_package import (
     UpdateProgress,
     cleanup_old_installers,
@@ -99,10 +107,6 @@ PREPARED_MAX_AGE_SECONDS = 10 * 60
 # дополняющий — глина/терракота, ошибка — тёплая глина.
 PRIMARY_COLOR = QColor("#457B6D")
 PRIMARY_DARK = QColor("#2E534B")
-ERROR_COLOR = QColor("#A84E44")
-PARTIAL_COLOR = QColor("#825C23")
-OK_COLOR = QColor("#457B6D")
-RESULT_COLOR = QColor("#6E6053")
 WHITE = QColor("#FFFFFF")
 
 
@@ -145,57 +149,13 @@ def _package_dir() -> Path:
     return Path(__file__).resolve().parent
 
 
-def local_time(value: str) -> str:
-    return datetime.fromisoformat(value).astimezone().strftime("%d.%m.%Y %H:%M")
-
-
 def journal_target(key: str, scale: Scale) -> str:
     return f"{key}@{scale.host}:{scale.port}"
-
-
-def first_line(text: str) -> str:
-    lines = text.strip().splitlines()
-    return lines[0] if lines else ""
 
 
 def profile_title(settings: Settings, key: str) -> str:
     profile = settings.profiles.get(key)
     return (profile.title if profile is not None else None) or key
-
-
-def label(text: str, role: str = "") -> QLabel:
-    widget = QLabel(text)
-    widget.setTextFormat(Qt.TextFormat.PlainText)
-    widget.setWordWrap(True)
-    widget.setObjectName(role)
-    return widget
-
-
-def page_layout(widget: QWidget, title: str, description: str) -> QVBoxLayout:
-    layout = QVBoxLayout(widget)
-    layout.setContentsMargins(26, 22, 26, 22)
-    layout.setSpacing(14)
-    layout.addWidget(label(title, "pageTitle"))
-    if description:
-        layout.addWidget(label(description, "subtitle"))
-    return layout
-
-
-def table(columns: list[str], stretch_column: int) -> QTableWidget:
-    widget = QTableWidget(0, len(columns))
-    widget.setHorizontalHeaderLabels(columns)
-    widget.verticalHeader().hide()
-    widget.verticalHeader().setDefaultSectionSize(38)
-    widget.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-    widget.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-    widget.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-    widget.setAlternatingRowColors(True)
-    widget.horizontalHeader().setMinimumSectionSize(96)
-    widget.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-    widget.horizontalHeader().setSectionResizeMode(
-        stretch_column, QHeaderView.ResizeMode.Stretch
-    )
-    return widget
 
 
 class ExchangePage(QWidget):
@@ -229,6 +189,9 @@ class ExchangePage(QWidget):
         self.job_action = ""
         self.action: Action = "sync"
         self.history_failed = False
+        self.upload_run_id: str | None = None
+        self.check_run_id: str | None = None
+        self.upload_attempt = 0
         self.loading = False
         self.updating = False
         self.setup_section: str | None = None
@@ -373,6 +336,8 @@ class ExchangePage(QWidget):
             self.snapshot_read_at = None
             self.retry_keys.clear()
             self.active_keys.clear()
+            self.upload_run_id = None
+            self.check_run_id = None
             self.settings = None
             if not self.storage.path.exists():
                 self.setup_section = "source"
@@ -729,6 +694,7 @@ class ExchangePage(QWidget):
         self.prepared = None
         self.prepared_keys.clear()
         self.prepared_results.clear()
+        self.upload_run_id = None
         self.snapshot_keys.clear()
         self.snapshot_read_at = None
         self.retry_keys.clear()
@@ -777,6 +743,8 @@ class ExchangePage(QWidget):
         self.prepared_keys.clear()
         self.prepared_results.clear()
         self.snapshot_keys = keys.copy()
+        self.upload_run_id = uuid4().hex
+        self.upload_attempt = 0
         self.snapshot_read_at = datetime.now(UTC)
         self.snapshot_deadline = monotonic() + PREPARED_MAX_AGE_SECONDS
         self.retry_keys.clear()
@@ -816,7 +784,7 @@ class ExchangePage(QWidget):
             self._offer_fresh_group()
             return
         self.history_failed = False
-        self._start_upload(self._retry_ready())
+        self._start_upload(self._retry_ready(), retry=True)
 
     def _offer_fresh_group(self) -> None:
         settings = self.settings
@@ -839,7 +807,9 @@ class ExchangePage(QWidget):
         self._replace_checked(set(keys))
         self._start_prepare(keys)
 
-    def _start_upload(self, keys: list[str], *, continuing: bool = False) -> None:
+    def _start_upload(
+        self, keys: list[str], *, continuing: bool = False, retry: bool = False
+    ) -> None:
         settings = self.settings
         if (
             settings is None
@@ -855,6 +825,8 @@ class ExchangePage(QWidget):
         ]
         if not keys:
             return
+        if retry:
+            self.upload_attempt += 1
         self.job_action = "upload"
         self.action = "sync"
         self.active_keys = keys
@@ -909,6 +881,7 @@ class ExchangePage(QWidget):
             return
         self.job_action = "check"
         self.action = "check"
+        self.check_run_id = uuid4().hex
         self.active_keys = keys
         self.history_failed = False
         self.scales.clearSelection()
@@ -1004,9 +977,10 @@ class ExchangePage(QWidget):
             self.retry_keys = []
             for key in self.active_keys:
                 self.set_result(key, f"Ошибка подготовки · {message}", ERROR_COLOR)
+                self._record_failure("prepare", key, message)
             self.status.setText(f"Подготовка не выполнена. {message}")
             return
-        self.mark_unfinished()
+        self.mark_unfinished(message)
         if self.job_action == "upload":
             self.prepared_keys.clear()
             self.status.setText(
@@ -1016,12 +990,20 @@ class ExchangePage(QWidget):
         else:
             self.status.setText(f"Проверка прервана. {message}")
 
-    def mark_unfinished(self) -> None:
+    def mark_unfinished(self, message: str = "Операция не вернула результат.") -> None:
         for key in self.active_keys:
             if key not in self.outcomes:
-                self.set_result(key, "Не выполнено", ERROR_COLOR)
+                self.set_result(key, "Не выполнено", ERROR_COLOR, detail=message)
+                self._record_failure(self.action, key, message)
                 if self.action == "sync":
                     self.add_retry(key)
+
+    def _record_failure(self, action: HistoryAction, key: str, message: str) -> None:
+        assert self.settings is not None
+        scale = self.settings.scales[key]
+        self.record_outcome(
+            action, Outcome(key, scale.name, False, message), journal_target(key, scale)
+        )
 
     def add_retry(self, key: str) -> None:
         if key not in self.retry_keys:
@@ -1229,8 +1211,10 @@ class ExchangePage(QWidget):
     ) -> None:
         if self.history is None:
             return
+        run_id = self.check_run_id if action == "check" else self.upload_run_id
+        attempt = self.upload_attempt if action == "sync" else 0
         try:
-            self.history.record(action, outcome, target)
+            self.history.record(action, outcome, target, run_id=run_id, attempt=attempt)
         except sqlite3.Error:
             self.history_failed = True
 
@@ -1251,110 +1235,6 @@ class ExchangePage(QWidget):
 
     def open_settings(self) -> None:
         self.settings_requested.emit(self.setup_section or "source")
-
-
-class JournalPage(QWidget):
-    def __init__(self, history: History | None):
-        super().__init__()
-        self.history = history
-        self._selected_report = ""
-        layout = page_layout(self, "Журнал", "Последние выгрузки и проверки связи")
-        body = QSplitter(Qt.Orientation.Horizontal)
-        self.entries = table(["Дата", "Весы", "Операция", "Итог"], 1)
-        self.entries.setColumnWidth(0, 133)
-        self.entries.setColumnWidth(2, 95)
-        self.entries.setColumnWidth(3, 105)
-        self.entries.itemSelectionChanged.connect(self.show_entry)
-        body.addWidget(self.entries)
-        side = QWidget()
-        side_layout = QVBoxLayout(side)
-        side_layout.setContentsMargins(0, 0, 0, 0)
-        side_layout.setSpacing(6)
-        side_layout.addWidget(label("Подробности", "subtitle"))
-        self.details = QPlainTextEdit()
-        self.details.setReadOnly(True)
-        self.details.setPlaceholderText("Выберите операцию, чтобы увидеть подробности.")
-        self.details.setMinimumWidth(220)
-        side_layout.addWidget(self.details, 1)
-        self.copy_report = icon_button(
-            "Скопировать диагностику", "copy", "secondaryButton"
-        )
-        self.copy_report.setEnabled(False)
-        self.copy_report.clicked.connect(self.copy_diagnostics)
-        side_layout.addWidget(self.copy_report)
-        body.addWidget(side)
-        body.setStretchFactor(0, 3)
-        body.setStretchFactor(1, 2)
-        body.setCollapsible(0, False)
-        body.setCollapsible(1, False)
-        layout.addWidget(body, 1)
-
-    def reload(self) -> None:
-        self.entries.setRowCount(0)
-        self.show_entry()
-        if self.history is None:
-            self.details.setPlainText(
-                "Журнал недоступен. Выгрузка работает, исходный файл журнала сохранён."
-            )
-            return
-        try:
-            rows = self.history.recent_detailed()
-        except sqlite3.Error:
-            self.details.setPlainText("Не удалось прочитать журнал.")
-            return
-        for date, name, action, ok, result, report in rows:
-            row = self.entries.rowCount()
-            self.entries.insertRow(row)
-            verb = {
-                "sync": "Выгрузка",
-                "check": "Проверка",
-                "prepare": "Подготовка",
-            }.get(action, action)
-            status, color = {
-                HistoryStatus.SUCCESS: ("Успешно", OK_COLOR),
-                HistoryStatus.PARTIAL: ("Частично", PARTIAL_COLOR),
-                HistoryStatus.UNPROCESSED: ("Не обработано", RESULT_COLOR),
-            }.get(ok, ("Ошибка", ERROR_COLOR))
-            for column, text in enumerate((local_time(date), name, verb)):
-                self.entries.setItem(row, column, QTableWidgetItem(text))
-            entry = QTableWidgetItem(status)
-            entry.setData(
-                Qt.ItemDataRole.UserRole,
-                (f"{name}\n{verb} · {local_time(date)}\n\n{result}", report),
-            )
-            entry.setToolTip(first_line(result))
-            entry.setForeground(QColor(color))
-            if ok == HistoryStatus.SUCCESS:
-                entry.setIcon(glyph_icon("success"))
-            elif ok == HistoryStatus.ERROR:
-                entry.setIcon(glyph_icon("error", ERROR_COLOR.name()))
-            self.entries.setItem(row, 3, entry)
-        if rows:
-            self.entries.selectRow(0)
-        else:
-            self.entries.clearSelection()
-            self.details.setPlainText("Операций пока нет.")
-
-    def resolved_report(self, stored: str) -> str:
-        if not stored or self.history is None:
-            return ""
-        return resolve_report(self.history.path.parent, stored)
-
-    def show_entry(self) -> None:
-        selected = self.entries.selectedItems()
-        entry = self.entries.item(selected[0].row(), 3) if selected else None
-        text, stored = (
-            entry.data(Qt.ItemDataRole.UserRole) if entry is not None else ("", "")
-        )
-        self._selected_report = self.resolved_report(stored)
-        if self._selected_report:
-            text += f"\n\nДиагностика\n{self._selected_report}"
-        self.details.setPlainText(text)
-        self.copy_report.setEnabled(bool(self._selected_report))
-
-    def copy_diagnostics(self) -> None:
-        if self._selected_report:
-            QApplication.clipboard().setText(self._selected_report)
 
 
 class OperatorWindow(QMainWindow):

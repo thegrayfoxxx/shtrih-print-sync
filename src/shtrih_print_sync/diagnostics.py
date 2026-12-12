@@ -4,7 +4,7 @@ import json
 import logging
 import re
 import threading
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Iterable
 from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from datetime import UTC, datetime
 from pathlib import Path
@@ -123,30 +123,44 @@ def _rotation_candidates(directory: Path) -> list[tuple[Path, float, int]]:
     return candidates
 
 
-def _operation_records(directory: Path, op: str) -> list[dict[str, object]]:
-    """Читать сегменты от новых к старым, пока не найдено начало операции."""
-    records: list[dict[str, object]] = []
-    marker = f'"op":"{op}"'.encode()
+def _operations_records(
+    directory: Path, operations: set[str]
+) -> dict[str, list[dict[str, object]]]:
+    """Читать сегменты до начала всех запрошенных операций за один проход."""
+    records: dict[str, list[dict[str, object]]] = {op: [] for op in operations}
+    pending = {op.encode(): op for op in operations}
     for _, path in reversed(_segments(directory)):
-        segment: list[dict[str, object]] = []
+        if not pending:
+            break
+        segment: dict[str, list[dict[str, object]]] = {}
+        started: set[bytes] = set()
         try:
             with path.open("rb") as handle:
                 for line in handle:
-                    if marker not in line:
+                    _, _, field = line.partition(b'"op":"')
+                    encoded_op, _, _ = field.partition(b'"')
+                    op = pending.get(encoded_op)
+                    if op is None:
                         continue
                     try:
                         record = json.loads(line)
                     except ValueError:
                         continue
                     if isinstance(record, dict) and record.get("op") == op:
-                        segment.append(record)
+                        segment.setdefault(op, []).append(record)
+                        if record.get("type") == "start":
+                            started.add(encoded_op)
         except OSError:
             pass
-        records[:0] = segment
-        if any(record.get("type") == "start" for record in segment):
-            # Начало операции — первая её запись, старше него искать нечего.
-            break
+        for op, events in segment.items():
+            records[op][:0] = events
+        for encoded_op in started:
+            del pending[encoded_op]
     return records
+
+
+def _operation_records(directory: Path, op: str) -> list[dict[str, object]]:
+    return _operations_records(directory, {op})[op]
 
 
 class _LogStore:
@@ -520,12 +534,28 @@ def step(
 
 def resolve_report(directory: Path, stored: str) -> str:
     """Вернуть отчёт по ссылке ``trace:<id>``; старый текст пропустить как есть."""
-    if not stored:
-        return ""
-    if not stored.startswith("trace:"):
-        return stored
-    op = stored[len("trace:") :].strip()
-    if not op:
-        return "Отчёт недоступен: в ссылке не указан номер операции."
-    records = _operation_records(directory / LOG_DIRECTORY, op)
-    return _render_records(op, records)
+    return resolve_reports(directory, [stored]).get(stored, "")
+
+
+def resolve_reports(directory: Path, stored_reports: Iterable[str]) -> dict[str, str]:
+    """Вернуть уникальные отчёты в порядке ссылок, читая каждый сегмент один раз."""
+    unique = tuple(dict.fromkeys(stored for stored in stored_reports if stored))
+    references = {
+        stored: stored.removeprefix("trace:").strip()
+        for stored in unique
+        if stored.startswith("trace:")
+    }
+    operations = {op for op in references.values() if op}
+    records = (
+        _operations_records(directory / LOG_DIRECTORY, operations) if operations else {}
+    )
+    resolved = {}
+    for stored in unique:
+        op = references.get(stored)
+        if op is None:
+            resolved[stored] = stored
+        elif op:
+            resolved[stored] = _render_records(op, records[op])
+        else:
+            resolved[stored] = "Отчёт недоступен: в ссылке не указан номер операции."
+    return resolved

@@ -127,6 +127,10 @@ def test_retry_selects_only_failed_scales(
         on_scale_progress: Callable[[ScaleProgress], None] | None = None,
         stop_requested: Callable[[], bool] | None = None,
     ) -> None:
+        if action == "check":
+            for key in keys:
+                on_result(Outcome(key, settings.scales[key].name, True, "На связи."))
+            return
         assert prepared is not None
         assert prepared["retail"] is catalog
         runs.append(keys.copy())
@@ -210,6 +214,9 @@ def test_retry_selects_only_failed_scales(
         assert "back" in retry_summary and "front" not in retry_summary
         failed = app.scales.item(app.rows["back"], 3)
         assert failed is not None and failed.text() == "Ошибка · Тест"
+        app.check_button.click()
+        wait_for(lambda: app.job is None)
+        assert app.retry_button.isEnabled()
         back.setCheckState(Qt.CheckState.Unchecked)
         assert not app.retry_button.isEnabled()
         assert not app.write_summary
@@ -224,9 +231,22 @@ def test_retry_selects_only_failed_scales(
 
         window.nav_buttons[1].click()
         assert window.pages.currentWidget() is window.journal
-        assert window.journal.entries.rowCount() == len(history.recent())
+        assert window.journal.entries.rowCount() == 4
+        latest, check_run, *_ = history.recent_runs()
+        assert {entry.action for entry in check_run.entries} == {"check"}
+        assert [
+            (entry.action, entry.name, entry.attempt) for entry in latest.entries
+        ] == [
+            ("prepare", "front", 0),
+            ("prepare", "back", 0),
+            ("sync", "front", 0),
+            ("sync", "back", 0),
+            ("sync", "back", 1),
+        ]
         window.journal.copy_report.click()
-        assert qt.clipboard().text() == "Отчёт без секретов"
+        report = qt.clipboard().text()
+        assert "Повтор" in report and "front" in report and "back" in report
+        assert report.count("Отчёт без секретов") == 1
         window.nav_buttons[2].click()
         assert window.pages.currentWidget() is window.settings
         page = window.settings
@@ -1243,7 +1263,7 @@ def test_stop_after_current_weights_marks_remaining_unprocessed_and_resumes_fres
         page.hide()
 
 
-def test_journal_resolves_trace_reference_for_display_and_copy(
+def test_journal_copies_resolved_trace_and_result(
     tmp_path: Path, qt: QApplication
 ) -> None:
     with Trace("Проверка", tmp_path) as trace:
@@ -1257,7 +1277,7 @@ def test_journal_resolves_trace_reference_for_display_and_copy(
     journal.reload()
 
     text = journal.details.toPlainText()
-    assert "Метка отчёта" in text
+    assert "Итог" in text
     assert stored not in text
     assert journal.copy_report.isEnabled()
     journal.copy_report.click()
@@ -1273,10 +1293,11 @@ def test_journal_keeps_legacy_plain_report(tmp_path: Path, qt: QApplication) -> 
     journal = JournalPage(history)
     journal.reload()
 
-    assert stored in journal.details.toPlainText()
+    assert "Итог" in journal.details.toPlainText()
     assert journal.copy_report.isEnabled()
     journal.copy_report.click()
-    assert qt.clipboard().text() == stored
+    copied = qt.clipboard().text()
+    assert stored in copied and "Итог" in copied
 
 
 def test_journal_explains_lost_trace_after_rotation(
@@ -1302,7 +1323,52 @@ def test_journal_explains_lost_trace_after_rotation(
     assert journal.copy_report.isEnabled()
     journal.copy_report.click()
     copied = qt.clipboard().text()
-    assert copied and stored not in copied
+    assert "Итог" in copied and "недоступен" in copied and stored not in copied
+
+
+def test_journal_search_and_filters_include_preparation_failures(
+    tmp_path: Path, qt: QApplication
+) -> None:
+    history = History(tmp_path / "journal.sqlite3")
+    history.record(
+        "prepare",
+        Outcome("front", "Прилавок", True, "Товары получены"),
+        "front",
+        run_id="upload",
+    )
+    history.record(
+        "prepare",
+        Outcome("back", "Склад", False, "Нет цен для СКЛАДА"),
+        "back",
+        run_id="upload",
+    )
+    history.record(
+        "sync",
+        Outcome("front", "Прилавок", True, "Записано"),
+        "front",
+        run_id="upload",
+    )
+    history.record(
+        "check", Outcome("back", "Склад", True, "На связи"), "back", run_id="check"
+    )
+    journal = JournalPage(history)
+    journal.reload()
+    assert journal.entries.rowCount() == 2
+    journal.search.setText("нет цен для склада")
+    assert journal.entries.rowCount() == 1
+    assert "Записано" in journal.details.toPlainText()
+    journal.status_filter.setCurrentIndex(journal.status_filter.findData("error"))
+    assert journal.entries.rowCount() == 1
+    journal.operation_filter.setCurrentIndex(journal.operation_filter.findData("check"))
+    assert journal.entries.rowCount() == 0
+    assert not journal.copy_report.isEnabled()
+    journal.operation_filter.setCurrentIndex(journal.operation_filter.findData("sync"))
+    assert journal.entries.rowCount() == 1
+    assert journal.copy_report.isEnabled()
+    journal.copy_report.click()
+    report = qt.clipboard().text()
+    assert "Прилавок" in report and "Записано" in report
+    assert "Склад" in report and "Нет цен для СКЛАДА" in report
 
 
 def test_prepare_records_trace_reference_not_report(

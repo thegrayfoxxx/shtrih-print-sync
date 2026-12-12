@@ -7,6 +7,7 @@ import secrets
 import sqlite3
 from collections.abc import Mapping
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import IntEnum
 from pathlib import Path
@@ -24,6 +25,8 @@ RECOVERY_LENGTH = 28
 RECOVERY_GROUP = 4
 INVALID_RECOVERY_CODE = "Неверный или использованный код восстановления."
 DAMAGED_ADMIN = "Локальные данные входа в настройки повреждены."
+HISTORY_RESULTS = 1000
+HISTORY_RUNS = 100
 
 
 def password_hash(password: str, salt: bytes) -> str:
@@ -258,6 +261,24 @@ class HistoryStatus(IntEnum):
     UNPROCESSED = 3
 
 
+@dataclass(frozen=True)
+class JournalEntry:
+    completed_at: str
+    name: str
+    action: str
+    status: int
+    message: str
+    diagnostics: str
+    attempt: int
+    target: str = ""
+
+
+@dataclass(frozen=True)
+class JournalRun:
+    started_at: str
+    entries: tuple[JournalEntry, ...]
+
+
 class History:
     @classmethod
     def try_open(cls, path: Path) -> "History | None":
@@ -287,6 +308,16 @@ class History:
                 database.execute(
                     "ALTER TABLE results ADD COLUMN diagnostics TEXT NOT NULL DEFAULT ''"
                 )
+            if "run_id" not in columns:
+                # Legacy rows stay NULL: each becomes a separate one-entry run.
+                database.execute("ALTER TABLE results ADD COLUMN run_id TEXT")
+            if "attempt" not in columns:
+                database.execute(
+                    "ALTER TABLE results ADD COLUMN attempt INTEGER NOT NULL DEFAULT 0"
+                )
+            database.execute(
+                "CREATE INDEX IF NOT EXISTS results_run_id ON results(run_id)"
+            )
             # Старые версии записывали пропуски только в текст результата.
             database.execute(
                 """
@@ -301,7 +332,15 @@ class History:
                 (HistoryStatus.PARTIAL, HistoryStatus.SUCCESS),
             )
 
-    def record(self, action: HistoryAction, outcome: Outcome, target: str) -> None:
+    def record(
+        self,
+        action: HistoryAction,
+        outcome: Outcome,
+        target: str,
+        *,
+        run_id: str | None = None,
+        attempt: int = 0,
+    ) -> None:
         completed_at = datetime.now(UTC).isoformat(timespec="seconds")
         status = HistoryStatus.ERROR
         if outcome.unprocessed:
@@ -310,8 +349,8 @@ class History:
             status = HistoryStatus.PARTIAL if outcome.partial else HistoryStatus.SUCCESS
         with closing(sqlite3.connect(self.path)) as database, database:
             database.execute(
-                "INSERT INTO results (completed_at, target, name, action, ok, message, diagnostics) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO results (completed_at, target, name, action, ok, message, "
+                "diagnostics, run_id, attempt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     completed_at,
                     target,
@@ -320,11 +359,33 @@ class History:
                     status,
                     outcome.message,
                     outcome.diagnostics,
+                    run_id,
+                    attempt,
                 ),
             )
-            database.execute(
-                "DELETE FROM results WHERE id <= last_insert_rowid() - 1000"
+            self._trim(database)
+
+    @staticmethod
+    def _trim(database: sqlite3.Connection) -> None:
+        """Удалять только целые запуски, даже если их записи чередуются."""
+        boundary = database.execute(
+            "SELECT id FROM results ORDER BY id DESC LIMIT 1 OFFSET ?",
+            (HISTORY_RESULTS,),
+        ).fetchone()
+        if boundary is None:
+            return
+        (cutoff,) = boundary
+        database.execute(
+            """
+            DELETE FROM results
+            WHERE id <= ? AND (
+                run_id IS NULL OR run_id NOT IN (
+                    SELECT run_id FROM results WHERE id > ? AND run_id IS NOT NULL
+                )
             )
+            """,
+            (cutoff, cutoff),
+        )
 
     def last_successes(self) -> dict[str, str]:
         with closing(sqlite3.connect(self.path)) as database:
@@ -349,3 +410,42 @@ class History:
                     "FROM results ORDER BY id DESC LIMIT 100"
                 )
             )
+
+    def recent_runs(self) -> list[JournalRun]:
+        """Return recent runs, newest activity first, entries in insertion order."""
+        with closing(sqlite3.connect(self.path)) as database:
+            rows = list(
+                database.execute(
+                    """
+                    WITH run_keys AS (
+                        SELECT CASE
+                                   WHEN run_id IS NULL THEN 'row:' || id
+                                   ELSE 'run:' || run_id
+                               END AS run_key,
+                               MAX(id) AS last_id
+                        FROM results
+                        GROUP BY run_key
+                        ORDER BY last_id DESC
+                        LIMIT ?
+                    )
+                    SELECT k.run_key, k.last_id, r.completed_at, r.name, r.action,
+                           r.ok, r.message, r.diagnostics, r.attempt, r.target
+                    FROM results AS r
+                    JOIN run_keys AS k
+                      ON CASE
+                             WHEN r.run_id IS NULL THEN 'row:' || r.id
+                             ELSE 'run:' || r.run_id
+                         END = k.run_key
+                    ORDER BY r.id
+                    """,
+                    (HISTORY_RUNS,),
+                )
+            )
+        grouped: dict[str, tuple[int, list[JournalEntry]]] = {}
+        for run_key, last_id, *values in rows:
+            grouped.setdefault(run_key, (last_id, []))[1].append(JournalEntry(*values))
+        ordered = sorted(grouped.values(), key=lambda item: item[0], reverse=True)
+        return [
+            JournalRun(entries[0].completed_at, tuple(entries))
+            for _, entries in ordered
+        ]

@@ -18,7 +18,7 @@ from shtrih_print_sync import diagnostics, scale
 from shtrih_print_sync.catalog import Product
 from shtrih_print_sync.config import Scale, ScaleTransport
 from shtrih_print_sync.diagnostic_settings import LogSettings
-from shtrih_print_sync.diagnostics import Trace, resolve_report
+from shtrih_print_sync.diagnostics import Trace, resolve_report, resolve_reports
 from shtrih_print_sync.jobs import Outcome
 from shtrih_print_sync.local import History
 
@@ -312,6 +312,27 @@ def test_reference_resolves_and_reports_partial_rotation(tmp_path, monkeypatch):
     partial = resolve_report(tmp_path, reference)
     assert "Второе" in partial and "Третье" in partial
     assert "начало операции не сохранилось" in partial
+
+
+def test_grouped_diagnostics_keep_interleaved_operations_separate(tmp_path):
+    with Trace("Первая операция", tmp_path) as first:
+        first.note("Первое событие")
+        with Trace("Вторая операция", tmp_path) as second:
+            second.note("Второе событие")
+        first.note("Последнее событие")
+
+    missing = "trace:missing"
+    legacy = "Старый отчёт"
+    reports = resolve_reports(
+        tmp_path, [first.reference, second.reference, first.reference, missing, legacy]
+    )
+    assert list(reports) == [first.reference, second.reference, missing, legacy]
+    assert "Первое событие" in reports[first.reference]
+    assert "Последнее событие" in reports[first.reference]
+    assert "Второе событие" not in reports[first.reference]
+    assert "Второе событие" in reports[second.reference]
+    assert "недоступен" in reports[missing]
+    assert reports[legacy] == legacy
 
 
 def test_correlation_metadata_has_start_end_and_counts(tmp_path, monkeypatch):
