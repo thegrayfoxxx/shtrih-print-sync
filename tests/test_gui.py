@@ -23,8 +23,15 @@ from shtrih_print_sync.gui import (
     OperatorWindow,
     initialize_style,
 )
-from shtrih_print_sync.jobs import Action, Outcome, ScaleProgress, SecretReader
+from shtrih_print_sync.jobs import (
+    Action,
+    Outcome,
+    ScalePlanOutcome,
+    ScaleProgress,
+    SecretReader,
+)
 from shtrih_print_sync.local import History, HistoryStatus, LocalSettings, write_json
+from shtrih_print_sync.scale import WritePlanEntry
 from shtrih_print_sync.update_package import UpdateProgress
 from shtrih_print_sync.updates import (
     LATEST_RELEASE_URL,
@@ -282,6 +289,31 @@ def test_retry_selects_only_failed_scales(
         page._diagnostic_copy.click()
         assert "Канал: driver" in qt.clipboard().text()
         assert "test-secret" not in qt.clipboard().text()
+
+        def plan_scales(settings, keys, get_secret, *, diagnostics_directory):
+            assert keys == ["back"]
+            return [
+                ScalePlanOutcome(
+                    "back",
+                    settings.scales["back"].name,
+                    (
+                        WritePlanEntry(
+                            Product(42, 1234, "Яблоки", 12990), "changed", 11990
+                        ),
+                    ),
+                )
+            ]
+
+        with monkeypatch.context() as planning:
+            planning.setattr("shtrih_print_sync.admin.plan_scales", plan_scales)
+            page._select_key(page._scale_list, "back")
+            assert page._scale_plan.isEnabled()
+            page._scale_plan.click()
+            wait_for(lambda: page._write_plan_dialog.isVisible())
+            text = page._write_plan_output.toPlainText()
+            assert "back — план записи без изменения весов" in text
+            assert "119,90 → 129,90 ₽/кг" in text
+            page._write_plan_dialog.accept()
         page._tabs.setCurrentIndex(page._source_tab)
         page._source_button.click()
         page._source_url.setText("https://example.com/a/sbm/new")
@@ -468,6 +500,59 @@ def test_stale_retry_prepares_all_original_scales_instead_of_writing_old_prices(
         assert preparations == [["front", "back"], ["front", "back"]]
         assert runs[-1] == (["front", "back"], 11990)
         assert page.selected_keys() == ["front", "back"]
+    finally:
+        page.executor.shutdown(wait=True)
+
+
+def test_scale_group_only_selects_enabled_devices_until_upload_is_pressed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qt: QApplication
+) -> None:
+    storage = LocalSettings(tmp_path)
+    config = _diagnostics_settings_data()
+    scales = config["scales"]
+    assert isinstance(scales, dict)
+    scales["back"] = {**scales["front"], "port": 1112, "name": "back"}
+    scales["off"] = {**scales["front"], "port": 1113, "enabled": False}
+    config["scale_groups"] = {
+        "counter": {"name": "Прилавок", "members": ["front", "off"]},
+        "offline": {"name": "Отключённые", "members": ["off"]},
+    }
+    write_json(storage.path, config)
+    page = ExchangePage(storage, None)
+    writes: list[list[str]] = []
+
+    async def prepare(settings, keys, get_secret, *, trace):
+        assert keys == ["front"]
+        return {"retail": CatalogResult([Product(4, 1234, "Яблоки", 12990)], [])}
+
+    def exchange(settings, keys, action, get_secret, on_progress, on_result, **kwargs):
+        writes.append(keys)
+        on_result(Outcome("front", "front", True, "Тест"))
+
+    monkeypatch.setattr("shtrih_print_sync.gui.prepare_upload", prepare)
+    monkeypatch.setattr("shtrih_print_sync.gui.run_scales", exchange)
+    try:
+        assert page.selected_keys() == []
+        found = page.scale_group.findData("counter")
+        page.scale_group.setCurrentIndex(found)
+        assert page.scale_group.currentText() == "Прилавок (1 из 2)"
+        assert page.selected_keys() == ["front"]
+        assert page.job is None and not writes
+        page.upload_button.click()
+        assert not page.scale_group.isEnabled()
+        wait_for(lambda: page.job is None)
+        assert writes == [["front"]]
+        assert page.scale_group.currentData() == "counter"
+        back = page.scales.item(page.rows["back"], 0)
+        assert back is not None
+        back.setCheckState(Qt.CheckState.Checked)
+        assert page.scale_group.currentData() is None
+        assert page.selected_keys() == ["front", "back"]
+
+        page.scale_group.setCurrentIndex(page.scale_group.findData("offline"))
+        assert page.selected_keys() == []
+        assert not page.upload_button.isEnabled()
+        assert "нет включённых весов" in page.status.text()
     finally:
         page.executor.shutdown(wait=True)
 
@@ -695,6 +780,69 @@ def test_unf_wizard_previews_selected_price_before_saving(
             window.discard_and_close()
             server.shutdown()
             worker.join()
+
+
+def test_admin_manages_scale_groups_without_removing_member_scales(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qt: QApplication
+) -> None:
+    monkeypatch.setattr(
+        "shtrih_print_sync.local.WinVaultKeyring",
+        lambda: SimpleNamespace(get_password=lambda *_: "test-secret"),
+    )
+    storage = LocalSettings(tmp_path)
+    storage.set_admin_password("test-password")
+    config = _diagnostics_settings_data()
+    scales = config["scales"]
+    assert isinstance(scales, dict)
+    scales["off"] = {**scales["front"], "port": 1112, "enabled": False}
+    write_json(storage.path, config)
+    window = OperatorWindow(storage, None)
+    window.show()
+    try:
+        window.nav_buttons[2].click()
+        page = window.settings
+        page._auth_password.setText("test-password")
+        page._auth_button.click()
+        page._tabs.setCurrentIndex(page._scales_tab)
+        assert page._scale_groups_button.isEnabled()
+        page._scale_groups_button.click()
+        assert page._scale_groups_dialog.isVisible()
+        page._scale_group_name.setText("Прилавок")
+        for key in ("front", "off"):
+            page._scale_group_member_boxes[key].setChecked(True)
+        page._scale_group_save.click()
+        (group_id,) = parse_settings(storage.read()).scale_groups
+        assert window.exchange.scale_group.findData(group_id) > 0
+
+        page._scale_group_name.setText("Зал")
+        page._scale_group_save.click()
+        group = parse_settings(storage.read()).scale_groups[group_id]
+        assert group.name == "Зал"
+        assert group.members == ("front", "off")
+
+        page._scale_group_new.click()
+        page._scale_group_name.setText("зал")
+        page._scale_group_save.click()
+        assert "название уже используется" in page._scale_group_error.text()
+        assert list(parse_settings(storage.read()).scale_groups) == [group_id]
+
+        page._scale_groups_dialog.accept()
+        monkeypatch.setattr(page, "_confirm_removal", lambda _message: True)
+        page._select_key(page._scale_list, "off")
+        page._remove_scale()
+        assert parse_settings(storage.read()).scale_groups[group_id].members == (
+            "front",
+        )
+
+        page._scale_groups_button.click()
+        page._select_key(page._scale_group_list, group_id)
+        page._scale_group_delete.click()
+        saved = parse_settings(storage.read())
+        assert not saved.scale_groups
+        assert list(saved.scales) == ["front"]
+        assert window.exchange.scale_group.findData(group_id) == -1
+    finally:
+        window.discard_and_close()
 
 
 def _diagnostics_settings_data() -> dict[str, object]:

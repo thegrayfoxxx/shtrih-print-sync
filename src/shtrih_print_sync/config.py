@@ -4,7 +4,7 @@ import json
 import os
 import tomllib
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from functools import cache
 from ipaddress import IPv4Address
@@ -90,10 +90,17 @@ class Scale:
 
 
 @dataclass(frozen=True)
+class ScaleGroup:
+    name: str
+    members: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class Settings:
     source: Source
     profiles: dict[str, Profile]
     scales: dict[str, Scale]
+    scale_groups: dict[str, ScaleGroup] = field(default_factory=dict)
 
 
 def required(table: Mapping[str, object], key: str) -> str:
@@ -257,6 +264,38 @@ def load_profile(table: Mapping[str, object]) -> Profile:
     )
 
 
+def load_scale_groups(
+    table: Mapping[str, object], scale_ids: set[str]
+) -> dict[str, ScaleGroup]:
+    """Группы «Мои весы»: порядок разделов и участников сохраняется."""
+    groups: dict[str, ScaleGroup] = {}
+    names: set[str] = set()
+    for key, value in table.items():
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError(
+                "Группа весов: идентификатор должен быть непустой строкой."
+            )
+        group = section(value, key)
+        name = required(group, "name")
+        normalized_name = name.casefold()
+        if normalized_name in names:
+            raise ValueError(f"Группа весов «{name}»: название уже используется.")
+        names.add(normalized_name)
+        members = group.get("members")
+        if not isinstance(members, list):
+            raise ValueError(f"Группа весов «{name}»: укажите список весов.")
+        if any(not isinstance(member, str) or not member.strip() for member in members):
+            raise ValueError(
+                f"Группа весов «{name}»: найден неверный идентификатор весов."
+            )
+        unique_members = tuple(dict.fromkeys(members))
+        for member in unique_members:
+            if member not in scale_ids:
+                raise ValueError(f"Группа весов «{name}»: весы «{member}» не найдены.")
+        groups[key] = ScaleGroup(name, unique_members)
+    return groups
+
+
 def load_settings(path: Path) -> Settings:
     with path.open("rb") as file:
         return parse_settings(tomllib.load(file))
@@ -270,7 +309,8 @@ def parse_settings(data: Mapping[str, object]) -> Settings:
     }
     scales: dict[str, Scale] = {}
     endpoints: set[tuple[str, int]] = set()
-    for key, value in section(data.get("scales", {}), "scales").items():
+    raw_scales = section(data.get("scales", {}), "scales")
+    for key, value in raw_scales.items():
         scale = section(value, key)
         enabled = scale.get("enabled", True)
         if not isinstance(enabled, bool):
@@ -347,4 +387,7 @@ def parse_settings(data: Mapping[str, object]) -> Settings:
             lookup_new_plu_only=lookup_new_plu_only,
             udp_read_retries=udp_read_retries,
         )
-    return Settings(source, profiles, scales)
+    scale_groups = load_scale_groups(
+        section(data.get("scale_groups", {}), "scale_groups"), set(raw_scales)
+    )
+    return Settings(source, profiles, scales, scale_groups)

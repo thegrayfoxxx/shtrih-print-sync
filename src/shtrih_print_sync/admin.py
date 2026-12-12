@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QDialog,
     QFormLayout,
     QFrame,
     QHBoxLayout,
@@ -35,6 +36,7 @@ from .config import (
     MAX_UDP_READ_RETRIES,
     Scale,
     ScaleTransport,
+    Settings,
     load_profile,
     load_source,
     parse_settings,
@@ -52,11 +54,14 @@ from .diagnostics import Trace
 from .icons import glyph_icon, icon_button
 from .jobs import (
     SOURCE_ERRORS,
+    ScalePlanOutcome,
     SecretReader,
     describe_error,
+    format_write_plan,
     list_products,
     open_source,
     operation_lock,
+    plan_scales,
     preview_catalog,
 )
 from .local import LocalSettings
@@ -132,6 +137,7 @@ class SettingsPage(QWidget):
         self._source: dict[str, Any] = {}
         self._profiles: dict[str, Any] = {}
         self._scales: dict[str, Any] = {}
+        self._scale_groups: dict[str, Any] = {}
         self._pending: dict[str, str] = {}
         self._loaded = False
         self._unlocked = False
@@ -141,6 +147,7 @@ class SettingsPage(QWidget):
         self._editing_profile: str | None = None
         self._wizard_profile: str | None = None
         self._editing_scale: str | None = None
+        self._editing_scale_group: str | None = None
         self._auto_install_available = False
         self._build()
         self._lock()
@@ -463,16 +470,31 @@ class SettingsPage(QWidget):
         side = QVBoxLayout()
         self._scale_add = icon_button("Добавить весы…", "add", "primaryButton")
         self._scale_add.clicked.connect(lambda: self._open_scale_form(None))
+        self._scale_groups_button = icon_button(
+            "Группы весов…", "select", "secondaryButton"
+        )
+        self._scale_groups_button.setObjectName("scaleGroupsButton")
+        self._scale_groups_button.setToolTip(
+            "Именованные группы сохранённых весов. Настройка не запускает выгрузку."
+        )
+        self._scale_groups_button.clicked.connect(self._open_scale_groups)
+        side.addWidget(self._scale_add)
+        side.addWidget(self._scale_groups_button)
         edit = icon_button("Изменить…", "edit", "secondaryButton")
         edit.clicked.connect(self._edit_scale)
         remove = icon_button("Удалить из программы", "remove", "dangerButton")
         remove.clicked.connect(self._remove_scale)
-        side.addWidget(self._scale_add)
         side.addWidget(edit)
         self._scale_check = icon_button("Проверить связь", "diagnostics")
         self._scale_check.setToolTip("Проверить, отвечают ли весы. Данные не меняются.")
         self._scale_check.clicked.connect(self._check_selected_scale)
         side.addWidget(self._scale_check)
+        self._scale_plan = icon_button("План записи…", "view", "secondaryButton")
+        self._scale_plan.setToolTip(
+            "Сравнить товары и цены из 1С с каталогом выбранных весов без записи."
+        )
+        self._scale_plan.clicked.connect(self._run_write_plan)
+        side.addWidget(self._scale_plan)
         self._scale_diagnose = icon_button("Диагностика связи…", "diagnostics")
         self._scale_diagnose.setToolTip(
             "Прочитать существующий ПЛУ без записи и получить подробный отчёт."
@@ -483,6 +505,29 @@ class SettingsPage(QWidget):
         side.addStretch(1)
         row.addLayout(side)
         layout.addLayout(row)
+
+        self._write_plan_dialog = QDialog(self)
+        self._write_plan_dialog.setWindowTitle("План записи без изменений на весах")
+        self._write_plan_dialog.resize(480, 300)
+        plan_layout = QVBoxLayout(self._write_plan_dialog)
+        self._write_plan_output = QPlainTextEdit()
+        self._write_plan_output.setReadOnly(True)
+        plan_layout.addWidget(self._write_plan_output)
+        plan_buttons = QHBoxLayout()
+        copy_plan = icon_button("Скопировать план", "copy", "secondaryButton")
+        copy_plan.clicked.connect(
+            lambda: QApplication.clipboard().setText(
+                self._write_plan_output.toPlainText()
+            )
+        )
+        plan_buttons.addWidget(copy_plan)
+        plan_buttons.addStretch()
+        close_plan = icon_button("Закрыть", "back")
+        close_plan.clicked.connect(self._write_plan_dialog.accept)
+        plan_buttons.addWidget(close_plan)
+        plan_layout.addLayout(plan_buttons)
+
+        self._build_scale_groups_dialog()
 
         self._scale_form = QWidget()
         form = self._form(self._scale_form)
@@ -620,6 +665,238 @@ class SettingsPage(QWidget):
         self._scale_diagnostics.hide()
         self._scale_list.itemSelectionChanged.connect(self._scale_diagnostics.hide)
         return panel
+
+    def _build_scale_groups_dialog(self) -> None:
+        dialog = QDialog(self)
+        dialog.setObjectName("scaleGroupsDialog")
+        dialog.setWindowTitle("Группы весов")
+        dialog.resize(520, 430)
+        layout = QVBoxLayout(dialog)
+
+        hint = QLabel(
+            "Именованные группы помогают выбрать несколько весов. Отключённые "
+            "весы остаются в группе: после включения их состав не изменится."
+        )
+        hint.setObjectName("subtitle")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        row = QHBoxLayout()
+        self._scale_group_list = QListWidget()
+        self._scale_group_list.setObjectName("scaleGroupList")
+        self._scale_group_list.setMinimumWidth(190)
+        self._scale_group_list.setMinimumHeight(110)
+        self._scale_group_list.itemSelectionChanged.connect(
+            self._load_selected_scale_group
+        )
+        row.addWidget(self._scale_group_list, 1)
+
+        list_actions = QVBoxLayout()
+        self._scale_group_new = icon_button("Новая группа", "add", "secondaryButton")
+        self._scale_group_new.setObjectName("scaleGroupNewButton")
+        self._scale_group_new.clicked.connect(self._new_scale_group)
+        list_actions.addWidget(self._scale_group_new)
+        self._scale_group_delete = icon_button(
+            "Удалить группу", "remove", "dangerButton"
+        )
+        self._scale_group_delete.setObjectName("scaleGroupDeleteButton")
+        self._scale_group_delete.clicked.connect(self._delete_scale_group)
+        list_actions.addWidget(self._scale_group_delete)
+        list_actions.addStretch(1)
+        row.addLayout(list_actions)
+        layout.addLayout(row, 1)
+
+        form = self._form()
+        self._scale_group_name = QLineEdit()
+        self._scale_group_name.setObjectName("scaleGroupName")
+        self._scale_group_name.setPlaceholderText("Например, «Прилавок»")
+        self._scale_group_name.textChanged.connect(
+            lambda _text: self._set_error(self._scale_group_error, "")
+        )
+        form.addRow("Название группы", self._scale_group_name)
+        layout.addLayout(form)
+
+        members = QLabel("Весы в группе")
+        layout.addWidget(members)
+        self._scale_group_members = QWidget()
+        self._scale_group_members.setObjectName("scaleGroupMembers")
+        self._scale_group_members_layout = QVBoxLayout(self._scale_group_members)
+        self._scale_group_members_layout.setContentsMargins(0, 0, 0, 0)
+        self._scale_group_member_boxes: dict[str, QCheckBox] = {}
+        member_scroll = QScrollArea()
+        member_scroll.setWidgetResizable(True)
+        member_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        member_scroll.setWidget(self._scale_group_members)
+        member_scroll.setMinimumHeight(100)
+        layout.addWidget(member_scroll, 1)
+
+        self._scale_group_error = self._error_label()
+        layout.addWidget(self._scale_group_error)
+
+        buttons = QHBoxLayout()
+        self._scale_group_save = icon_button(
+            "Сохранить группу", "save", "primaryButton"
+        )
+        self._scale_group_save.setObjectName("scaleGroupSaveButton")
+        self._scale_group_save.clicked.connect(self._save_scale_group)
+        buttons.addWidget(self._scale_group_save)
+        buttons.addStretch(1)
+        close = icon_button("Закрыть", "back")
+        close.setObjectName("scaleGroupsCloseButton")
+        close.clicked.connect(dialog.accept)
+        buttons.addWidget(close)
+        layout.addLayout(buttons)
+
+        self._scale_groups_dialog = dialog
+
+    def _open_scale_groups(self) -> None:
+        if not self._scale_groups_dialog.isHidden():
+            self._scale_groups_dialog.raise_()
+            self._scale_group_name.setFocus()
+            return
+        self._set_error(self._scale_group_error, "")
+        selected = self._selected_key(self._scale_group_list)
+        self._refresh_scale_groups(selected)
+        if self._scale_groups:
+            if self._selected_key(self._scale_group_list) is None:
+                self._select_key(self._scale_group_list, next(iter(self._scale_groups)))
+        else:
+            self._new_scale_group()
+        self._scale_groups_dialog.open()
+
+    def _refresh_scale_groups(self, preferred: str | None = None) -> None:
+        current = (
+            preferred
+            if preferred is not None
+            else self._selected_key(self._scale_group_list)
+        )
+        self._scale_group_list.clear()
+        for key, entry in self._scale_groups.items():
+            group = entry if isinstance(entry, dict) else {}
+            item = QListWidgetItem(str(group.get("name", key)))
+            item.setData(Qt.ItemDataRole.UserRole, key)
+            self._scale_group_list.addItem(item)
+        if current is not None and any(
+            self._scale_group_list.item(row).data(Qt.ItemDataRole.UserRole) == current
+            for row in range(self._scale_group_list.count())
+        ):
+            self._select_key(self._scale_group_list, current)
+
+    def _load_selected_scale_group(self) -> None:
+        key = self._selected_key(self._scale_group_list)
+        if key is None:
+            return
+        entry = self._scale_groups.get(key)
+        group = entry if isinstance(entry, dict) else {}
+        members = group.get("members", [])
+        selected = (
+            {member for member in members if isinstance(member, str)}
+            if isinstance(members, list)
+            else set()
+        )
+        self._editing_scale_group = key
+        self._scale_group_name.setText(str(group.get("name", "")))
+        self._refresh_scale_group_members(selected)
+        self._set_error(self._scale_group_error, "")
+
+    def _new_scale_group(self) -> None:
+        self._scale_group_list.setCurrentRow(-1)
+        self._scale_group_list.clearSelection()
+        self._editing_scale_group = None
+        name = "Новая группа"
+        suffix = 2
+        used = {
+            str(entry.get("name", "")).strip().casefold()
+            for entry in self._scale_groups.values()
+            if isinstance(entry, dict)
+        }
+        while name.casefold() in used:
+            name = f"Новая группа {suffix}"
+            suffix += 1
+        self._scale_group_name.setText(name)
+        self._refresh_scale_group_members(set())
+        self._set_error(self._scale_group_error, "")
+        self._scale_group_name.setFocus()
+        self._scale_group_name.selectAll()
+
+    def _refresh_scale_group_members(self, selected: set[str]) -> None:
+        while (item := self._scale_group_members_layout.takeAt(0)) is not None:
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        self._scale_group_member_boxes = {}
+        if not self._scales:
+            hint = QLabel("Сначала добавьте весы на вкладке «Весы».")
+            hint.setObjectName("subtitle")
+            hint.setWordWrap(True)
+            self._scale_group_members_layout.addWidget(hint)
+        for key, entry in self._scales.items():
+            scale = entry if isinstance(entry, dict) else {}
+            name = str(scale.get("name", key))
+            state = " (отключены)" if not scale.get("enabled", True) else ""
+            box = QCheckBox(f"{name}{state}")
+            box.setObjectName(f"scaleGroupMember_{key}")
+            box.setChecked(key in selected)
+            box.toggled.connect(
+                lambda _checked: self._set_error(self._scale_group_error, "")
+            )
+            self._scale_group_member_boxes[key] = box
+            self._scale_group_members_layout.addWidget(box)
+        self._scale_group_members_layout.addStretch(1)
+
+    def _save_scale_group(self) -> None:
+        name = self._scale_group_name.text().strip()
+        key = self._editing_scale_group
+        members = [
+            scale_key
+            for scale_key, box in self._scale_group_member_boxes.items()
+            if box.isChecked()
+        ]
+        try:
+            if not name:
+                raise ValueError("Введите название группы весов.")
+            group_key = key or f"scale_group_{uuid4().hex}"
+            self._persist(
+                scale_groups={
+                    **self._scale_groups,
+                    group_key: {"name": name, "members": members},
+                }
+            )
+        except (OSError, ValueError) as error:
+            self._set_error(self._scale_group_error, describe_error(error))
+            return
+        self._editing_scale_group = group_key
+        self._set_error(self._scale_group_error, "")
+        self._refresh_scale_groups(group_key)
+        self._saved("Группа весов сохранена.")
+
+    def _delete_scale_group(self) -> None:
+        key = self._selected_key(self._scale_group_list)
+        if key is None:
+            return
+        if not self._confirm_removal(
+            "Удалить выбранную группу весов? Сами весы останутся в программе."
+        ):
+            return
+        try:
+            self._persist(
+                scale_groups={
+                    name: group
+                    for name, group in self._scale_groups.items()
+                    if name != key
+                }
+            )
+        except (OSError, ValueError) as error:
+            self._set_error(self._scale_group_error, describe_error(error))
+            return
+        if self._editing_scale_group == key:
+            self._editing_scale_group = None
+        self._set_error(self._scale_group_error, "")
+        remaining = next(iter(self._scale_groups), None)
+        self._refresh_scale_groups(remaining)
+        if remaining is None:
+            self._new_scale_group()
+        self._saved("Группа весов удалена. Весы остались в программе.")
 
     def _build_password_panel(self) -> QFrame:
         panel, layout = self._panel("Пароль настроек")
@@ -927,6 +1204,7 @@ class SettingsPage(QWidget):
         self._set_error(self._auth_error, "")
         self._set_error(self._password_error, "")
         self._set_error(self._operation_error, "")
+        self._scale_groups_dialog.hide()
         self._status.setText("Есть несохранённые изменения." if self.dirty else "")
         self._editor.hide()
         self._auth_panel.show()
@@ -1014,11 +1292,13 @@ class SettingsPage(QWidget):
             source = section(data.get("source"), "source")
             profiles = section(data.get("profiles"), "profiles")
             scales = section(data.get("scales"), "scales")
+            scale_groups = section(data.get("scale_groups", {}), "scale_groups")
         except (OSError, ValueError) as error:
             return describe_error(error)
         self._source = source
         self._profiles = profiles
         self._scales = scales
+        self._scale_groups = scale_groups
         self._pending.clear()
         self._loaded = True
         self._reset_forms()
@@ -1043,6 +1323,9 @@ class SettingsPage(QWidget):
         self._editing_scale = None
         self._scale_password.clear()
         self._set_error(self._scale_error, "")
+        self._scale_groups_dialog.hide()
+        self._editing_scale_group = None
+        self._set_error(self._scale_group_error, "")
         self._password_new.clear()
         self._password_confirm.clear()
         self._set_error(self._password_error, "")
@@ -1474,7 +1757,8 @@ class SettingsPage(QWidget):
             self._persist(
                 scales={
                     name: scale for name, scale in self._scales.items() if name != key
-                }
+                },
+                scale_groups=self._scale_groups_without(key),
             )
         except (OSError, ValueError) as error:
             self._set_error(self._scale_error, describe_error(error))
@@ -1486,6 +1770,19 @@ class SettingsPage(QWidget):
         self._set_error(self._scale_error, "")
         self._saved("Весы удалены из программы.")
 
+    def _scale_groups_without(self, key: str) -> dict[str, Any]:
+        groups: dict[str, Any] = {}
+        for group_key, entry in self._scale_groups.items():
+            if isinstance(entry, dict):
+                members = entry.get("members")
+                if isinstance(members, list):
+                    entry = {
+                        **entry,
+                        "members": [member for member in members if member != key],
+                    }
+            groups[group_key] = entry
+        return groups
+
     def _confirm_removal(self, text: str) -> bool:
         yes, no = QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No
         return (
@@ -1493,23 +1790,60 @@ class SettingsPage(QWidget):
             == yes
         )
 
-    def _selected_diagnostic_scale(self) -> Scale | None:
-        key = self._selected_key(self._scale_list)
-        if key is None:
-            return
+    def _read_settings_for_scale(self, key: str) -> Settings | None:
         try:
             entry = section(self._scales[key], key)
-            settings = parse_settings(
+            return parse_settings(
                 {
                     "source": self._source,
                     "profiles": self._profiles,
                     "scales": {key: {**entry, "enabled": True}},
                 }
             )
-            return settings.scales[key]
         except (KeyError, ValueError) as error:
             self._set_error(self._scale_error, describe_error(error))
             return None
+
+    def _selected_diagnostic_scale(self) -> Scale | None:
+        key = self._selected_key(self._scale_list)
+        if key is None or (settings := self._read_settings_for_scale(key)) is None:
+            return None
+        return settings.scales[key]
+
+    def _run_write_plan(self) -> None:
+        if not self._scale_plan.isEnabled():
+            return
+        key = self._selected_key(self._scale_list)
+        if key is None or (settings := self._read_settings_for_scale(key)) is None:
+            return
+        scale = settings.scales[key]
+        get_secret = self._snapshot_secrets()
+
+        def read(_: Trace) -> list[ScalePlanOutcome]:
+            return plan_scales(
+                settings,
+                [key],
+                get_secret,
+                diagnostics_directory=self.storage.path.parent,
+            )
+
+        def show(results: list[ScalePlanOutcome]) -> None:
+            (outcome,) = results
+            self._write_plan_output.setPlainText(format_write_plan(outcome))
+            self._status.setText(
+                "План записи не построен."
+                if outcome.error
+                else "Данные на весах не изменились."
+            )
+            self._write_plan_dialog.open()
+
+        self._start_read(
+            f"{scale.name}: сверяем товары и цены без записи…",
+            read,
+            show,
+            error_label=self._scale_error,
+            transport=scale.transport.value,
+        )
 
     def _check_selected_scale(self) -> None:
         scale = self._selected_diagnostic_scale()
@@ -1620,8 +1954,10 @@ class SettingsPage(QWidget):
         self._profile_wizard_button.setVisible(self._profile_form.isHidden())
         self._scale_add.setVisible(self._scale_form.isHidden())
         self._scale_add.setEnabled(enabled and bool(self._profiles))
+        self._scale_groups_button.setEnabled(enabled)
         can_check = enabled and self._selected_key(self._scale_list) is not None
         self._scale_check.setEnabled(can_check)
+        self._scale_plan.setEnabled(can_check and has_source)
         self._scale_diagnose.setEnabled(can_check)
         self._source_check.setEnabled(
             self._unlocked
@@ -1699,6 +2035,8 @@ class SettingsPage(QWidget):
         if scale_key is not None:
             self._select_key(self._scale_list, scale_key)
         self._update_actions_enabled()
+        if not self._scale_groups_dialog.isHidden():
+            self._refresh_scale_groups(self._editing_scale_group)
 
     def _profile_title(self, key: str) -> str:
         profile = self._profiles.get(key)
@@ -2030,13 +2368,15 @@ class SettingsPage(QWidget):
             "source": self._source,
             "profiles": self._profiles,
             "scales": self._scales,
+            "scale_groups": self._scale_groups,
         }
         data.update(changes)
         self.storage.save(data, self._pending)
-        self._source, self._profiles, self._scales = (
+        self._source, self._profiles, self._scales, self._scale_groups = (
             data["source"],
             data["profiles"],
             data["scales"],
+            data["scale_groups"],
         )
         self._pending.clear()
 

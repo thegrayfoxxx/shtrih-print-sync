@@ -6,6 +6,7 @@ from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from functools import partial
 from time import monotonic
+from typing import Literal
 
 from shtrih_print_sdk import (
     CatalogEntryResult,
@@ -27,6 +28,28 @@ from .diagnostics import Trace, error_summary, step
 
 class ScaleError(Exception):
     """Ошибка проверки или выгрузки на весы."""
+
+
+class PluConflict(ScaleError):
+    """Запись конкретного ПЛУ заблокирована проверкой."""
+
+
+type WritePlanStatus = Literal["new", "changed", "unchanged", "conflict"]
+
+
+@dataclass(frozen=True)
+class WritePlanEntry:
+    product: Product
+    status: WritePlanStatus
+    previous_price: int | None = None
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class CheckedRecord:
+    previous: ExtendedPlu | None
+    target: ExtendedPlu | None
+    conflict: str = ""
 
 
 @dataclass(frozen=True)
@@ -159,7 +182,7 @@ def read_matching_plu(client: ScaleClient, desired: ExtendedPlu) -> ExtendedPlu 
             return None
         raise
     if record.item_code != desired.item_code:
-        raise ScaleError(
+        raise PluConflict(
             f"ПЛУ {desired.number} занят другим товаром (код {record.item_code})."
         )
     return record
@@ -173,7 +196,7 @@ def check_item_code(client: ScaleClient, record: ExtendedPlu) -> None:
             raise
     else:
         if assigned != record.number:
-            raise ScaleError(
+            raise PluConflict(
                 f"Код товара {record.item_code} уже используется в ПЛУ {assigned}."
             )
 
@@ -197,8 +220,9 @@ def open_checked_scale(
     trace: Trace | None,
     *,
     on_progress: Callable[[str], None] | None = None,
-) -> tuple[ScaleClient, list[ExtendedPlu]]:
-    """Проверить весь ассортимент и вернуть открытый сеанс и изменённые записи."""
+    collect_conflicts: bool = False,
+) -> tuple[ScaleClient, list[CheckedRecord]]:
+    """Прочитать и проверить записи; при обычной выгрузке остановиться на конфликте."""
     report = on_progress or (lambda _message: None)
     report("Подключение к весам…")
     client = session.enter_context(open_scale(scale, password))
@@ -211,6 +235,8 @@ def open_checked_scale(
         attempt = 0
 
         def read_error_level(error: Exception) -> str:
+            if collect_conflicts and isinstance(error, PluConflict):
+                return "WARNING"
             if attempt < retries and isinstance(error, ResponseTimeoutError):
                 return "WARNING"
             return "ERROR"
@@ -243,7 +269,7 @@ def open_checked_scale(
                 session.close()
                 client = session.enter_context(open_scale(scale, password))
 
-    changes: list[ExtendedPlu] = []
+    checked: list[CheckedRecord] = []
     with step(trace, "Проверка перед записью"):
         report("Сверка ассортимента с весами…")
         capacity = bounded_integer(
@@ -259,35 +285,92 @@ def open_checked_scale(
         count = len(records)
         progress_step = max(1, count // 10)
         for position, record in enumerate(records, 1):
-            if record.number > capacity:
-                raise ScaleError(
-                    f"ПЛУ {record.number} превышает вместимость весов ({capacity})."
-                )
-            previous = read(
-                "Чтение расширенного ПЛУ",
-                partial(read_matching_plu, desired=record),
-                plu=record.number,
-            )
-            if previous is None or not scale.lookup_new_plu_only:
-                read(
-                    "Поиск по коду товара",
-                    partial(check_item_code, record=record),
+            previous = None
+            try:
+                if record.number > capacity:
+                    raise PluConflict(
+                        f"ПЛУ {record.number} превышает вместимость весов ({capacity})."
+                    )
+                previous = read(
+                    "Чтение расширенного ПЛУ",
+                    partial(read_matching_plu, desired=record),
                     plu=record.number,
                 )
-            target = record
-            if previous is not None:
-                target = replace(
-                    previous,
-                    name=record.name,
-                    second_name=record.second_name,
-                    price_minor=record.price_minor,
-                    piece_goods=False,
+                if previous is None or not scale.lookup_new_plu_only:
+                    read(
+                        "Поиск по коду товара",
+                        partial(check_item_code, record=record),
+                        plu=record.number,
+                    )
+            except PluConflict as error:
+                if not collect_conflicts:
+                    raise
+                checked.append(CheckedRecord(previous, None, str(error)))
+                if trace:
+                    trace.note(str(error), plu=record.number, level="WARNING")
+            else:
+                target = (
+                    record
+                    if previous is None
+                    else replace(
+                        previous,
+                        name=record.name,
+                        second_name=record.second_name,
+                        price_minor=record.price_minor,
+                        piece_goods=False,
+                    )
                 )
-            if target != previous:
-                changes.append(target)
+                checked.append(CheckedRecord(previous, target))
             if position == count or position % progress_step == 0:
                 report(f"Сверка ассортимента: {position} из {count}…")
-    return client, changes
+    return client, checked
+
+
+def plan_scale(
+    scale: Scale,
+    password: str,
+    products: list[Product],
+    *,
+    trace: Trace | None = None,
+    on_progress: Callable[[str], None] | None = None,
+) -> tuple[WritePlanEntry, ...]:
+    """Сверить записи с весами, не включая быструю загрузку и не записывая ПЛУ."""
+    products = validate_catalog(products)
+    records = [planned_product(product) for product in products]
+    try:
+        with ExitStack() as session:
+            _, checked = open_checked_scale(
+                session,
+                scale,
+                password,
+                records,
+                trace,
+                on_progress=on_progress,
+                collect_conflicts=True,
+            )
+    except SDKError as error:
+        raise ScaleError(f"Открытие канала: {describe_sdk_error(error)}") from error
+    return tuple(
+        _plan_entry(product, record)
+        for product, record in zip(products, checked, strict=True)
+    )
+
+
+def _plan_entry(product: Product, record: CheckedRecord) -> WritePlanEntry:
+    previous, target = record.previous, record.target
+    price = previous.price_minor if previous is not None else None
+    if target is None:
+        return WritePlanEntry(product, "conflict", price, record.conflict)
+    if previous is None:
+        return WritePlanEntry(product, "new")
+    if target == previous:
+        return WritePlanEntry(product, "unchanged", price)
+    changes = []
+    if (previous.name, previous.second_name) != (target.name, target.second_name):
+        changes.append("наименование")
+    if previous.piece_goods != target.piece_goods:
+        changes.append("признак весового товара")
+    return WritePlanEntry(product, "changed", price, ", ".join(changes))
 
 
 @contextmanager
@@ -401,9 +484,14 @@ def _upload_scale(
     writing = False
     try:
         with ExitStack() as session:
-            client, changes = open_checked_scale(
+            client, checked = open_checked_scale(
                 session, scale, password, records, trace, on_progress=on_progress
             )
+            changes = [
+                record.target
+                for record in checked
+                if record.target is not None and record.target != record.previous
+            ]
             confirmed = len(records) - len(changes)
             if not changes:
                 report(f"Изменений нет: подтверждено {confirmed} из {total}.")

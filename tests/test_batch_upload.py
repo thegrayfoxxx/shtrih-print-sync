@@ -90,6 +90,70 @@ class FakeScale:
         return SimpleNamespace(entries=tuple(entries))
 
 
+def test_write_plan_lists_conflicts_and_changes_without_writing(tmp_path, monkeypatch):
+    products = [Product(plu, 100 + plu, f"Товар {plu}", 12900) for plu in range(1, 7)]
+    fake = FakeScale(
+        [
+            ExtendedPlu(number=2, item_code=102, name="Товар 2", price_minor=11900),
+            scale_module.planned_product(products[2]),
+            ExtendedPlu(number=4, item_code=204, name="Чужой товар", price_minor=9000),
+            ExtendedPlu(number=7, item_code=105, name="Чужой товар", price_minor=9000),
+        ],
+        capacity=5,
+    )
+    saved = fake.records.copy()
+    monkeypatch.setattr(scale_module, "open_scale", lambda *_: nullcontext(fake))
+    monkeypatch.setattr(jobs, "operation_lock", lambda _name: nullcontext())
+
+    async def prepare(settings, keys, get_secret, *, trace):
+        return {"retail": CatalogResult(products, ["Без цены"])}
+
+    monkeypatch.setattr(jobs, "prepare_upload", prepare)
+    device = replace(DEVICE, batch_upload=True, fast_load=True)
+    (result,) = jobs.plan_scales(
+        Settings(SOURCE, {"retail": PROFILE}, {"scale": device}),
+        ["scale"],
+        lambda _env: "1234",
+        diagnostics_directory=tmp_path,
+    )
+
+    assert not result.ok
+    assert [entry.status for entry in result.entries] == [
+        "new",
+        "changed",
+        "unchanged",
+        "conflict",
+        "conflict",
+        "conflict",
+    ]
+    assert result.entries[1].previous_price == 11900
+    assert "занят другим товаром" in result.entries[3].reason
+    assert "уже используется в ПЛУ 7" in result.entries[4].reason
+    assert "превышает вместимость" in result.entries[5].reason
+    assert result.skipped == ("Без цены",)
+    assert "119,00 → 129,00 ₽/кг" in jobs.format_write_plan(result)
+    assert fake.records == saved and fake.events == []
+
+
+def test_write_plan_timeout_is_not_returned_as_a_complete_plan(monkeypatch):
+    class OfflineDuringRead(FakeScale):
+        def read_extended_plu(self, plu):
+            if plu == 2:
+                raise ResponseTimeoutError()
+            return super().read_extended_plu(plu)
+
+    fake = OfflineDuringRead()
+    monkeypatch.setattr(scale_module, "open_scale", lambda *_: nullcontext(fake))
+    with pytest.raises(scale_module.ScaleError, match="Истекло время ожидания"):
+        scale_module.plan_scale(
+            replace(DEVICE, udp_read_retries=0, fast_load=True),
+            "1234",
+            [Product(1, 101, "Яблоки", 12900), Product(2, 102, "Груши", 11900)],
+        )
+    assert fake.plu_reads == Counter({1: 1})
+    assert fake.events == []
+
+
 def _run_scales(
     tmp_path, monkeypatch, fake, device, products, *, on_scale_progress=None
 ):

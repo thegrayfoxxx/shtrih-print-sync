@@ -18,7 +18,14 @@ from .catalog import CatalogResult
 from .config import Profile, Settings, Source
 from .diagnostics import Trace, step
 from .odata import product_key, read_catalog, read_rows
-from .scale import ScaleError, check_scale, upload_scale, upload_scale_batch
+from .scale import (
+    ScaleError,
+    WritePlanEntry,
+    check_scale,
+    plan_scale,
+    upload_scale,
+    upload_scale_batch,
+)
 
 type SecretReader = Callable[[str], str]
 type Action = Literal["check", "sync"]
@@ -43,6 +50,21 @@ class ScaleProgress:
     message: str
     index: int
     total: int
+
+
+@dataclass(frozen=True)
+class ScalePlanOutcome:
+    key: str
+    name: str
+    entries: tuple[WritePlanEntry, ...] = ()
+    skipped: tuple[str, ...] = ()
+    error: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return not self.error and all(
+            entry.status != "conflict" for entry in self.entries
+        )
 
 
 def data_dir() -> Path:
@@ -156,6 +178,110 @@ async def prepare_upload(
             return await prepare_profiles(settings, profiles, get_secret, trace=trace)
     except SOURCE_ERRORS as error:
         return dict.fromkeys(profiles, describe_error(error))
+
+
+def plan_scales(
+    settings: Settings,
+    keys: list[str],
+    get_secret: SecretReader,
+    *,
+    on_progress: Callable[[str], None] | None = None,
+    diagnostics_directory: Path | None = None,
+) -> list[ScalePlanOutcome]:
+    if not keys:
+        return []
+    directory = (
+        diagnostics_directory if diagnostics_directory is not None else data_dir()
+    )
+    report = on_progress or (lambda _message: None)
+    outcomes: list[ScalePlanOutcome] = []
+    with operation_lock("exchange"):
+        report("Чтение товаров и цен из 1С…")
+        with Trace("Подготовка плана записи", directory) as trace:
+            catalogs = asyncio.run(
+                prepare_upload(settings, keys, get_secret, trace=trace)
+            )
+        for key in keys:
+            scale = settings.scales[key]
+            catalog = catalogs[scale.profile]
+            if isinstance(catalog, str):
+                outcomes.append(
+                    ScalePlanOutcome(key, scale.name, error=f"1С: {catalog}")
+                )
+                continue
+            with Trace(
+                "План записи", directory, transport=scale.transport.value
+            ) as trace:
+                try:
+                    entries = plan_scale(
+                        scale,
+                        get_secret(scale.password_env),
+                        catalog.products,
+                        trace=trace,
+                        on_progress=lambda message, name=scale.name: report(
+                            f"{name}: {message}"
+                        ),
+                    )
+                except (OSError, ValueError, ScaleError) as error:
+                    result = ScalePlanOutcome(
+                        key, scale.name, error=describe_error(error)
+                    )
+                else:
+                    result = ScalePlanOutcome(
+                        key, scale.name, entries, tuple(catalog.skipped)
+                    )
+            outcomes.append(result)
+    return outcomes
+
+
+def format_write_plan(outcome: ScalePlanOutcome) -> str:
+    heading = f"{outcome.name} — план записи без изменения весов"
+    if outcome.error:
+        return f"{heading}\nПлан не построен: {outcome.error}"
+
+    titles = {
+        "new": "Новые",
+        "changed": "Изменятся",
+        "unchanged": "Совпадают",
+        "conflict": "Конфликты",
+    }
+    sections: dict[str, list[str]] = {status: [] for status in titles}
+    for entry in outcome.entries:
+        product = entry.product
+        line = f"ПЛУ {product.plu} · код {product.code} · {product.name}"
+        if entry.status != "conflict":
+            price = _plan_price(product.price_kopecks)
+            if (
+                entry.previous_price is not None
+                and entry.previous_price != product.price_kopecks
+            ):
+                price = f"{_plan_price(entry.previous_price)} → {price}"
+            line += f" · {price} ₽/кг"
+        if entry.reason:
+            line += f" · {entry.reason}"
+        sections[entry.status].append(line)
+
+    totals = " · ".join(
+        f"{title}: {len(sections[status])}" for status, title in titles.items()
+    )
+    lines = [heading, totals + f" · Пропущено в 1С: {len(outcome.skipped)}"]
+    if sections["conflict"]:
+        lines.append(
+            "Сначала устраните конфликты: обычная выгрузка на эти весы остановится до записи."
+        )
+    if outcome.skipped:
+        lines.extend(
+            ("", "Пропущенные товары (прежние записи остаются):", *outcome.skipped)
+        )
+    for status in ("conflict", "new", "changed", "unchanged"):
+        if sections[status]:
+            lines.extend(("", titles[status] + ":", *sections[status]))
+    return "\n".join(lines)
+
+
+def _plan_price(kopecks: int) -> str:
+    rubles, kopecks = divmod(kopecks, 100)
+    return f"{rubles},{kopecks:02d}"
 
 
 def run_scales(

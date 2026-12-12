@@ -13,6 +13,7 @@ from shtrih_print_sync.scale import (
     UploadResult,
     check_scale,
     open_scale,
+    plan_scale,
     upload_scale,
     upload_scale_batch,
 )
@@ -59,6 +60,17 @@ def test_exchange_with_emulator(transport: ScaleTransport) -> None:
         upload_scale(scale, "30", [cheaper, collision])
     with pytest.raises(ScaleError, match="уже используется в ПЛУ"):
         upload_scale(scale, "30", [cheaper, Product(3, 2345, oranges.name, 18905)])
+    plan = plan_scale(
+        replace(scale, fast_load=True, batch_upload=True),
+        "30",
+        [cheaper, collision, Product(3, 3456, "Груши", 9890)],
+    )
+    assert [entry.status for entry in plan] == ["changed", "conflict", "new"]
+    assert plan[0].previous_price == apples.price_kopecks
+    (still_new,) = plan_scale(scale, "30", [plan[2].product])
+    assert still_new.status == "new"
+    with open_scale(scale, "30") as client:
+        assert not client.read_mode().mode_flags & (1 << 14)
     assert upload_scale(scale, "30", [apples, oranges]) == UploadResult(2, 0)
     assert upload_scale(scale, "30", [cheaper]) == UploadResult(1, 1)
 

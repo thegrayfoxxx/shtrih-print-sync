@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from shtrih_print_sync.config import load_settings
+from shtrih_print_sync.config import ScaleGroup, load_settings
 from shtrih_print_sync.diagnostic_settings import (
     LogSettings,
     load_log_settings,
@@ -150,3 +150,84 @@ def test_udp_read_retries_toml_bounds(
             load_settings(config)
     else:
         assert load_settings(config).scales["counter"].udp_read_retries == expected
+
+
+def test_scale_groups_are_optional_ordered_and_allow_empty_and_disabled(
+    tmp_path: Path,
+) -> None:
+    example = Path(__file__).resolve().parents[1] / "config.example.toml"
+    config = tmp_path / "settings.toml"
+    content = example.read_text(encoding="utf-8")
+    config.write_text(content, encoding="utf-8")
+    assert load_settings(config).scale_groups == {}
+
+    config.write_text(
+        content
+        + """
+[scales."archive "]
+name = "Архив"
+host = "127.0.0.2"
+port = 1112
+password_env = "SHTRIH_ARCHIVE_PASSWORD"
+profile = "retail"
+enabled = false
+
+[scale_groups.floor]
+name = "Торговый зал"
+members = ["counter", "archive ", "counter"]
+
+[scale_groups.empty]
+name = "Пустая"
+members = []
+""",
+        encoding="utf-8",
+    )
+    settings = load_settings(config)
+    assert list(settings.scale_groups) == ["floor", "empty"]
+    assert settings.scale_groups["floor"] == ScaleGroup(
+        "Торговый зал", ("counter", "archive ")
+    )
+    assert settings.scale_groups["empty"] == ScaleGroup("Пустая", ())
+    assert "archive " not in settings.scales
+
+
+@pytest.mark.parametrize(
+    ("group", "message"),
+    [
+        (
+            '[scale_groups.first]\nname = "Зал"\nmembers = []\n'
+            '[scale_groups.second]\nname = "зал"\nmembers = []\n',
+            "название уже используется",
+        ),
+        (
+            '[scale_groups.floor]\nname = "   "\nmembers = []\n',
+            "«name»",
+        ),
+        (
+            '[scale_groups.floor]\nname = "Зал"\nmembers = ["missing"]\n',
+            "весы «missing» не найдены",
+        ),
+        (
+            '[scale_groups.floor]\nname = "Зал"\nmembers = "counter"\n',
+            "укажите список весов",
+        ),
+        (
+            '[scale_groups.floor]\nname = "Зал"\n',
+            "укажите список весов",
+        ),
+        (
+            '[scale_groups.floor]\nname = "Зал"\nmembers = [" "]\n',
+            "неверный идентификатор весов",
+        ),
+    ],
+)
+def test_scale_groups_reject_invalid_entries(
+    tmp_path: Path, group: str, message: str
+) -> None:
+    example = Path(__file__).resolve().parents[1] / "config.example.toml"
+    config = tmp_path / "settings.toml"
+    config.write_text(
+        example.read_text(encoding="utf-8") + "\n" + group, encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match=message):
+        load_settings(config)

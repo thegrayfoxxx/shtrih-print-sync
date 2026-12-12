@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QButtonGroup,
+    QComboBox,
     QDialog,
     QFrame,
     QHBoxLayout,
@@ -292,6 +293,13 @@ class ExchangePage(QWidget):
         selection.setSpacing(8)
         self.selection_label = label("", "subtitle")
         selection.addWidget(self.selection_label)
+        self.scale_group = QComboBox()
+        self.scale_group.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.scale_group.setMinimumContentsLength(8)
+        self.scale_group.currentIndexChanged.connect(self._select_scale_group)
+        selection.addWidget(self.scale_group, 1)
         selection.addStretch()
         self.select_all_button = icon_button("Все", "select", "secondaryButton")
         self.select_all_button.setToolTip("Отметить все весы")
@@ -400,6 +408,17 @@ class ExchangePage(QWidget):
                         last = self.last_success.get(journal_target(key, scale))
                         self._set_last_success(row, last)
                     self._show_ready_status()
+            self.scale_group.clear()
+            self.scale_group.addItem("Мои весы: вручную")
+            if self.settings is not None:
+                for key, group in self.settings.scale_groups.items():
+                    available = len(self.rows.keys() & set(group.members))
+                    count = (
+                        f"{available} из {len(group.members)}"
+                        if available != len(group.members)
+                        else str(available)
+                    )
+                    self.scale_group.addItem(f"{group.name} ({count})", key)
         finally:
             self.loading = False
         self.update_buttons()
@@ -508,6 +527,13 @@ class ExchangePage(QWidget):
         self.check_button.setVisible(bool(self.rows) and not ready)
         self.scales.setVisible(bool(self.rows))
         self.selection_bar.setVisible(bool(self.rows) and not confirm)
+        groups_available = self.scale_group.count() > 1
+        self.selection_label.setVisible(not groups_available)
+        self.scale_group.setVisible(groups_available)
+        self.scale_group.setToolTip(
+            f"{self.scale_group.currentText()}\nВыбрано: {len(selected)}"
+        )
+        self.scale_group.setEnabled(not busy)
         self.select_all_button.setVisible(len(self.rows) > 1)
         self.clear_selection_button.setVisible(len(self.rows) > 1)
         self.upload_button.setEnabled(
@@ -623,9 +649,32 @@ class ExchangePage(QWidget):
     def check_changed(self, item: QTableWidgetItem) -> None:
         if self.loading or self.updating or item.column() != 0:
             return
+        self.scale_group.setCurrentIndex(0)
         if self.prepared_keys:
             self.invalidate_prepare("Выбор весов изменён. Запустите новую выгрузку.")
-        self.update_buttons()
+        else:
+            self.update_buttons()
+
+    def _select_scale_group(self) -> None:
+        settings = self.settings
+        group_key = self.scale_group.currentData()
+        if self.loading or self.job is not None or settings is None:
+            return
+        if group_key is None:
+            self.update_buttons()
+            self._show_ready_status()
+            return
+        group = settings.scale_groups[group_key]
+        keys = self.rows.keys() & set(group.members)
+        self._replace_checked(keys)
+        if self.prepared_keys:
+            self.invalidate_prepare("Группа весов изменена. Запустите новую выгрузку.")
+        else:
+            self.update_buttons()
+            if keys:
+                self.status.setText("Проверьте выбранные весы перед выгрузкой.")
+        if not keys:
+            self.status.setText("В выбранной группе нет включённых весов.")
 
     def select_all(self) -> None:
         self._set_all_checked(True)
@@ -636,19 +685,26 @@ class ExchangePage(QWidget):
     def _set_all_checked(self, checked: bool) -> None:
         if self.job is not None:
             return
-        state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
-        self.updating = True
-        try:
-            for row in range(self.scales.rowCount()):
-                item = self.scales.item(row, 0)
-                if item is not None:
-                    item.setCheckState(state)
-        finally:
-            self.updating = False
+        self.scale_group.setCurrentIndex(0)
+        self._replace_checked(set(self.rows) if checked else set())
         if self.prepared_keys:
             self.invalidate_prepare("Выбор весов изменён. Запустите новую выгрузку.")
         else:
             self.update_buttons()
+
+    def _replace_checked(self, keys: set[str]) -> None:
+        self.updating = True
+        try:
+            for key, row in self.rows.items():
+                item = self.scales.item(row, 0)
+                if item is not None:
+                    item.setCheckState(
+                        Qt.CheckState.Checked
+                        if key in keys
+                        else Qt.CheckState.Unchecked
+                    )
+        finally:
+            self.updating = False
 
     def invalidate_prepare(self, message: str = "") -> None:
         self.prepared = None
@@ -760,19 +816,8 @@ class ExchangePage(QWidget):
         message.setDefaultButton(no)
         if message.exec() != yes:
             return
-        self.updating = True
-        try:
-            group = set(keys)
-            for key, row in self.rows.items():
-                item = self.scales.item(row, 0)
-                if item is not None:
-                    item.setCheckState(
-                        Qt.CheckState.Checked
-                        if key in group
-                        else Qt.CheckState.Unchecked
-                    )
-        finally:
-            self.updating = False
+        self.scale_group.setCurrentIndex(0)
+        self._replace_checked(set(keys))
         self._start_prepare(keys)
 
     def _start_upload(self, keys: list[str], *, continuing: bool = False) -> None:

@@ -12,7 +12,9 @@ from .jobs import (
     SOURCE_ERRORS,
     Outcome,
     describe_error,
+    format_write_plan,
     open_source,
+    plan_scales,
     preview_catalog,
     run_scales,
 )
@@ -63,6 +65,11 @@ def run(args: argparse.Namespace) -> int:
                 print(item, file=sys.stderr)
         return 0
 
+    if args.command == "plan":
+        results = plan_scales(settings, select_scales(settings, args.target), secret)
+        print("\n\n".join(format_write_plan(result) for result in results))
+        return int(any(not result.ok for result in results))
+
     failed = False
 
     def show_result(outcome: Outcome) -> None:
@@ -103,6 +110,10 @@ def main() -> int:
         "check", help="Проверить соединение с весами без записи"
     )
     check.add_argument("target", nargs="?", help="Идентификатор весов")
+    plan = commands.add_parser(
+        "plan", help="Сравнить товары и цены из 1С с весами без записи"
+    )
+    plan.add_argument("target", nargs="?", help="Идентификатор весов")
     sync = commands.add_parser("sync", help="Выгрузить товары")
     sync.add_argument("target", nargs="?", help="Идентификатор весов")
     try:
