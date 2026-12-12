@@ -155,7 +155,15 @@ def test_write_plan_timeout_is_not_returned_as_a_complete_plan(monkeypatch):
 
 
 def _run_scales(
-    tmp_path, monkeypatch, fake, device, products, *, on_scale_progress=None
+    tmp_path,
+    monkeypatch,
+    fake,
+    device,
+    products,
+    *,
+    on_scale_progress=None,
+    action="sync",
+    stop_requested=None,
 ):
     monkeypatch.setattr(scale_module, "open_scale", lambda *_: nullcontext(fake))
     monkeypatch.setattr(jobs, "operation_lock", lambda _name: nullcontext())
@@ -167,16 +175,59 @@ def _run_scales(
     jobs.run_scales(
         settings,
         ["scale"],
-        "sync",
+        action,
         lambda _env: "1234",
         lambda _message: None,
         outcomes.append,
         prepared={"retail": CatalogResult(products, [])},
         diagnostics_directory=tmp_path,
+        stop_requested=stop_requested,
         **progress,
     )
     (outcome,) = outcomes
     return outcome
+
+
+def _run_scales_many(
+    tmp_path,
+    monkeypatch,
+    devices,
+    fakes,
+    products,
+    *,
+    on_scale_progress=None,
+    on_progress=None,
+    stop_requested=None,
+    secret_calls=None,
+):
+    fakes_by_port = {device.port: fakes[key] for key, device in devices.items()}
+    monkeypatch.setattr(
+        scale_module,
+        "open_scale",
+        lambda scale, _password: nullcontext(fakes_by_port[scale.port]),
+    )
+    monkeypatch.setattr(jobs, "operation_lock", lambda _name: nullcontext())
+
+    def get_secret(env):
+        if secret_calls is not None:
+            secret_calls.append(env)
+        return "1234"
+
+    outcomes = []
+    settings = Settings(SOURCE, {"retail": PROFILE}, devices)
+    jobs.run_scales(
+        settings,
+        list(devices),
+        "sync",
+        get_secret,
+        on_progress or (lambda _message: None),
+        outcomes.append,
+        prepared={"retail": CatalogResult(products, [])},
+        diagnostics_directory=tmp_path,
+        on_scale_progress=on_scale_progress,
+        stop_requested=stop_requested,
+    )
+    return outcomes
 
 
 @pytest.mark.parametrize(
@@ -501,3 +552,223 @@ def test_batch_scale_progress_uses_stages_without_percentage(tmp_path, monkeypat
     assert "Запись блока изменённых ПЛУ: 2 и контрольное чтение…" in messages
     assert messages[-1] == "Запись и проверка: подтверждено 2 из 2."
     assert all("%" not in message for message in messages)
+
+
+@pytest.mark.parametrize("batch_upload", [False, True])
+def test_stop_during_write_finishes_current_scale_and_skips_following(
+    tmp_path, monkeypatch, batch_upload
+):
+    stopped = {"requested": False}
+
+    class StopAfterWriteScale(FakeScale):
+        def _upload(self, method, records):
+            result = super()._upload(method, records)
+            stopped["requested"] = True
+            return result
+
+    first = StopAfterWriteScale()
+    second = FakeScale()
+    devices = {
+        "first": replace(
+            DEVICE,
+            name="Первые весы",
+            port=1111,
+            batch_upload=batch_upload,
+            fast_load=True,
+        ),
+        "second": replace(
+            DEVICE,
+            name="Вторые весы",
+            port=2222,
+            batch_upload=batch_upload,
+            fast_load=True,
+        ),
+    }
+    products = [Product(1, 100, "Товар 1", 12900), Product(2, 200, "Товар 2", 20000)]
+    progress = []
+    messages = []
+    secret_calls = []
+
+    outcomes = _run_scales_many(
+        tmp_path,
+        monkeypatch,
+        devices,
+        {"first": first, "second": second},
+        products,
+        on_scale_progress=progress.append,
+        on_progress=messages.append,
+        stop_requested=lambda: stopped["requested"],
+        secret_calls=secret_calls,
+    )
+
+    assert [outcome.key for outcome in outcomes] == ["first", "second"]
+    first_outcome, second_outcome = outcomes
+    assert first_outcome.ok and not first_outcome.unprocessed
+    assert "Подтверждено 2, записано 2" in first_outcome.message
+    assert first.records[1].price_minor == 12900
+    assert first.records[2].price_minor == 20000
+    assert first.writes
+    expected_method = "blocks" if batch_upload else "single"
+    assert {method for method, _records in first.writes} == {expected_method}
+    if batch_upload:
+        assert [record.number for record in first.writes[0][1]] == [1, 2]
+    else:
+        assert [
+            record.number for _method, records in first.writes for record in records
+        ] == [1, 2]
+    assert first.events[0] == ("fast_load", True)
+    assert first.events[-1] == ("fast_load", False)
+
+    assert second.events == []
+    assert second.plu_reads == Counter()
+    assert second.lookups == Counter()
+    assert second.writes == []
+    assert second.records == {}
+    assert not second_outcome.ok
+    assert second_outcome.unprocessed
+    assert not second_outcome.partial
+    assert second_outcome.message == jobs.UNPROCESSED_MESSAGE
+    assert second_outcome.diagnostics == ""
+    assert {event.key for event in progress} == {"first"}
+    assert all("Вторые весы" not in message for message in messages)
+    assert secret_calls == ["unused"]
+
+
+@pytest.mark.parametrize("batch_upload", [False, True])
+def test_stop_from_scale_progress_finishes_current_scale(
+    tmp_path, monkeypatch, batch_upload
+):
+    stopped = {"requested": False}
+    progress = []
+
+    def on_progress(event):
+        progress.append(event)
+        if event.key == "first" and event.message.startswith("Запись"):
+            stopped["requested"] = True
+
+    first = FakeScale()
+    second = FakeScale()
+    devices = {
+        "first": replace(
+            DEVICE, name="Первые весы", port=1111, batch_upload=batch_upload
+        ),
+        "second": replace(
+            DEVICE, name="Вторые весы", port=2222, batch_upload=batch_upload
+        ),
+    }
+    products = [Product(1, 100, "Товар 1", 12900), Product(2, 200, "Товар 2", 20000)]
+
+    outcomes = _run_scales_many(
+        tmp_path,
+        monkeypatch,
+        devices,
+        {"first": first, "second": second},
+        products,
+        on_scale_progress=on_progress,
+        stop_requested=lambda: stopped["requested"],
+    )
+
+    first_outcome, second_outcome = outcomes
+    assert first_outcome.ok and not first_outcome.unprocessed
+    assert "Подтверждено 2, записано 2" in first_outcome.message
+    assert first.records[1].price_minor == 12900
+    assert first.records[2].price_minor == 20000
+    assert second.events == [] and second.writes == [] and second.records == {}
+    assert not second_outcome.ok
+    assert second_outcome.unprocessed
+    assert second_outcome.message == jobs.UNPROCESSED_MESSAGE
+
+
+def test_stop_before_first_scale_marks_all_keys_unprocessed(tmp_path, monkeypatch):
+    first = FakeScale()
+    second = FakeScale()
+    devices = {
+        "first": replace(DEVICE, name="Первые весы", port=1111),
+        "second": replace(DEVICE, name="Вторые весы", port=2222),
+    }
+    products = [Product(1, 100, "Товар 1", 12900)]
+    progress = []
+    messages = []
+    secret_calls = []
+
+    outcomes = _run_scales_many(
+        tmp_path,
+        monkeypatch,
+        devices,
+        {"first": first, "second": second},
+        products,
+        on_scale_progress=progress.append,
+        on_progress=messages.append,
+        stop_requested=lambda: True,
+        secret_calls=secret_calls,
+    )
+
+    assert [outcome.key for outcome in outcomes] == ["first", "second"]
+    for outcome in outcomes:
+        assert not outcome.ok
+        assert outcome.unprocessed
+        assert not outcome.partial
+        assert outcome.message == jobs.UNPROCESSED_MESSAGE
+        assert outcome.diagnostics == ""
+    assert first.events == second.events == []
+    assert first.plu_reads == second.plu_reads == Counter()
+    assert first.writes == second.writes == []
+    assert first.records == second.records == {}
+    assert progress == []
+    assert messages == []
+    assert secret_calls == []
+
+
+def test_stop_after_last_scale_leaves_all_outcomes_processed(tmp_path, monkeypatch):
+    stopped = {"requested": False}
+
+    class StopAfterWriteScale(FakeScale):
+        def _upload(self, method, records):
+            result = super()._upload(method, records)
+            stopped["requested"] = True
+            return result
+
+    first = FakeScale()
+    second = StopAfterWriteScale()
+    devices = {
+        "first": replace(DEVICE, name="Первые весы", port=1111),
+        "second": replace(DEVICE, name="Вторые весы", port=2222),
+    }
+    products = [Product(1, 100, "Товар 1", 12900), Product(2, 200, "Товар 2", 20000)]
+
+    outcomes = _run_scales_many(
+        tmp_path,
+        monkeypatch,
+        devices,
+        {"first": first, "second": second},
+        products,
+        stop_requested=lambda: stopped["requested"],
+    )
+
+    assert [outcome.key for outcome in outcomes] == ["first", "second"]
+    assert all(outcome.ok for outcome in outcomes)
+    assert all(not outcome.unprocessed for outcome in outcomes)
+    assert first.records[1].price_minor == 12900
+    assert second.records[2].price_minor == 20000
+    assert second.events
+
+
+def test_check_action_does_not_consult_stop_request(tmp_path, monkeypatch):
+    fake = FakeScale(capacity=77)
+    calls = []
+
+    outcome = _run_scales(
+        tmp_path,
+        monkeypatch,
+        fake,
+        DEVICE,
+        [],
+        action="check",
+        stop_requested=lambda: calls.append(True) or True,
+    )
+
+    assert outcome.ok
+    assert "77" in outcome.message
+    assert calls == []
+    assert fake.events == []
+    assert fake.plu_reads == Counter()

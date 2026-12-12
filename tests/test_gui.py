@@ -124,6 +124,7 @@ def test_retry_selects_only_failed_scales(
         prepared: dict[str, CatalogResult | str] | None = None,
         diagnostics_directory: Path | None = None,
         on_scale_progress: Callable[[ScaleProgress], None] | None = None,
+        stop_requested: Callable[[], bool] | None = None,
     ) -> None:
         assert prepared is not None
         assert prepared["retail"] is catalog
@@ -872,6 +873,220 @@ def _diagnostics_settings_data() -> dict[str, object]:
             },
         },
     }
+
+
+def _stop_settings_data() -> dict[str, object]:
+    config = _diagnostics_settings_data()
+    scales = config["scales"]
+    assert isinstance(scales, dict)
+    for port, key in [(1112, "back"), (1113, "spare")]:
+        scales[key] = {**scales["front"], "port": port, "name": key}
+    return config
+
+
+def test_stop_upload_button_is_visible_only_during_sync_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qt: QApplication
+) -> None:
+    storage = LocalSettings(tmp_path)
+    write_json(storage.path, _stop_settings_data())
+    page = ExchangePage(storage, None)
+    prepare_started = Event()
+    prepare_release = Event()
+    write_started = Event()
+    write_release = Event()
+    check_started = Event()
+    check_release = Event()
+    catalog = CatalogResult([Product(4, 1234, "Яблоки", 12990)], [])
+
+    async def prepare(settings, keys, get_secret, *, trace):
+        assert keys == ["front", "back", "spare"]
+        prepare_started.set()
+        try:
+            assert prepare_release.wait(timeout=10)
+        finally:
+            prepare_release.set()
+        return {"retail": catalog}
+
+    def exchange(
+        settings: Settings,
+        keys: list[str],
+        action: Action,
+        get_secret: SecretReader,
+        on_progress: Callable[[str], None],
+        on_result: Callable[[Outcome], None],
+        *,
+        stop_requested: Callable[[], bool] | None = None,
+        **kwargs,
+    ) -> None:
+        if action == "check":
+            check_started.set()
+            try:
+                assert check_release.wait(timeout=10)
+            finally:
+                check_release.set()
+            for key in keys:
+                on_result(Outcome(key, settings.scales[key].name, True, "На связи."))
+            return
+        assert callable(stop_requested)
+        write_started.set()
+        try:
+            assert write_release.wait(timeout=10)
+        finally:
+            write_release.set()
+        for key in keys:
+            on_result(Outcome(key, settings.scales[key].name, True, "Записано."))
+
+    monkeypatch.setattr("shtrih_print_sync.gui.prepare_upload", prepare)
+    monkeypatch.setattr("shtrih_print_sync.gui.run_scales", exchange)
+    page.show()
+    try:
+        button = page.stop_upload_button
+        assert not button.isVisible()
+        page.select_all()
+        page.upload_button.click()
+        wait_for(lambda: prepare_started.is_set())
+        assert not button.isVisible()
+
+        prepare_release.set()
+        wait_for(lambda: write_started.is_set())
+        assert button.isVisible()
+        assert button.isEnabled()
+        assert button.text() == "Остановить после текущих весов"
+
+        write_release.set()
+        wait_for(lambda: page.job is None)
+        assert not button.isVisible()
+
+        page.check_button.click()
+        wait_for(lambda: check_started.is_set())
+        assert not button.isVisible()
+        check_release.set()
+        wait_for(lambda: page.job is None)
+        assert not button.isVisible()
+    finally:
+        prepare_release.set()
+        write_release.set()
+        check_release.set()
+        page.executor.shutdown(wait=True)
+        page.hide()
+
+
+def test_stop_after_current_weights_marks_remaining_unprocessed_and_resumes_fresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qt: QApplication
+) -> None:
+    storage = LocalSettings(tmp_path)
+    write_json(storage.path, _stop_settings_data())
+    page = ExchangePage(storage, None)
+    preparations: list[list[str]] = []
+    runs: list[list[str]] = []
+    write_started = Event()
+    stop_seen = Event()
+    write_release = Event()
+    catalog = CatalogResult([Product(4, 1234, "Яблоки", 12990)], [])
+
+    async def prepare(settings, keys, get_secret, *, trace):
+        preparations.append(keys.copy())
+        return {"retail": catalog}
+
+    def exchange(
+        settings: Settings,
+        keys: list[str],
+        action: Action,
+        get_secret: SecretReader,
+        on_progress: Callable[[str], None],
+        on_result: Callable[[Outcome], None],
+        *,
+        stop_requested: Callable[[], bool] | None = None,
+        **kwargs,
+    ) -> None:
+        assert action == "sync"
+        assert callable(stop_requested)
+        runs.append(keys.copy())
+        if len(runs) > 1:
+            assert not stop_requested()
+            for key in keys:
+                on_result(Outcome(key, settings.scales[key].name, True, "Записано."))
+            return
+        write_started.set()
+        try:
+            on_result(
+                Outcome(keys[0], settings.scales[keys[0]].name, True, "Записано.")
+            )
+            deadline = time.monotonic() + 10
+            while not stop_requested():
+                assert not write_release.is_set(), "Тест завершился до остановки."
+                assert time.monotonic() < deadline, "Остановка не запрошена вовремя."
+                time.sleep(0.01)
+            stop_seen.set()
+            assert write_release.wait(timeout=10)
+            for key in keys[1:]:
+                on_result(
+                    Outcome(
+                        key,
+                        settings.scales[key].name,
+                        False,
+                        f"Не обработано: остановлено до записи ({key}).",
+                        unprocessed=True,
+                    )
+                )
+        finally:
+            write_release.set()
+
+    monkeypatch.setattr("shtrih_print_sync.gui.prepare_upload", prepare)
+    monkeypatch.setattr("shtrih_print_sync.gui.run_scales", exchange)
+    page.show()
+    try:
+        page.select_all()
+        page.upload_button.click()
+        wait_for(lambda: write_started.is_set())
+        button = page.stop_upload_button
+        assert button.isVisible()
+        assert button.isEnabled()
+
+        button.click()
+        assert not button.isEnabled()
+        wait_for(lambda: stop_seen.is_set())
+        assert button.isVisible()
+        write_release.set()
+        wait_for(lambda: page.job is None)
+
+        assert not button.isVisible()
+        for key, expected in (
+            ("front", "Записано."),
+            ("back", "Не обработано"),
+            ("spare", "Не обработано"),
+        ):
+            item = page.scales.item(page.rows[key], 3)
+            assert item is not None and item.text() == expected
+        summary = "\n".join(
+            part
+            for part in (
+                page.status.text(),
+                page.write_summary,
+                page.summary_label.text(),
+            )
+            if part
+        )
+        assert "останов" in summary.lower()
+        assert "не обработано" in summary.lower()
+        assert "2" in summary
+        assert page.retry_keys == []
+        assert not page.retry_button.isVisible()
+
+        assert preparations == [["front", "back", "spare"]]
+        page.upload_button.click()
+        wait_for(lambda: len(runs) == 2 and page.job is None)
+        assert preparations == [["front", "back", "spare"], ["front", "back", "spare"]]
+        assert runs[1] == ["front", "back", "spare"]
+        assert (
+            page.status.text() == "Выгрузка: полностью — 3, частично — 0, ошибок — 0."
+        )
+        assert page.retry_keys == []
+        assert not page.retry_button.isVisible()
+    finally:
+        write_release.set()
+        page.executor.shutdown(wait=True)
+        page.hide()
 
 
 def test_journal_resolves_trace_reference_for_display_and_copy(

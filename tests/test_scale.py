@@ -4,10 +4,11 @@ from pathlib import Path
 
 import pytest
 
-from shtrih_print_sync.catalog import Product
-from shtrih_print_sync.config import Scale, ScaleTransport
+from shtrih_print_sync.catalog import CatalogResult, Product
+from shtrih_print_sync.config import Scale, ScaleTransport, Settings, Source
 from shtrih_print_sync.diagnostic_settings import LogSettings, save_log_settings
 from shtrih_print_sync.diagnostics import Trace, resolve_report
+from shtrih_print_sync.jobs import Outcome, ScaleProgress, run_scales
 from shtrih_print_sync.scale import (
     ScaleError,
     UploadResult,
@@ -119,6 +120,70 @@ def test_batch_upload_multiple_blocks_on_emulator(transport: ScaleTransport) -> 
     )
     with open_scale(scale, "30") as client:
         assert not client.read_mode().mode_flags & (1 << 14)
+
+
+@requires_emulator
+@pytest.mark.parametrize("batch", [False, True])
+def test_stop_after_current_scale_on_udp_emulator(tmp_path: Path, batch: bool) -> None:
+    current = Scale(
+        "Текущие",
+        "127.0.0.1",
+        int(os.environ["SHTRIH_TEST_EMULATOR_PORT"]),
+        0,
+        "current",
+        "current",
+        batch_upload=batch,
+        fast_load=True,
+    )
+    pending = replace(
+        current, name="Следующие", password_env="pending", profile="pending"
+    )
+    source = Source("http://127.0.0.1", "base", "USER", "PASSWORD")
+    settings = Settings(source, {}, {"current": current, "pending": pending})
+    first = 300 if batch else 310
+    written = [
+        Product(plu, 20000 + plu, f"Товар {plu}", 12345)
+        for plu in range(first, first + 2)
+    ]
+    untouched = Product(first + 2, 20000 + first + 2, "Следующий товар", 12345)
+    stopping = False
+    outcomes: list[Outcome] = []
+
+    def request_stop(progress: ScaleProgress) -> None:
+        nonlocal stopping
+        assert progress.key == "current"
+        if progress.message.startswith("Запись и проверка: подтверждено"):
+            stopping = True
+
+    def password(key: str) -> str:
+        assert key == "current"
+        return "30"
+
+    run_scales(
+        settings,
+        ["current", "pending"],
+        "sync",
+        password,
+        lambda _message: None,
+        outcomes.append,
+        prepared={
+            "current": CatalogResult(written, []),
+            "pending": CatalogResult([untouched], []),
+        },
+        diagnostics_directory=tmp_path,
+        on_scale_progress=request_stop,
+        stop_requested=lambda: stopping,
+    )
+
+    assert stopping
+    assert [(result.key, result.ok, result.unprocessed) for result in outcomes] == [
+        ("current", True, False),
+        ("pending", False, True),
+    ]
+    with open_scale(current, "30") as client:
+        assert not client.read_mode().mode_flags & (1 << 14)
+    plan = plan_scale(current, "30", [*written, untouched])
+    assert [entry.status for entry in plan] == ["unchanged", "unchanged", "new"]
 
 
 @requires_emulator

@@ -10,6 +10,7 @@ from shtrih_print_sync.diagnostic_settings import (
     load_log_settings,
     save_log_settings,
 )
+from shtrih_print_sync.jobs import Outcome
 from shtrih_print_sync.local import History, HistoryStatus, LocalSettings
 
 
@@ -53,6 +54,19 @@ def test_history_reclassifies_legacy_partial_result(tmp_path: Path) -> None:
     history = History(path)
     assert history.last_successes() == {}
     assert history.recent()[0][3] == HistoryStatus.PARTIAL
+
+
+def test_history_records_unprocessed_without_changing_last_success(
+    tmp_path: Path,
+) -> None:
+    history = History(tmp_path / "history.sqlite3")
+    history.record("sync", Outcome("scale", "Весы", True, "Записано"), "scale")
+    last_success = history.last_successes()
+    result = Outcome("scale", "Весы", False, "Не обработано", unprocessed=True)
+    history.record("sync", result, "scale")
+
+    assert history.last_successes() == last_success
+    assert history.recent()[0][3:] == (HistoryStatus.UNPROCESSED, result.message)
 
 
 class Vault:

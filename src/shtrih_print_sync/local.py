@@ -115,6 +115,7 @@ class HistoryStatus(IntEnum):
     ERROR = 0
     SUCCESS = 1
     PARTIAL = 2
+    UNPROCESSED = 3
 
 
 class History:
@@ -163,7 +164,9 @@ class History:
     def record(self, action: HistoryAction, outcome: Outcome, target: str) -> None:
         completed_at = datetime.now(UTC).isoformat(timespec="seconds")
         status = HistoryStatus.ERROR
-        if outcome.ok:
+        if outcome.unprocessed:
+            status = HistoryStatus.UNPROCESSED
+        elif outcome.ok:
             status = HistoryStatus.PARTIAL if outcome.partial else HistoryStatus.SUCCESS
         with closing(sqlite3.connect(self.path)) as database, database:
             database.execute(

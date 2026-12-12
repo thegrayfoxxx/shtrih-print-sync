@@ -8,6 +8,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from queue import Empty, SimpleQueue
+from threading import Event
 from time import monotonic, time
 from typing import Any
 
@@ -224,6 +225,7 @@ class ExchangePage(QWidget):
         self.details_text: dict[str, str] = {}
         self.events: SimpleQueue[str | ScaleProgress | Outcome] = SimpleQueue()
         self.job: Future[Any] | None = None
+        self.upload_stop: Event | None = None
         self.job_action = ""
         self.action: Action = "sync"
         self.history_failed = False
@@ -261,6 +263,14 @@ class ExchangePage(QWidget):
             "Отменить выгрузку", "back", "secondaryButton"
         )
         self.cancel_upload_button.clicked.connect(self.cancel_upload)
+        self.stop_upload_button = icon_button(
+            "Остановить после текущих весов", "back", "secondaryButton"
+        )
+        self.stop_upload_button.setToolTip(
+            "Дождаться завершения записи и сверки на текущих весах. "
+            "На следующие весы данные не отправятся."
+        )
+        self.stop_upload_button.clicked.connect(self.request_upload_stop)
         self.retry_button = icon_button(
             "Повторить выгрузку", "refresh", "secondaryButton"
         )
@@ -279,6 +289,7 @@ class ExchangePage(QWidget):
         for control in (
             self.upload_button,
             self.cancel_upload_button,
+            self.stop_upload_button,
             self.retry_button,
         ):
             controls.addWidget(control)
@@ -501,6 +512,8 @@ class ExchangePage(QWidget):
         ready = bool(ready_keys)
         retry = bool(retry_keys)
         confirm = ready and not busy
+        stop = self.upload_stop
+        can_stop = busy and stop is not None and len(self.active_keys) > 1
         self.selection_label.setText(f"Выбрано: {len(selected)}")
         selected_names = (
             [self.settings.scales[key].name for key in selected]
@@ -508,7 +521,7 @@ class ExchangePage(QWidget):
             else []
         )
         self.selection_label.setToolTip("\n".join(selected_names))
-        self.upload_button.setVisible(bool(self.rows))
+        self.upload_button.setVisible(bool(self.rows) and not can_stop)
         self.upload_button.setText(
             "Подтвердить частичную выгрузку"
             if confirm
@@ -522,6 +535,12 @@ class ExchangePage(QWidget):
             )
         )
         self.cancel_upload_button.setVisible(confirm)
+        self.stop_upload_button.setVisible(can_stop)
+        stopping = stop is not None and stop.is_set()
+        self.stop_upload_button.setEnabled(can_stop and not stopping)
+        self.stop_upload_button.setText(
+            "Остановка запрошена…" if stopping else "Остановить после текущих весов"
+        )
         self.retry_button.setVisible(bool(self.retry_keys) and not ready)
         self.retry_button.setText(f"Повторить выгрузку ({len(retry_keys)})")
         self.check_button.setVisible(bool(self.rows) and not ready)
@@ -852,6 +871,8 @@ class ExchangePage(QWidget):
         self.progress.setRange(0, len(keys))
         self.progress.setValue(0)
         self.progress.show()
+        stop = Event()
+        self.upload_stop = stop
         self.job = self.executor.submit(
             run_scales,
             settings,
@@ -863,11 +884,21 @@ class ExchangePage(QWidget):
             prepared=self.prepared,
             diagnostics_directory=self.storage.path.parent,
             on_scale_progress=self.events.put,
+            stop_requested=stop.is_set,
         )
         self.update_buttons()
         if not continuing:
             self.busy_changed.emit(True)
         self.timer.start(80)
+
+    def request_upload_stop(self) -> None:
+        if (
+            self.upload_stop is not None
+            and self.job is not None
+            and not self.job.done()
+        ):
+            self.upload_stop.set()
+            self.update_buttons()
 
     def check(self) -> None:
         settings = self.settings
@@ -941,6 +972,7 @@ class ExchangePage(QWidget):
         self.timer.stop()
         self.progress.hide()
         self.job = None
+        self.upload_stop = None
         try:
             result = job.result()
         except Timeout:
@@ -1086,24 +1118,28 @@ class ExchangePage(QWidget):
 
     def finish_upload(self) -> None:
         self.mark_unfinished()
-        for key in self.active_keys:
-            if key not in self.outcomes or not self.outcomes[key].ok:
-                self.add_retry(key)
         delivered = [
             outcome
             for key in self.active_keys
             if (outcome := self.outcomes.get(key)) is not None and outcome.ok
         ]
         partial = sum(outcome.partial for outcome in delivered)
+        unprocessed = sum(
+            self.outcomes[key].unprocessed
+            for key in self.active_keys
+            if key in self.outcomes
+        )
         ok = len(delivered) - partial
         journal = " Журнал недоступен." if self.history_failed else ""
         excluded = len(self.prepared_keys) - len(self.active_keys)
-        failed = len(self.active_keys) - len(delivered)
+        failed = len(self.active_keys) - len(delivered) - unprocessed
         summary = (
             f"Выгрузка: полностью — {ok}, частично — {partial}, ошибок — {failed}."
         )
         if excluded > 0:
             summary += f" Не подготовлено: {excluded}."
+        if unprocessed:
+            summary += f" Выгрузка остановлена. Не обработано: {unprocessed}."
         if self.retry_keys:
             self.status.setText(
                 f"{summary} Повторите на отмеченных весах с ошибками "
@@ -1163,9 +1199,11 @@ class ExchangePage(QWidget):
                 now = datetime.now(UTC).isoformat(timespec="seconds")
                 self.last_success[target] = now
                 self._set_last_success(self.rows[key], now)
-            elif not outcome.ok:
+            elif not outcome.ok and not outcome.unprocessed:
                 self.add_retry(key)
-        if outcome.ok:
+        if outcome.unprocessed:
+            self.set_result(key, "Не обработано", detail=outcome.message)
+        elif outcome.ok:
             self.set_result(
                 key,
                 f"Частично · {first_line(outcome.message)}"
@@ -1275,6 +1313,7 @@ class JournalPage(QWidget):
             status, color = {
                 HistoryStatus.SUCCESS: ("Успешно", OK_COLOR),
                 HistoryStatus.PARTIAL: ("Частично", PARTIAL_COLOR),
+                HistoryStatus.UNPROCESSED: ("Не обработано", RESULT_COLOR),
             }.get(ok, ("Ошибка", ERROR_COLOR))
             for column, text in enumerate((local_time(date), name, verb)):
                 self.entries.setItem(row, column, QTableWidgetItem(text))
@@ -1285,12 +1324,10 @@ class JournalPage(QWidget):
             )
             entry.setToolTip(first_line(result))
             entry.setForeground(QColor(color))
-            if ok != HistoryStatus.PARTIAL:
-                entry.setIcon(
-                    glyph_icon("success")
-                    if ok
-                    else glyph_icon("error", ERROR_COLOR.name())
-                )
+            if ok == HistoryStatus.SUCCESS:
+                entry.setIcon(glyph_icon("success"))
+            elif ok == HistoryStatus.ERROR:
+                entry.setIcon(glyph_icon("error", ERROR_COLOR.name()))
             self.entries.setItem(row, 3, entry)
         if rows:
             self.entries.selectRow(0)

@@ -32,6 +32,7 @@ type Action = Literal["check", "sync"]
 type HistoryAction = Literal["check", "sync", "prepare"]
 
 SOURCE_ERRORS = (ClientError, ODataError, KeyError, OSError, ValueError)
+UNPROCESSED_MESSAGE = "Не обработано: выгрузка остановлена по запросу кассира."
 
 
 @dataclass(frozen=True)
@@ -42,6 +43,7 @@ class Outcome:
     message: str
     diagnostics: str = ""
     partial: bool = False
+    unprocessed: bool = False
 
 
 @dataclass(frozen=True)
@@ -295,6 +297,7 @@ def run_scales(
     prepared: dict[str, CatalogResult | str] | None = None,
     diagnostics_directory: Path | None = None,
     on_scale_progress: Callable[[ScaleProgress], None] | None = None,
+    stop_requested: Callable[[], bool] | None = None,
 ) -> None:
     directory = (
         diagnostics_directory if diagnostics_directory is not None else data_dir()
@@ -316,8 +319,27 @@ def run_scales(
                     )
             else:
                 catalogs = prepared
+        stopped = False
         for index, key in enumerate(keys, 1):
             scale = settings.scales[key]
+            if (
+                action == "sync"
+                and not stopped
+                and stop_requested is not None
+                and stop_requested()
+            ):
+                stopped = True
+            if stopped:
+                on_result(
+                    Outcome(
+                        key,
+                        scale.name,
+                        False,
+                        UNPROCESSED_MESSAGE,
+                        unprocessed=True,
+                    )
+                )
+                continue
             on_progress(
                 f"{scale.name}: {'проверка связи' if action == 'check' else 'выгрузка'}…"
             )
