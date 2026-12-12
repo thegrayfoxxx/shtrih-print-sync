@@ -2,6 +2,7 @@ import json
 import time
 from collections.abc import Callable, Iterator
 from contextlib import nullcontext
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Event, Thread
@@ -11,7 +12,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 import pytest
 from PySide6.QtCore import Qt, QUrl
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 from shtrih_print_sync.catalog import CatalogResult, Product
 from shtrih_print_sync.config import ScaleTransport, Settings, parse_settings
@@ -678,6 +679,7 @@ def test_unf_wizard_previews_selected_price_before_saving(
             page._auth_password.setText("test-password")
             page._auth_confirm.setText("test-password")
             page._auth_button.click()
+            assert "1С: Не настроено" in page._setup_route.text()
             page._source_button.click()
             page._source_url.setText(f"http://127.0.0.1:{server.server_port}/demo")
             page._source_user.setText("reader")
@@ -690,6 +692,7 @@ def test_unf_wizard_previews_selected_price_before_saving(
             assert not storage.path.exists()
             assert "1С отвечает" in page._connection_result.text()
             page._save_source()
+            assert "1С: Проверено" in page._setup_route.text()
             assert storage.read()["profiles"] == {}
             assert parse_settings(storage.read()).source.timezone == "Europe/Moscow"
             assert window.exchange.setup_section == "profiles"
@@ -772,6 +775,14 @@ def test_unf_wizard_previews_selected_price_before_saving(
             assert (
                 parse_settings(storage.read()).profiles[key].title == "Фрукты для кассы"
             )
+            assert "Ассортимент: Проверено" in page._setup_route.text()
+            page._profile_copy.click()
+            profiles = parse_settings(storage.read()).profiles
+            (copy_id,) = profiles.keys() - {key}
+            assert profiles[copy_id] == replace(
+                profiles[key], title="Фрукты для кассы — копия"
+            )
+            assert "Ассортимент: Сохранено" in page._setup_route.text()
             assert "test-secret" not in storage.path.read_text(encoding="utf-8")
             assert [
                 widget for widget in qt.topLevelWidgets() if widget.isVisible()
@@ -842,6 +853,149 @@ def test_admin_manages_scale_groups_without_removing_member_scales(
         assert not saved.scale_groups
         assert list(saved.scales) == ["front"]
         assert window.exchange.scale_group.findData(group_id) == -1
+    finally:
+        window.discard_and_close()
+
+
+def test_admin_transfer_applies_only_after_credentials_and_confirmation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qt: QApplication
+) -> None:
+    secrets = {
+        "shtrih-print-sync:user": "original-user",
+        "shtrih-print-sync:password": "original-password",
+        "shtrih-print-sync:front": "1234",
+    }
+    monkeypatch.setattr(
+        "shtrih_print_sync.local.WinVaultKeyring",
+        lambda: SimpleNamespace(
+            get_password=lambda service, _user: secrets.get(service),
+            set_password=lambda service, _user, value: secrets.__setitem__(
+                service, value
+            ),
+            delete_password=lambda service, _user: secrets.pop(service),
+        ),
+    )
+    storage = LocalSettings(tmp_path / "cashier")
+    storage.set_admin_password("test-password")
+    config = _diagnostics_settings_data()
+    write_json(storage.path, config)
+    window = OperatorWindow(storage, None)
+    window.show()
+    try:
+        window.nav_buttons[2].click()
+        page = window.settings
+        page._auth_password.setText("test-password")
+        page._auth_button.click()
+        page.open_section("transfer")
+        assert page._export_button.isVisible() and page._import_button.isVisible()
+        exchange_file = tmp_path / "transfer.json"
+        monkeypatch.setattr(
+            QFileDialog, "getSaveFileName", lambda *_: (str(exchange_file), "")
+        )
+        monkeypatch.setattr(
+            QFileDialog, "getOpenFileName", lambda *_: (str(exchange_file), "")
+        )
+        page._export_button.click()
+        payload = exchange_file.read_text(encoding="utf-8")
+        assert "original-password" not in payload and "original-user" not in payload
+        assert "username_env" not in payload and "password_env" not in payload
+
+        with monkeypatch.context() as dialog:
+            dialog.setattr(page, "_secret_dialog", lambda *_: False)
+            page._import_button.click()
+        assert storage.read() == config
+
+        def confirm(_title, message, fields, _action, apply) -> bool:
+            assert "https://example.com" in message
+            assert len(fields) == 3
+            with pytest.raises(ValueError, match="от одной до четырёх цифр"):
+                apply(["new-user", "new-password", "not digits"])
+            assert storage.read() == config and not page._pending
+            apply(["new-user", "new-password", "30"])
+            return True
+
+        monkeypatch.setattr(page, "_secret_dialog", confirm)
+        page._import_button.click()
+        settings = parse_settings(storage.read())
+        assert storage.get_secret(settings.source.username_env) == "new-user"
+        assert storage.get_secret(settings.scales["front"].password_env) == "30"
+        assert storage.check_admin_password("test-password")
+        assert page._tabs.currentIndex() == page._source_tab
+    finally:
+        window.discard_and_close()
+
+
+def test_admin_label_confirmation_is_invalidated_by_scale_edit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qt: QApplication
+) -> None:
+    monkeypatch.setattr(
+        "shtrih_print_sync.local.WinVaultKeyring",
+        lambda: SimpleNamespace(get_password=lambda *_: "test-secret"),
+    )
+    storage = LocalSettings(tmp_path)
+    storage.set_admin_password("test-password")
+    write_json(storage.path, _diagnostics_settings_data())
+    window = OperatorWindow(storage, None)
+    window.show()
+    try:
+        window.nav_buttons[2].click()
+        page = window.settings
+        page._auth_password.setText("test-password")
+        page._auth_button.click()
+        page.open_section("scales")
+        page._select_key(page._scale_list, "front")
+        assert not page._label_check.isEnabled()
+        monkeypatch.setattr("shtrih_print_sync.admin.check_scale", lambda *_, **kw: 100)
+        page._scale_check.click()
+        wait_for(lambda: not window.settings_busy)
+        assert "Весы: Проверено" in page._setup_route.text()
+        assert page._label_check.isEnabled()
+        monkeypatch.setattr(
+            QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Yes
+        )
+        page._label_check.click()
+        assert "Контрольная этикетка: Проверено" in page._setup_route.text()
+
+        page._open_scale_form("front")
+        page._scale_edits["port"].setText("1112")
+        page._save_scale()
+        assert "Весы: Сохранено" in page._setup_route.text()
+        assert "Контрольная этикетка: Не проверено" in page._setup_route.text()
+        assert not page._label_check.isEnabled()
+    finally:
+        window.discard_and_close()
+
+
+def test_admin_recovery_requires_login_with_new_password(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qt: QApplication
+) -> None:
+    storage = LocalSettings(tmp_path)
+    storage.set_admin_password("test-password")
+    code = storage.issue_admin_recovery_code("test-password")
+    config = _diagnostics_settings_data()
+    write_json(storage.path, config)
+    window = OperatorWindow(storage, None)
+    window.show()
+    try:
+        window.nav_buttons[2].click()
+        page = window.settings
+        assert page._recovery_button.isVisible()
+
+        def confirm(_title, _message, fields, _action, apply) -> bool:
+            assert all(hidden for _, hidden in fields)
+            apply([code, "new-password", "new-password"])
+            return True
+
+        monkeypatch.setattr(page, "_secret_dialog", confirm)
+        page._recovery_button.click()
+        assert page._auth_panel.isVisible() and not page._editor.isVisible()
+        assert storage.read() == config
+        page._auth_password.setText("test-password")
+        page._auth_button.click()
+        assert page._auth_panel.isVisible()
+        page._auth_password.setText("new-password")
+        page._auth_button.click()
+        assert page._editor.isVisible()
     finally:
         window.discard_and_close()
 
@@ -1203,7 +1357,7 @@ def test_diagnostics_settings_persist_from_gui(
     try:
         page._auth_password.setText("test-password")
         page._auth_button.click()
-        assert page._tabs.count() == 6
+        assert page._tabs.tabText(page._diagnostics_tab) == "Диагностика"
         assert page._diagnostics_tab == 4
         assert page._updates_tab == 5
         page._tabs.setCurrentIndex(page._diagnostics_tab)
@@ -1270,7 +1424,7 @@ def test_manual_update_check_shows_banner_and_opens_release(
         page._auth_password.setText("test-password")
         page._auth_button.click()
         assert page._editor.isVisible()
-        assert page._tabs.count() == 6
+        assert page._tabs.tabText(page._updates_tab) == "Обновления"
         assert page._updates_tab == 5
         page._tabs.setCurrentIndex(page._updates_tab)
         assert page._installed_version.text() == "Текущая версия: 0.1.0"

@@ -3,6 +3,8 @@
 import asyncio
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from copy import deepcopy
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -13,6 +15,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
+    QFileDialog,
     QFormLayout,
     QFrame,
     QHBoxLayout,
@@ -72,6 +75,7 @@ from .profile_wizard import (
     ProfileWizard,
 )
 from .scale import ScaleError, check_scale, diagnose_scale
+from .settings_transfer import export_settings, read_settings_export
 from .update_preferences import (
     UpdatePreferences,
     load_update_preferences,
@@ -143,6 +147,10 @@ class SettingsPage(QWidget):
         self._unlocked = False
         self._running = False
         self._source_form_checked = False
+        self._source_checked = False
+        self._checked_profiles: set[str] = set()
+        self._checked_scales: set[str] = set()
+        self._checked_labels: set[str] = set()
         self._edited_forms: set[str] = set()
         self._editing_profile: str | None = None
         self._wizard_profile: str | None = None
@@ -165,6 +173,7 @@ class SettingsPage(QWidget):
                 "scales": self._scales_tab,
                 "diagnostics": self._diagnostics_tab,
                 "updates": self._updates_tab,
+                "transfer": self._transfer_tab,
             }[section]
         )
 
@@ -203,6 +212,10 @@ class SettingsPage(QWidget):
         editor = QVBoxLayout(self._editor)
         editor.setContentsMargins(0, 0, 0, 0)
         editor.setSpacing(12)
+        self._setup_route = QLabel()
+        self._setup_route.setObjectName("subtitle")
+        self._setup_route.setWordWrap(True)
+        editor.addWidget(self._setup_route)
         self._tabs = QTabWidget()
         for title, glyph, panel in (
             ("Подключение к 1С", "source", self._build_source_panel()),
@@ -211,6 +224,7 @@ class SettingsPage(QWidget):
             ("Пароль настроек", "lock", self._build_password_panel()),
             ("Диагностика", "diagnostics", self._build_diagnostics_panel()),
             ("Обновления", "refresh", self._build_updates_panel()),
+            ("Перенос", "export", self._build_transfer_panel()),
         ):
             content = QWidget()
             content.setObjectName("settingsTab")
@@ -235,6 +249,8 @@ class SettingsPage(QWidget):
                 self._diagnostics_tab = index
             elif title == "Обновления":
                 self._updates_tab = index
+            elif title == "Перенос":
+                self._transfer_tab = index
         editor.addWidget(self._tabs, 1)
         self._operation_error = self._error_label()
         editor.addWidget(self._operation_error)
@@ -280,12 +296,15 @@ class SettingsPage(QWidget):
         self._auth_error = self._error_label()
         self._auth_button = icon_button("", "lock", "primaryButton")
         self._auth_button.clicked.connect(self._submit_auth)
+        self._recovery_button = icon_button("Восстановить по коду…", "lock")
+        self._recovery_button.clicked.connect(self._recover_access)
 
         layout.addWidget(self._auth_title)
         layout.addWidget(self._auth_hint)
         layout.addWidget(self._auth_fields)
         layout.addWidget(self._auth_error)
         layout.addWidget(self._auth_button)
+        layout.addWidget(self._recovery_button)
         return panel
 
     def _build_source_panel(self) -> QFrame:
@@ -397,6 +416,9 @@ class SettingsPage(QWidget):
         self._profile_edit_button = icon_button("Изменить ассортимент…", "edit")
         self._profile_edit_button.clicked.connect(self._edit_profile)
         side.addWidget(self._profile_edit_button)
+        self._profile_copy = icon_button("Копировать ассортимент", "copy")
+        self._profile_copy.clicked.connect(self._copy_profile)
+        side.addWidget(self._profile_copy)
         self._profile_list.itemSelectionChanged.connect(self._update_actions_enabled)
         advanced_button = icon_button("Расширенные настройки", "settings")
         advanced_button.setCheckable(True)
@@ -505,6 +527,9 @@ class SettingsPage(QWidget):
         side.addStretch(1)
         row.addLayout(side)
         layout.addLayout(row)
+        self._label_check = icon_button("Контрольная этикетка…", "success")
+        self._label_check.clicked.connect(self._confirm_control_label)
+        layout.addWidget(self._label_check)
 
         self._write_plan_dialog = QDialog(self)
         self._write_plan_dialog.setWindowTitle("План записи без изменений на весах")
@@ -923,6 +948,26 @@ class SettingsPage(QWidget):
         layout.addLayout(form)
         layout.addWidget(self._password_error)
         layout.addLayout(row)
+        self._issue_recovery = icon_button("Создать код восстановления…", "lock")
+        self._issue_recovery.clicked.connect(self._create_recovery_code)
+        layout.addWidget(self._issue_recovery)
+        return panel
+
+    def _build_transfer_panel(self) -> QFrame:
+        panel, layout = self._panel("Перенос настроек")
+        hint = QLabel(
+            "Файл содержит настройки 1С, ассортименты, весы и группы. "
+            "При импорте проверьте адреса и заново введите учётные данные. "
+            "Применение файла заменяет настройки выгрузки на этой кассе."
+        )
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        self._export_button = icon_button("Экспорт без паролей…", "export")
+        self._import_button = icon_button("Проверить и импортировать…", "view")
+        self._export_button.clicked.connect(self._export_configuration)
+        self._import_button.clicked.connect(self._import_configuration)
+        layout.addWidget(self._export_button)
+        layout.addWidget(self._import_button)
         return panel
 
     def _build_updates_panel(self) -> QFrame:
@@ -1212,6 +1257,7 @@ class SettingsPage(QWidget):
         self._update_actions_enabled()
 
     def _configure_auth(self) -> None:
+        self._recovery_button.setVisible(self.storage.admin_path.exists())
         if self.storage.admin_path.exists():
             self._auth_title.setText("Настройки защищены")
             self._auth_hint.setText("Введите пароль настроек.")
@@ -1362,7 +1408,9 @@ class SettingsPage(QWidget):
         self._source_form.hide()
         self._source_form_checked = False
         self._connection_result.setText(
-            "Проверить сохранённое подключение можно на этой странице."
+            "1С отвечает. OData доступен."
+            if self._source_checked
+            else "Проверить сохранённое подключение можно на этой странице."
         )
         self._edited_forms.discard("source")
         self._set_error(self._source_error, "")
@@ -1420,6 +1468,9 @@ class SettingsPage(QWidget):
 
         def checked(_: None) -> None:
             self._source_form_checked = editing
+            if not editing:
+                self._source_checked = True
+                self._update_setup_route()
             self._connection_result.setText(
                 "1С отвечает. Сохраните подключение."
                 if editing
@@ -1427,6 +1478,9 @@ class SettingsPage(QWidget):
             )
             self._status.clear()
 
+        if not editing:
+            self._source_checked = False
+            self._update_setup_route()
         self._connection_result.setText("Проверяем доступ к 1С…")
         self._start_read(
             "Проверка подключения…",
@@ -1451,11 +1505,13 @@ class SettingsPage(QWidget):
             self._cancel_wizard()
         self._source_password.clear()
         self._source_form.hide()
+        if checked:
+            self._source_checked = True
         self._edited_forms.discard("source")
         self._set_error(self._source_error, "")
         self._connection_result.setText(
             "1С отвечает. OData доступен."
-            if checked
+            if self._source_checked
             else "Сохранённое подключение ещё не проверено."
         )
         self._saved("Подключение сохранено.")
@@ -1542,6 +1598,30 @@ class SettingsPage(QWidget):
         key = self._selected_key(self._profile_list)
         if key is not None:
             self._start_wizard(key)
+
+    def _copy_profile(self) -> None:
+        key = self._selected_key(self._profile_list)
+        if not self._profile_copy.isEnabled() or key is None:
+            return
+        try:
+            profile = deepcopy(section(self._profiles[key], key))
+            base = f"{self._profile_title(key)} — копия"
+            used = {self._profile_title(name).casefold() for name in self._profiles}
+            title = base
+            suffix = 2
+            while title.casefold() in used:
+                title = f"{base} {suffix}"
+                suffix += 1
+            name = f"assortment_{uuid4().hex}"
+            self._persist(
+                profiles={**self._profiles, name: {**profile, "title": title}}
+            )
+        except (OSError, ValueError) as error:
+            self._set_error(self._profile_error, describe_error(error))
+            return
+        self._set_error(self._profile_error, "")
+        self._saved("Копия сохранена. Проверьте её товары перед назначением на весы.")
+        self._select_key(self._profile_list, name)
 
     def _edit_profile_fields(self) -> None:
         key = self._selected_key(self._profile_list)
@@ -1655,7 +1735,9 @@ class SettingsPage(QWidget):
         name_edit = self._scale_edits["name"]
         name_edit.setFocus()
         QTimer.singleShot(
-            0, lambda: self._scales_scroll.ensureWidgetVisible(name_edit, 0, 72)
+            0,
+            name_edit,
+            lambda: self._scales_scroll.ensureWidgetVisible(name_edit, 0, 72),
         )
 
     def _cancel_scale(self) -> None:
@@ -1846,8 +1928,9 @@ class SettingsPage(QWidget):
         )
 
     def _check_selected_scale(self) -> None:
+        key = self._selected_key(self._scale_list)
         scale = self._selected_diagnostic_scale()
-        if scale is None:
+        if key is None or scale is None:
             return
         get_secret = self._snapshot_secrets()
 
@@ -1855,15 +1938,44 @@ class SettingsPage(QWidget):
             with operation_lock("exchange"):
                 return check_scale(scale, get_secret(scale.password_env), trace=trace)
 
+        def show(capacity: int) -> None:
+            self._checked_scales.add(key)
+            self._update_actions_enabled()
+            self._status.setText(
+                f"{scale.name}: на связи, вместимость — {capacity} ПЛУ."
+            )
+
+        self._checked_scales.discard(key)
+        self._update_actions_enabled()
         self._start_read(
             "Проверка связи с весами…",
             read,
-            lambda capacity: self._status.setText(
-                f"{scale.name}: на связи, вместимость — {capacity} ПЛУ."
-            ),
+            show,
             error_label=self._scale_error,
             transport=scale.transport.value,
         )
+
+    def _confirm_control_label(self) -> None:
+        key = self._selected_key(self._scale_list)
+        if not self._label_check.isEnabled() or key is None:
+            return
+        yes, no = QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No
+        if (
+            QMessageBox.question(
+                self,
+                "Контрольная этикетка",
+                "Выгрузите тестовый ассортимент обычной кнопкой, затем напечатайте "
+                "этикетку на выбранных весах. Сверьте название и цену за кг, "
+                "отсканируйте этикетку на кассе и проверьте, что распознан тот же товар.\n\n"
+                "Вы выполнили эту проверку для выбранных весов?",
+                yes | no,
+                no,
+            )
+            == yes
+        ):
+            self._checked_labels.add(key)
+            self._update_setup_route()
+            self._status.setText("Контрольная этикетка отмечена как проверенная.")
 
     def _open_scale_diagnostics(self) -> None:
         scale = self._selected_diagnostic_scale()
@@ -1950,15 +2062,32 @@ class SettingsPage(QWidget):
             "" if has_source else "Сначала сохраните подключение к 1С."
         )
         self._profile_edit_button.setEnabled(enabled and has_source and has_profile)
+        self._profile_copy.setEnabled(enabled and has_profile)
+        self._issue_recovery.setEnabled(enabled)
+        self._export_button.setEnabled(enabled and has_source)
+        self._import_button.setEnabled(enabled and not self.dirty)
         self._source_button.setVisible(self._source_form.isHidden())
         self._profile_wizard_button.setVisible(self._profile_form.isHidden())
         self._scale_add.setVisible(self._scale_form.isHidden())
         self._scale_add.setEnabled(enabled and bool(self._profiles))
         self._scale_groups_button.setEnabled(enabled)
-        can_check = enabled and self._selected_key(self._scale_list) is not None
+        scale_key = self._selected_key(self._scale_list)
+        can_check = enabled and scale_key is not None
         self._scale_check.setEnabled(can_check)
         self._scale_plan.setEnabled(can_check and has_source)
         self._scale_diagnose.setEnabled(can_check)
+        scale = self._scales.get(scale_key) if scale_key is not None else None
+        self._label_check.setEnabled(
+            enabled
+            and scale_key in self._checked_scales
+            and isinstance(scale, dict)
+            and scale.get("enabled", True)
+        )
+        self._label_check.setToolTip(
+            "Подтвердить печать и сканирование пробной этикетки."
+            if self._label_check.isEnabled()
+            else "Сначала выберите включённые весы и проверьте связь."
+        )
         self._source_check.setEnabled(
             self._unlocked
             and not self._running
@@ -1974,6 +2103,43 @@ class SettingsPage(QWidget):
             and not self._running
         )
         self._sync_wizard_controls()
+        self._update_setup_route()
+
+    def _update_setup_route(self) -> None:
+        enabled_scales = {
+            key
+            for key, entry in self._scales.items()
+            if isinstance(entry, dict) and entry.get("enabled", True)
+        }
+
+        def state(configured: bool, checked: bool) -> str:
+            return (
+                "Проверено"
+                if checked and configured
+                else "Сохранено"
+                if configured
+                else "Не настроено"
+            )
+
+        source = state(bool(self._source.get("url")), self._source_checked)
+        profiles = state(
+            bool(self._profiles), self._profiles.keys() <= self._checked_profiles
+        )
+        scales = state(bool(enabled_scales), enabled_scales <= self._checked_scales)
+        labels = (
+            "Проверено"
+            if enabled_scales and enabled_scales <= self._checked_labels
+            else "Не проверено"
+        )
+        self._setup_route.setText(
+            f"1С: {source} → Ассортимент: {profiles} → Весы: {scales} → "
+            f"Контрольная этикетка: {labels}"
+        )
+        self._setup_route.setToolTip(
+            "Проверки относятся к текущему сеансу. Для ассортимента и весов "
+            "статус «Проверено» означает, что проверены все сохранённые "
+            "ассортименты и все включённые весы соответственно."
+        )
 
     def _sync_wizard_controls(self) -> None:
         in_wizard = (
@@ -2187,6 +2353,7 @@ class SettingsPage(QWidget):
             self._set_error(self._operation_error, str(error))
             return
         self._cancel_wizard()
+        self._checked_profiles.add(key)
         self._saved("Ассортимент сохранён. Его можно назначить на вкладке «Весы».")
         self._select_key(self._profile_list, key)
 
@@ -2261,12 +2428,21 @@ class SettingsPage(QWidget):
             self._set_error(self._operation_error, str(error))
             return
         get_secret = self._snapshot_secrets()
+
+        def show(catalog: CatalogResult) -> None:
+            if catalog.products:
+                self._checked_profiles.add(key)
+            self._update_setup_route()
+            self._show_preview(catalog)
+
+        self._checked_profiles.discard(key)
+        self._update_setup_route()
         self._start_read(
             "Чтение товаров и цен из 1С…",
             lambda trace: asyncio.run(
                 preview_catalog(source, profile, get_secret, trace=trace)
             ),
-            self._show_preview,
+            show,
         )
 
     def _show_preview(self, catalog: CatalogResult) -> None:
@@ -2372,6 +2548,28 @@ class SettingsPage(QWidget):
         }
         data.update(changes)
         self.storage.save(data, self._pending)
+        if self._source != data["source"]:
+            self._source_checked = False
+            self._connection_result.setText("Сохранённое подключение ещё не проверено.")
+            self._checked_profiles.clear()
+            self._checked_labels.clear()
+        self._checked_profiles = {
+            key
+            for key in self._checked_profiles
+            if key in data["profiles"] and self._profiles[key] == data["profiles"][key]
+        }
+        self._checked_scales = {
+            key
+            for key in self._checked_scales
+            if key in data["scales"] and self._scales[key] == data["scales"][key]
+        }
+        self._checked_labels = {
+            key
+            for key in self._checked_labels & self._checked_scales
+            if isinstance(entry := self._scales[key], dict)
+            and (profile := entry.get("profile")) in data["profiles"]
+            and self._profiles.get(profile) == data["profiles"][profile]
+        }
         self._source, self._profiles, self._scales, self._scale_groups = (
             data["source"],
             data["profiles"],
@@ -2384,6 +2582,218 @@ class SettingsPage(QWidget):
         self._refresh()
         self._status.setText(message)
         self.saved.emit()
+
+    def _export_configuration(self) -> None:
+        if not self._export_button.isEnabled():
+            return
+        filename, _ = QFileDialog.getSaveFileName(
+            self, "Экспорт настроек", "shtrih-settings.json", "Настройки (*.json)"
+        )
+        if not filename:
+            return
+        self._set_error(self._operation_error, "")
+        try:
+            path = Path(filename).resolve()
+            if path.parent == self.storage.path.parent.resolve():
+                raise ValueError("Выберите папку вне рабочих файлов программы.")
+            export_settings(self.storage.read(), path)
+        except (OSError, ValueError) as error:
+            self._set_error(self._operation_error, describe_error(error))
+            return
+        self._status.setText("Настройки выгрузки экспортированы без учётных данных.")
+
+    def _import_configuration(self) -> None:
+        if not self._import_button.isEnabled():
+            return
+        filename, _ = QFileDialog.getOpenFileName(
+            self, "Импорт настроек", "", "Настройки (*.json)"
+        )
+        if not filename:
+            return
+        self._set_error(self._operation_error, "")
+        try:
+            data = read_settings_export(Path(filename))
+            source = section(data.get("source"), "source")
+            profiles = section(data.get("profiles"), "profiles")
+            groups = section(data.get("scale_groups"), "scale_groups")
+            scales = {
+                key: section(value, key)
+                for key, value in section(data.get("scales"), "scales").items()
+            }
+        except (OSError, ValueError) as error:
+            self._set_error(self._operation_error, describe_error(error))
+            return
+
+        def apply(values: list[str]) -> None:
+            before = self._pending.copy()
+            try:
+                username, password, *device_passwords = values
+                source["username_env"] = self._secret_ref(username.strip(), None)
+                source["password_env"] = self._secret_ref(password, None)
+                for (key, scale), value in zip(
+                    scales.items(), device_passwords, strict=True
+                ):
+                    if not (
+                        1 <= len(value) <= 4 and value.isascii() and value.isdecimal()
+                    ):
+                        raise ValueError(
+                            f"Пароль весов «{scale.get('name', key)}» должен содержать "
+                            "от одной до четырёх цифр."
+                        )
+                    scale["password_env"] = self._secret_ref(value, None)
+                self._persist(
+                    source=source, profiles=profiles, scales=scales, scale_groups=groups
+                )
+            except (OSError, ValueError):
+                self._pending = before
+                raise
+
+        if self._secret_dialog(
+            "Проверка импорта",
+            f"Файл проверен. 1С: {source['url']}\n"
+            f"Ассортиментов: {len(profiles)} · весов: {len(scales)} · групп: {len(groups)}.\n"
+            "Сверьте адреса. После подтверждения файл заменит настройки выгрузки. "
+            "Введите учётные данные для этой кассы.",
+            [
+                ("Логин 1С", False),
+                ("Пароль 1С", True),
+                *[
+                    (
+                        f"{scale.get('name', key)} ({scale.get('host', '—')}:{scale.get('port', 1111)})",
+                        True,
+                    )
+                    for key, scale in scales.items()
+                ],
+            ],
+            "Заменить настройки",
+            apply,
+        ):
+            self._reset_forms()
+            self._saved("Настройки импортированы. Начните с проверки подключения к 1С.")
+            self.open_section("source")
+
+    def _secret_dialog(
+        self,
+        title: str,
+        message: str,
+        fields: list[tuple[str, bool]],
+        action: str,
+        apply: Callable[[list[str]], None],
+    ) -> bool:
+        dialog = QDialog(self)
+        dialog.setWindowTitle(title)
+        dialog.resize(495, 285)
+        layout = QVBoxLayout(dialog)
+        hint = QLabel(message)
+        hint.setTextFormat(Qt.TextFormat.PlainText)
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        content = QWidget()
+        form = self._form(content)
+        edits = []
+        for caption, hidden in fields:
+            field = QLabel(caption)
+            field.setTextFormat(Qt.TextFormat.PlainText)
+            field.setWordWrap(True)
+            edit = QLineEdit()
+            if hidden:
+                edit.setEchoMode(QLineEdit.EchoMode.Password)
+            form.addRow(field, edit)
+            edits.append(edit)
+        scroll.setWidget(content)
+        layout.addWidget(scroll, 1)
+        error = self._error_label()
+        layout.addWidget(error)
+
+        def submit() -> None:
+            try:
+                apply([edit.text() for edit in edits])
+            except (OSError, ValueError) as failure:
+                self._set_error(error, describe_error(failure))
+                return
+            except Timeout:
+                self._set_error(error, "Настройки сейчас заняты. Повторите попытку.")
+                return
+            dialog.accept()
+
+        layout.addWidget(self._form_buttons(action, submit, dialog.reject))
+        edits[0].setFocus()
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        for edit in edits:
+            edit.clear()
+        dialog.deleteLater()
+        return accepted
+
+    def _create_recovery_code(self) -> None:
+        if not self._issue_recovery.isEnabled():
+            return
+        code = ""
+
+        def issue(values: list[str]) -> None:
+            nonlocal code
+            (password,) = values
+            code = self.storage.issue_admin_recovery_code(password)
+
+        if not self._secret_dialog(
+            "Создать код восстановления",
+            "Подтвердите текущий пароль настроек. Новый код заменит прежний.",
+            [("Текущий пароль", True)],
+            "Создать код",
+            issue,
+        ):
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Код восстановления")
+        layout = QVBoxLayout(dialog)
+        hint = QLabel(
+            "Сохраните одноразовый код в защищённом месте. Повторно он не показывается."
+        )
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        output = QLineEdit(code)
+        output.setReadOnly(True)
+        layout.addWidget(output)
+        copy_code = icon_button("Скопировать", "copy")
+        copy_code.clicked.connect(
+            lambda: QApplication.clipboard().setText(output.text())
+        )
+        close = icon_button("Закрыть", "back")
+        close.clicked.connect(dialog.accept)
+        buttons = QHBoxLayout()
+        buttons.addWidget(copy_code)
+        buttons.addStretch(1)
+        buttons.addWidget(close)
+        layout.addLayout(buttons)
+        dialog.exec()
+        output.clear()
+        dialog.deleteLater()
+
+    def _recover_access(self) -> None:
+        if self._unlocked or not self.storage.admin_path.exists():
+            return
+
+        def recover(values: list[str]) -> None:
+            code, password, confirm = values
+            if password != confirm:
+                raise ValueError("Пароли не совпадают.")
+            self.storage.recover_admin_password(code.strip(), password)
+
+        if self._secret_dialog(
+            "Восстановление доступа",
+            "Введите ранее сохранённый код и задайте новый пароль настроек. "
+            "После этого код станет недействительным.",
+            [
+                ("Код восстановления", True),
+                ("Новый пароль", True),
+                ("Повторите пароль", True),
+            ],
+            "Восстановить доступ",
+            recover,
+        ):
+            self._lock()
+            self._auth_hint.setText("Пароль изменён. Войдите с новым паролем.")
 
     def _change_password(self) -> None:
         password = self._password_new.text()
