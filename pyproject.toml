@@ -25,7 +25,7 @@ shtrih-print-sync = "shtrih_print_sync.cli:main"
 shtrih-print-sync-gui = "shtrih_print_sync.gui:main"
 
 [dependency-groups]
-dev = ["pytest>=9,<10", "ruff", "shtrih-print-emulator==1.1.1", "ty"]
+dev = ["pytest>=9,<10", "ruff", "shtrih-print-emulator==1.2.0", "ty"]
 build = ["pyinstaller>=6,<7"]
 
 [build-system]

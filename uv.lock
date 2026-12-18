@@ -998,11 +998,11 @@ wheels = [
 
 [[package]]
 name = "shtrih-print-emulator"
-version = "1.1.1"
+version = "1.2.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/cd/fe/80502aa58346c5a67e6b92c0172fce87b46d0ccc8a5fc25aa1fad86f2139/shtrih_print_emulator-1.1.1.tar.gz", hash = "sha256:e8fd8c88614222d79b4f9b2e067170fd818e432e2eb63334e63901861b5be7fc", size = 81853, upload-time = "2026-12-18T18:45:15.467Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/9c/cd/5fb4737a02ea48c10587cc34f21d23497dc0c94e4751b06c0f97db3f85f9/shtrih_print_emulator-1.2.0.tar.gz", hash = "sha256:a772293e97b11c2103c8ed1895b25a22f76b38aa65e5280347a58ecfaf7abc8a", size = 84194, upload-time = "2026-12-18T20:03:48.412Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/50/84/a7e8587fce641c37f4e5ec12f29d585d87f63ded02c78b1122ce4b1f635b/shtrih_print_emulator-1.1.1-py3-none-any.whl", hash = "sha256:201b8aa27edb49ff58bf02a1f4eafe364a7daf489f68b5e57ce37ae2d5538d6c", size = 50379, upload-time = "2026-12-18T18:45:14.156Z" },
+    { url = "https://files.pythonhosted.org/packages/18/a5/5162a38bfcc82ef746923f468801a31752b20e08caff9ce8593d24aaf49f/shtrih_print_emulator-1.2.0-py3-none-any.whl", hash = "sha256:764367f6e75f844272eec4ecc218be281be8393e8666b890369517e699ae521b", size = 51026, upload-time = "2026-12-18T20:03:47.385Z" },
 ]
 
 [[package]]
@@ -1059,7 +1059,7 @@ build = [{ name = "pyinstaller", specifier = ">=6,<7" }]
 dev = [
     { name = "pytest", specifier = ">=9,<10" },
     { name = "ruff" },
-    { name = "shtrih-print-emulator", specifier = "==1.1.1" },
+    { name = "shtrih-print-emulator", specifier = "==1.2.0" },
     { name = "ty" },
 ]
 
