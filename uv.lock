@@ -997,6 +997,15 @@ wheels = [
 ]
 
 [[package]]
+name = "shtrih-print-emulator"
+version = "1.1.1"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/cd/fe/80502aa58346c5a67e6b92c0172fce87b46d0ccc8a5fc25aa1fad86f2139/shtrih_print_emulator-1.1.1.tar.gz", hash = "sha256:e8fd8c88614222d79b4f9b2e067170fd818e432e2eb63334e63901861b5be7fc", size = 81853, upload-time = "2026-12-18T18:45:15.467Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/50/84/a7e8587fce641c37f4e5ec12f29d585d87f63ded02c78b1122ce4b1f635b/shtrih_print_emulator-1.1.1-py3-none-any.whl", hash = "sha256:201b8aa27edb49ff58bf02a1f4eafe364a7daf489f68b5e57ce37ae2d5538d6c", size = 50379, upload-time = "2026-12-18T18:45:14.156Z" },
+]
+
+[[package]]
 name = "shtrih-print-sdk"
 version = "1.0.0"
 source = { registry = "https://pypi.org/simple" }
@@ -1028,6 +1037,7 @@ build = [
 dev = [
     { name = "pytest" },
     { name = "ruff" },
+    { name = "shtrih-print-emulator" },
     { name = "ty" },
 ]
 
@@ -1049,6 +1059,7 @@ build = [{ name = "pyinstaller", specifier = ">=6,<7" }]
 dev = [
     { name = "pytest", specifier = ">=9,<10" },
     { name = "ruff" },
+    { name = "shtrih-print-emulator", specifier = "==1.1.1" },
     { name = "ty" },
 ]
 
