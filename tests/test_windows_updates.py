@@ -9,9 +9,9 @@ import pytest
 
 from shtrih_print_sync import windows_updates
 
-INSTALL_DIR = r"C:\Users\Ana\AppData\Local\Programs\ShtrihPrintSync"
+INSTALL_DIR = r"X:\Test Install\ShtrihPrintSync"
 EXECUTABLE = INSTALL_DIR + r"\ShtrihPrintSync.exe"
-INSTALLER = r"C:\Users\Ana\AppData\Local\Temp\ShtrihPrintSync-Setup.exe"
+INSTALLER = r"X:\Test Downloads\ShtrihPrintSync-Setup.exe"
 
 
 def test_handoff_failure_persists_until_version_changes(tmp_path: Path) -> None:
@@ -235,7 +235,7 @@ def test_normalized_path_is_case_and_separator_insensitive() -> None:
 
     assert (
         windows_updates._normalized_path(
-            r"c:/users/ana/appdata/local/programs/shtrihprintsync/SHTRIHPRINTSYNC.EXE"
+            "x:/test install/shtrihprintsync/SHTRIHPRINTSYNC.EXE"
         )
         == expected
     )

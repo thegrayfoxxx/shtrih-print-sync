@@ -2,9 +2,7 @@
 ;
 ; Contract:
 ;   * installs only for the current Windows user (no administrator rights);
-;   * installs into %LOCALAPPDATA%\Programs\ShtrihPrintSync;
-;   * never touches %LOCALAPPDATA%\shtrih-print-sync (settings, history,
-;     diagnostics and Windows Credential Manager entries belong to the app);
+;   * leaves application data and Windows Credential Manager entries untouched;
 ;   * never force-closes a running application;
 ;   * only the explicit /SHTRIHUPDATE=1 handoff waits for the old process and
 ;     restarts the app after a successful silent update; normal installs keep
@@ -209,6 +207,6 @@ begin
 end;
 
 // Deliberately no [UninstallDelete] for the application data directory:
-// {localappdata}\shtrih-print-sync is not owned by this installer and must
+// The application data directory is not owned by this installer and must
 // survive upgrades and uninstalls. The uninstaller removes only files copied
 // into {app} above.

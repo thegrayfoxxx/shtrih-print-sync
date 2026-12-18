@@ -1,10 +1,9 @@
 # Windows installer
 
 `ShtrihPrintSync.iss` is the Inno Setup source for the per-user x64 installer.
-It installs only for the current Windows user into
-`%LOCALAPPDATA%\Programs\ShtrihPrintSync`, creates a Start menu shortcut and an
-optional desktop shortcut, and leaves `%LOCALAPPDATA%\shtrih-print-sync`
-(settings, history, diagnostics, credentials) untouched.
+It installs only for the current Windows user, creates a Start menu shortcut
+and an optional desktop shortcut, and leaves settings, history, diagnostics
+and credentials untouched.
 
 The installer installs only `ShtrihPrintSync.exe` and `LICENSE.txt`. It does not
 install, replace or modify DrvLP / `AddIn.DrvLP`.
@@ -42,10 +41,8 @@ Requirements for the installer step:
 - `src\shtrih_print_sync\assets\icon.ico` exists and contains the multi-size
   images (16, 20, 24, 32, 40, 48, 64, 128 and 256 px are recommended);
 - Inno Setup 6.3 or newer is installed (required for
-  `x64compatible`). In CI, `ISCC.exe` is discovered on
-  `PATH`, in `%ProgramFiles%\Inno Setup*\`, or in
-  `%ProgramFiles(x86)%\Inno Setup*\`; otherwise the workflow installs Inno
-  Setup with Chocolatey.
+   `x64compatible`). For the command below, make `ISCC.exe` available on
+   `PATH`. CI locates an existing installation or installs Inno Setup.
 
 ## Compile
 
@@ -61,12 +58,11 @@ script's `OutputDir` is relative to the script location.
 
 ```powershell
 $version = (uv run --locked python -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])").Trim()
-& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" "packaging\windows\ShtrihPrintSync.iss"
+ISCC.exe "/DAppVersion=$version" "packaging\windows\ShtrihPrintSync.iss"
 if ($LASTEXITCODE -ne 0) { throw "ISCC failed: $LASTEXITCODE" }
 ```
 
-If `ISCC.exe` is on `PATH`, use `iscc.exe` instead of the absolute path. It is
-also valid to run from `packaging\windows` with
+It is also valid to run from `packaging\windows` with
 `ISCC.exe /DAppVersion=<version> ShtrihPrintSync.iss`; the output directory
 stays `dist\installer`.
 
@@ -80,7 +76,7 @@ uploaded unchanged as `ShtrihPrintSync.exe`.
 ## Behavior contract
 
 - `PrivilegesRequired=lowest`; no administrator rights, no elevation prompt.
-- `DefaultDirName={localappdata}\Programs\ShtrihPrintSync`.
+- The default installation directory is in the current user's profile.
 - Stable `AppId={{3A901018-B28A-4C92-B32E-A11CF8589181}`; do not change it.
 - `CloseApplications=no` and `RestartApplications=no`; setup never force-closes
   the app. A self-update waits for the app to close and starts the new version
