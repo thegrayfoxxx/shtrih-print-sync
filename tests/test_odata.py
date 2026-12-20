@@ -23,6 +23,7 @@ from shtrih_print_sync.config import (
     load_profile,
     load_source,
 )
+from shtrih_print_sync.diagnostics import Trace, resolve_report
 from shtrih_print_sync.odata import read_catalog
 
 
@@ -576,13 +577,15 @@ def test_prepare_profiles_uses_one_cutoff_for_all_profiles(monkeypatch) -> None:
         }
     )
     settings = Settings(
-        Source(
-            "https://example.com",
-            "base",
-            "SHTRIH_ODATA_USER",
-            "SHTRIH_ODATA_PASSWORD",
-            "Europe/Moscow",
-        ),
+        {
+            "default": Source(
+                "https://example.com",
+                "base",
+                "SHTRIH_ODATA_USER",
+                "SHTRIH_ODATA_PASSWORD",
+                "Europe/Moscow",
+            )
+        },
         {"a": profile, "b": profile},
         {},
     )
@@ -595,6 +598,271 @@ def test_prepare_profiles_uses_one_cutoff_for_all_profiles(monkeypatch) -> None:
     assert {timezone for timezone, _ in seen} == {"Europe/Moscow"}
     assert len({cutoff for _, cutoff in seen}) == 1
     assert FakeDateTime.calls == 1
+
+
+def test_prepare_profiles_two_sources_uses_one_cutoff_and_isolates_profiles(
+    monkeypatch,
+) -> None:
+    opened: list[str] = []
+    closed: list[str] = []
+
+    class FakeInfobase:
+        def __init__(self, source: Source) -> None:
+            self.source = source
+
+        async def __aenter__(self):
+            opened.append(self.source.publication)
+            return self
+
+        async def __aexit__(self, *args):
+            closed.append(self.source.publication)
+            return False
+
+    monkeypatch.setattr(
+        jobs,
+        "open_source",
+        lambda source, _get_secret: FakeInfobase(source),
+    )
+    seen: list[tuple[str, str, str | None, datetime | None]] = []
+
+    async def read_catalog(
+        infobase, profile, *, trace=None, timezone=None, cutoff=None
+    ):
+        seen.append((infobase.source.publication, profile.entity, timezone, cutoff))
+        if profile.entity == "Catalog_Broken":
+            raise OSError("broken source profile")
+        return CatalogResult([], [profile.entity])
+
+    monkeypatch.setattr(jobs, "read_catalog", read_catalog)
+    real_datetime = datetime
+
+    class FakeDateTime(real_datetime):
+        calls = 0
+
+        @classmethod
+        def now(cls, tz=None):
+            cls.calls += 1
+            return real_datetime(2024, 1, 1, 0, 0, cls.calls, tzinfo=tz)
+
+    monkeypatch.setattr(jobs, "datetime", FakeDateTime)
+    profile = load_profile(
+        {
+            "entity": "Catalog_Goods",
+            "filter": "DeletionMark eq false",
+            "plu": "PLU",
+            "code": "Code",
+            "name": "Description",
+            "price": "Price",
+        }
+    )
+    broken = replace(profile, entity="Catalog_Broken")
+    settings = Settings(
+        {
+            "main": Source(
+                "https://main.example",
+                "mainbase",
+                "MAIN_USER",
+                "MAIN_PASSWORD",
+                "Europe/Moscow",
+                title="Основная",
+            ),
+            "branch": Source(
+                "https://branch.example",
+                "branchbase",
+                "BRANCH_USER",
+                "BRANCH_PASSWORD",
+                "Asia/Vladivostok",
+                title="Филиал",
+            ),
+            "unused": Source(
+                "https://unused.example",
+                "unusedbase",
+                "UNUSED_USER",
+                "UNUSED_PASSWORD",
+            ),
+        },
+        {
+            "ok_main": replace(profile, source_id="main"),
+            "broken_main": replace(broken, source_id="main"),
+            "branch_profile": replace(profile, source_id="branch"),
+        },
+        {},
+    )
+
+    catalogs = asyncio.run(
+        jobs.prepare_profiles(
+            settings,
+            ["branch_profile", "ok_main", "broken_main", "branch_profile"],
+            lambda _name: "TOP-SECRET",
+        )
+    )
+
+    assert list(catalogs) == ["branch_profile", "ok_main", "broken_main"]
+    assert isinstance(catalogs["branch_profile"], CatalogResult)
+    assert catalogs["branch_profile"].skipped == ["Catalog_Goods"]
+    assert isinstance(catalogs["ok_main"], CatalogResult)
+    assert catalogs["ok_main"].skipped == ["Catalog_Goods"]
+    error = catalogs["broken_main"]
+    assert isinstance(error, str)
+    assert "Основная" in error
+    assert "main.example" not in error
+    assert "mainbase" not in error
+    assert "TOP-SECRET" not in error
+    assert "MAIN_USER" not in error and "MAIN_PASSWORD" not in error
+    assert sorted(opened) == ["branchbase", "mainbase"]
+    assert sorted(closed) == ["branchbase", "mainbase"]
+    assert FakeDateTime.calls == 1
+    assert len(seen) == 3
+    assert len({cutoff for _, _, _, cutoff in seen}) == 1
+    assert {(publication, zone) for publication, _, zone, _ in seen} == {
+        ("branchbase", "Asia/Vladivostok"),
+        ("mainbase", "Europe/Moscow"),
+    }
+
+
+def test_prepare_profiles_isolates_open_and_close_failures(
+    monkeypatch, tmp_path
+) -> None:
+    opened: list[str] = []
+
+    class OpenFails:
+        async def __aenter__(self):
+            raise OSError("cannot open")
+
+        async def __aexit__(self, *args):
+            return False
+
+    class CloseFails:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            raise OSError("cannot close")
+
+    class FakeGood:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    contexts = {"openbase": OpenFails, "closebase": CloseFails}
+
+    def open_source(source, get_secret):
+        assert get_secret(source.username_env) == "TOP-SECRET"
+        opened.append(source.publication)
+        if source.publication == "goodbase":
+            return FakeGood()
+        return contexts[source.publication]()
+
+    monkeypatch.setattr(jobs, "open_source", open_source)
+
+    async def read_catalog(
+        infobase, profile, *, trace=None, timezone=None, cutoff=None
+    ):
+        if profile.entity == "Catalog_Fail":
+            raise ValueError("нет цены")
+        return CatalogResult([], [profile.entity])
+
+    monkeypatch.setattr(jobs, "read_catalog", read_catalog)
+    profile = load_profile(
+        {
+            "entity": "Catalog_Goods",
+            "filter": "DeletionMark eq false",
+            "plu": "PLU",
+            "code": "Code",
+            "name": "Description",
+            "price": "Price",
+        }
+    )
+    failed_profile = replace(profile, entity="Catalog_Fail")
+    settings = Settings(
+        {
+            "open": Source(
+                "https://open.example",
+                "openbase",
+                "OPEN_USER",
+                "OPEN_PASSWORD",
+                title="Недоступная",
+            ),
+            "close": Source(
+                "https://close.example",
+                "closebase",
+                "CLOSE_USER",
+                "CLOSE_PASSWORD",
+                title="Закрывающаяся",
+            ),
+            "good": Source(
+                "https://good.example",
+                "goodbase",
+                "GOOD_USER",
+                "GOOD_PASSWORD",
+                title="Рабочая",
+            ),
+        },
+        {
+            "open_profile": replace(profile, source_id="open"),
+            "close_ok": replace(profile, source_id="close"),
+            "close_bad": replace(failed_profile, source_id="close"),
+            "good_profile": replace(profile, source_id="good"),
+        },
+        {},
+    )
+
+    with Trace("Подготовка", tmp_path) as trace:
+        catalogs = asyncio.run(
+            jobs.prepare_profiles(
+                settings,
+                ["close_ok", "open_profile", "close_bad", "good_profile"],
+                lambda _name: "TOP-SECRET",
+                trace=trace,
+            )
+        )
+    report = resolve_report(tmp_path, trace.reference)
+
+    assert list(catalogs) == ["close_ok", "open_profile", "close_bad", "good_profile"]
+    assert isinstance(catalogs["close_ok"], CatalogResult)
+    assert isinstance(catalogs["good_profile"], CatalogResult)
+    assert isinstance(catalogs["open_profile"], str)
+    assert "Недоступная" in catalogs["open_profile"]
+    assert "open.example" not in catalogs["open_profile"]
+    assert "openbase" not in catalogs["open_profile"]
+    assert isinstance(catalogs["close_bad"], str)
+    assert "Закрывающаяся" in catalogs["close_bad"]
+    assert "нет цены" in catalogs["close_bad"]
+    assert "TOP-SECRET" not in report
+    assert "CLOSE_PASSWORD" not in report
+    assert "open.example" not in report
+    assert "Недоступная" in report
+    assert "open" in report and "close" in report
+    assert "Сеанс источника" in report
+    assert sorted(opened) == ["closebase", "goodbase", "openbase"]
+
+
+def test_source_label_prefers_title_then_id_or_default_without_endpoint() -> None:
+    unnamed = Source(
+        "https://secret.example",
+        "publication",
+        "USER",
+        "PASSWORD",
+    )
+    named = Source(
+        "https://secret.example",
+        "publication",
+        "USER",
+        "PASSWORD",
+        title="Розничная",
+    )
+    assert jobs.source_label(named, "branch") == "Розничная"
+    assert jobs.source_label(unnamed, "branch") == "branch"
+    assert jobs.source_label(unnamed) == "1С"
+    for label in (
+        jobs.source_label(named, "branch"),
+        jobs.source_label(unnamed, "branch"),
+        jobs.source_label(unnamed),
+    ):
+        assert "secret.example" not in label
+        assert "publication" not in label
 
 
 ABSENT_PRICE = object()

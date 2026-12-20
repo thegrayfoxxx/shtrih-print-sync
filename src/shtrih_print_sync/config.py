@@ -4,6 +4,7 @@ import json
 import os
 import tomllib
 from collections.abc import Mapping
+from copy import deepcopy
 from dataclasses import dataclass, field
 from enum import StrEnum
 from functools import cache
@@ -15,6 +16,8 @@ from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .catalog import bounded_integer
+
+DEFAULT_SOURCE_ID = "default"
 
 
 def write_json(path: Path, data: Mapping[str, object]) -> None:
@@ -35,6 +38,7 @@ class Source:
     username_env: str
     password_env: str
     timezone: str | None = None
+    title: str | None = None
 
 
 @dataclass(frozen=True)
@@ -69,6 +73,7 @@ class Profile:
     selected_products: tuple[str, ...] | None = None
     title: str | None = None
     missing_price: MissingPrice = MissingPrice.STOP
+    source_id: str = DEFAULT_SOURCE_ID
 
 
 class ScaleTransport(StrEnum):
@@ -108,10 +113,19 @@ class ScaleGroup:
 
 @dataclass(frozen=True)
 class Settings:
-    source: Source
+    sources: dict[str, Source]
     profiles: dict[str, Profile]
     scales: dict[str, Scale]
     scale_groups: dict[str, ScaleGroup] = field(default_factory=dict)
+
+    @property
+    def source(self) -> Source:
+        """Единственный источник для прежних вызовов интерфейса."""
+        if len(self.sources) != 1:
+            raise ValueError(
+                "Свойство source доступно только при одном настроенном источнике 1С."
+            )
+        return next(iter(self.sources.values()))
 
 
 def required(table: Mapping[str, object], key: str) -> str:
@@ -196,7 +210,83 @@ def load_source(table: Mapping[str, object]) -> Source:
         identifier(table, "username_env"),
         identifier(table, "password_env"),
         load_timezone(table),
+        required(table, "title") if "title" in table else None,
     )
+
+
+def normalize_sources(data: Mapping[str, object]) -> dict[str, object]:
+    """Привести настройки к формату с явными источниками 1С.
+
+    Функция не изменяет переданные данные и ничего не записывает на диск.
+    Прежний одиночный раздел ``source`` переносится в ``sources.default``.
+    Каждому профилю явно назначается поле ``source``. Если источник один,
+    он назначается профилям без поля ``source`` — это сохраняет старый
+    формат и однозначные новые настройки. При нескольких источниках поле
+    обязательно. Пустой раздел источника допускается для ещё не
+    настроенных локальных параметров.
+    """
+    if not isinstance(data, Mapping):
+        raise ValueError("Настройки должны быть объектом.")
+    normalized = dict(deepcopy(dict(data)))
+    has_legacy = "source" in normalized
+    has_sources = "sources" in normalized
+    if has_legacy and has_sources:
+        raise ValueError(
+            "Нельзя одновременно указывать разделы «source» и «sources»."
+        )
+    if has_legacy:
+        legacy = normalized.pop("source")
+        if not isinstance(legacy, Mapping):
+            raise ValueError("Укажите раздел «source».")
+        raw_sources: dict[str, object] = (
+            {DEFAULT_SOURCE_ID: dict(legacy)} if legacy else {}
+        )
+    elif has_sources:
+        raw = normalized.get("sources")
+        if not isinstance(raw, Mapping):
+            raise ValueError("Укажите раздел «sources».")
+        raw_sources = {}
+        for source_id, value in raw.items():
+            if not isinstance(source_id, str) or not source_id.strip():
+                raise ValueError(
+                    "Источник 1С: идентификатор должен быть непустой строкой."
+                )
+            if not isinstance(value, Mapping):
+                raise ValueError(f"Укажите раздел «sources.{source_id}».")
+            raw_sources[source_id] = dict(value)
+    else:
+        raw_sources = {}
+    normalized["sources"] = raw_sources
+
+    profiles = normalized.get("profiles", {})
+    if not isinstance(profiles, Mapping):
+        raise ValueError("Укажите раздел «profiles».")
+    bound_profiles: dict[str, object] = {}
+    for profile_id, value in profiles.items():
+        if not isinstance(value, Mapping):
+            raise ValueError(f"Укажите раздел «{profile_id}».")
+        profile = dict(value)
+        if "source" in profile:
+            bound = profile["source"]
+            if not isinstance(bound, str) or not bound.strip():
+                raise ValueError(
+                    f"Профиль «{profile_id}»: укажите идентификатор источника 1С."
+                )
+            source_id = bound.strip()
+        elif len(raw_sources) == 1:
+            source_id = next(iter(raw_sources))
+        else:
+            raise ValueError(
+                f"Профиль «{profile_id}»: укажите источник 1С в поле «source»."
+            )
+        if source_id not in raw_sources:
+            raise ValueError(
+                f"Профиль «{profile_id}»: источник 1С «{source_id}» не найден."
+            )
+        profile["source"] = source_id
+        bound_profiles[profile_id] = profile
+    normalized["profiles"] = bound_profiles
+    return normalized
 
 
 def load_price_policies(
@@ -239,6 +329,7 @@ def load_profile(table: Mapping[str, object]) -> Profile:
     product_key = None
     exchange_rule = None
     selected_products = None
+    source_id = required(table, "source") if "source" in table else DEFAULT_SOURCE_ID
     data = section(table["prices"], "prices") if "prices" in table else {}
     missing_price, skip_wrong_unit = load_price_policies(table, data)
     if "selected_products" in table:
@@ -303,6 +394,7 @@ def load_profile(table: Mapping[str, object]) -> Profile:
         selected_products,
         required(table, "title") if "title" in table else None,
         missing_price=missing_price,
+        source_id=source_id,
     )
 
 
@@ -344,14 +436,26 @@ def load_settings(path: Path) -> Settings:
 
 
 def parse_settings(data: Mapping[str, object]) -> Settings:
-    source = load_source(section(data.get("source"), "source"))
+    normalized = normalize_sources(data)
+    raw_sources = section(normalized.get("sources"), "sources")
+    if not raw_sources:
+        raise ValueError("Укажите хотя бы один источник 1С.")
+    sources = {
+        key: load_source(section(value, f"sources.{key}"))
+        for key, value in raw_sources.items()
+    }
     profiles = {
         key: load_profile(section(value, key))
-        for key, value in section(data.get("profiles"), "profiles").items()
+        for key, value in section(normalized.get("profiles"), "profiles").items()
     }
+    for key, profile in profiles.items():
+        if profile.source_id not in sources:
+            raise ValueError(
+                f"Профиль «{key}»: источник 1С «{profile.source_id}» не найден."
+            )
     scales: dict[str, Scale] = {}
     endpoints: set[tuple[str, int]] = set()
-    raw_scales = section(data.get("scales", {}), "scales")
+    raw_scales = section(normalized.get("scales", {}), "scales")
     for key, value in raw_scales.items():
         scale = section(value, key)
         enabled = scale.get("enabled", True)
@@ -450,6 +554,6 @@ def parse_settings(data: Mapping[str, object]) -> Settings:
             verify_messages=verify_messages,
         )
     scale_groups = load_scale_groups(
-        section(data.get("scale_groups", {}), "scale_groups"), set(raw_scales)
+        section(normalized.get("scale_groups", {}), "scale_groups"), set(raw_scales)
     )
-    return Settings(source, profiles, scales, scale_groups)
+    return Settings(sources, profiles, scales, scale_groups)

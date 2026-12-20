@@ -1,0 +1,330 @@
+import asyncio
+import base64
+import json
+import os
+from collections.abc import Generator
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Thread
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+from shtrih_print_sdk import DeviceError, ExtendedPlu
+
+from shtrih_print_sync import jobs
+from shtrih_print_sync.catalog import Product
+from shtrih_print_sync.config import load_settings
+from shtrih_print_sync.scale import check_scale, open_scale
+
+requires_emulator = pytest.mark.skipif(
+    "SHTRIH_TEST_EMULATOR_PORT" not in os.environ,
+    reason="Requires a fresh loopback emulator",
+)
+
+METADATA = """\
+<Schema>
+  <EntityType Name="Goods">
+    <Key><PropertyRef Name="Ref_Key"/></Key>
+    <Property Name="Ref_Key" Type="Edm.Guid"/>
+    <Property Name="PLU" Type="Edm.Int32"/>
+    <Property Name="Code" Type="Edm.Int32"/>
+    <Property Name="Description" Type="Edm.String"/>
+    <Property Name="Price" Type="Edm.Decimal"/>
+  </EntityType>
+  <EntitySet Name="Catalog_Goods" EntityType="Goods"/>
+</Schema>
+"""
+
+SHOP_PRODUCT = {
+    "Ref_Key": "00000000-0000-0000-0000-000000000071",
+    "PLU": 71,
+    "Code": 7101,
+    "Description": "Яблоки",
+    "Price": "129.90",
+}
+WAREHOUSE_PRODUCT = {
+    "Ref_Key": "00000000-0000-0000-0000-000000000072",
+    "PLU": 72,
+    "Code": 7202,
+    "Description": "Груши",
+    "Price": "249.50",
+}
+GOOD_PLU = SHOP_PRODUCT["PLU"]
+GOOD_CODE = SHOP_PRODUCT["Code"]
+GOOD_PRICE = 12990
+FAILED_PLU = WAREHOUSE_PRODUCT["PLU"]
+FAILED_CODE = WAREHOUSE_PRODUCT["Code"]
+FAILED_PRICE = 24950
+FAILED_SENTINEL_CODE = 999072
+FAILED_SENTINEL_PRICE = 11111
+
+
+@dataclass
+class ODataFixture:
+    username: str
+    password: str
+    products: list[dict[str, object]]
+    url: str = ""
+    fail: bool = False
+    credentials: set[tuple[str, str]] = field(default_factory=set)
+    paths: list[str] = field(default_factory=list)
+
+
+def basic_credentials(header: str | None) -> tuple[str, str]:
+    if not header:
+        return "", ""
+    scheme, _, payload = header.partition(" ")
+    if scheme.lower() != "basic":
+        return scheme, payload
+    try:
+        decoded = base64.b64decode(payload, validate=True).decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        return "<invalid>", header
+    username, separator, password = decoded.partition(":")
+    return (username, password) if separator else ("<invalid>", header)
+
+
+@contextmanager
+def odata_source(
+    products: list[dict[str, object]], *, username: str, password: str
+) -> Generator[ODataFixture]:
+    state = ODataFixture(username, password, products)
+
+    class SourceHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            url = urlsplit(self.path)
+            state.paths.append(url.path)
+            state.credentials.add(basic_credentials(self.headers.get("Authorization")))
+            if state.fail:
+                self.send_response(500)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if url.path.endswith("/$metadata"):
+                body = METADATA
+            elif url.path.endswith("/$count"):
+                body = str(len(state.products))
+            else:
+                skip = int(parse_qs(url.query).get("$skip", ["0"])[0])
+                body = json.dumps({"value": state.products[skip:]})
+            data = body.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), SourceHandler) as server:
+        server.daemon_threads = True
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        state.url = f"http://127.0.0.1:{server.server_port}/base"
+        try:
+            yield state
+        finally:
+            server.shutdown()
+            worker.join(timeout=5)
+
+
+def write_multisource_config(
+    path: Path,
+    *,
+    shop: ODataFixture,
+    warehouse: ODataFixture,
+    emulator_port: int,
+) -> None:
+    failed_scale_port = (
+        emulator_port + 1 if emulator_port < 65535 else emulator_port - 1
+    )
+    path.write_text(
+        f"""\
+[sources.shop]
+url = "{shop.url}"
+username_env = "SHOP_ODATA_USER"
+password_env = "SHOP_ODATA_PASSWORD"
+
+[sources.warehouse]
+url = "{warehouse.url}"
+username_env = "WAREHOUSE_ODATA_USER"
+password_env = "WAREHOUSE_ODATA_PASSWORD"
+
+[profiles.shop_fruits]
+source = "shop"
+entity = "Catalog_Goods"
+filter = "DeletionMark eq false"
+plu = "PLU"
+code = "Code"
+name = "Description"
+price = "Price"
+
+[profiles.warehouse_vegetables]
+source = "warehouse"
+entity = "Catalog_Goods"
+filter = "DeletionMark eq false"
+plu = "PLU"
+code = "Code"
+name = "Description"
+price = "Price"
+
+[scales.counter]
+name = "Прилавок"
+host = "127.0.0.1"
+port = {emulator_port}
+password_env = "COUNTER_PASSWORD"
+profile = "shop_fruits"
+
+[scales.backroom]
+name = "Склад"
+host = "127.0.0.1"
+port = {failed_scale_port}
+password_env = "BACKROOM_PASSWORD"
+profile = "warehouse_vegetables"
+""",
+        encoding="utf-8",
+    )
+
+
+@requires_emulator
+def test_sources_isolate_profiles_and_continue_after_one_source_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    emulator_port = int(os.environ["SHTRIH_TEST_EMULATOR_PORT"])
+    secrets = {
+        "SHOP_ODATA_USER": "shop-user",
+        "SHOP_ODATA_PASSWORD": "shop-password",
+        "WAREHOUSE_ODATA_USER": "warehouse-user",
+        "WAREHOUSE_ODATA_PASSWORD": "warehouse-password",
+        "COUNTER_PASSWORD": "30",
+        "BACKROOM_PASSWORD": "30",
+    }
+    for name, value in secrets.items():
+        monkeypatch.setenv(name, value)
+    requested: list[str] = []
+
+    def get_secret(name: str) -> str:
+        requested.append(name)
+        return secrets[name]
+
+    monkeypatch.setattr(jobs, "operation_lock", lambda _name: nullcontext())
+
+    with (
+        odata_source(
+            [dict(SHOP_PRODUCT)],
+            username="shop-user",
+            password="shop-password",
+        ) as shop,
+        odata_source(
+            [dict(WAREHOUSE_PRODUCT)],
+            username="warehouse-user",
+            password="warehouse-password",
+        ) as warehouse,
+    ):
+        config_path = tmp_path / "config.toml"
+        write_multisource_config(
+            config_path,
+            shop=shop,
+            warehouse=warehouse,
+            emulator_port=emulator_port,
+        )
+        settings = load_settings(config_path)
+
+        assert set(settings.sources) == {"shop", "warehouse"}
+        assert settings.sources["shop"].username_env == "SHOP_ODATA_USER"
+        assert settings.sources["shop"].password_env == "SHOP_ODATA_PASSWORD"
+        assert settings.sources["warehouse"].username_env == "WAREHOUSE_ODATA_USER"
+        assert settings.sources["warehouse"].password_env == "WAREHOUSE_ODATA_PASSWORD"
+        assert settings.profiles["shop_fruits"].source_id == "shop"
+        assert settings.profiles["warehouse_vegetables"].source_id == "warehouse"
+        assert settings.scales["counter"].profile == "shop_fruits"
+        assert settings.scales["backroom"].profile == "warehouse_vegetables"
+
+        catalogs = asyncio.run(
+            jobs.prepare_upload(settings, ["counter", "backroom"], get_secret)
+        )
+
+        assert set(catalogs) == {"shop_fruits", "warehouse_vegetables"}
+        shop_catalog = catalogs["shop_fruits"]
+        warehouse_catalog = catalogs["warehouse_vegetables"]
+        assert not isinstance(shop_catalog, str), shop_catalog
+        assert not isinstance(warehouse_catalog, str), warehouse_catalog
+        assert shop_catalog.products == [
+            Product(GOOD_PLU, GOOD_CODE, "Яблоки", GOOD_PRICE)
+        ]
+        assert warehouse_catalog.products == [
+            Product(FAILED_PLU, FAILED_CODE, "Груши", FAILED_PRICE)
+        ]
+        assert (
+            shop_catalog.products[0].price_kopecks
+            != warehouse_catalog.products[0].price_kopecks
+        )
+
+        assert {"SHOP_ODATA_USER", "SHOP_ODATA_PASSWORD"} <= set(requested)
+        assert {
+            "WAREHOUSE_ODATA_USER",
+            "WAREHOUSE_ODATA_PASSWORD",
+        } <= set(requested)
+        assert shop.credentials == {("shop-user", "shop-password")}
+        assert warehouse.credentials == {("warehouse-user", "warehouse-password")}
+        assert any(path.endswith("/$metadata") for path in shop.paths)
+        assert any(path.endswith("/$metadata") for path in warehouse.paths)
+
+        counter = settings.scales["counter"]
+        assert check_scale(counter, "30") > max(GOOD_PLU, FAILED_PLU)
+        good_sentinel = ExtendedPlu(
+            number=GOOD_PLU,
+            item_code=GOOD_CODE,
+            name="Старое яблоко",
+            price_minor=100,
+        )
+        bad_sentinel = ExtendedPlu(
+            number=FAILED_PLU,
+            item_code=FAILED_SENTINEL_CODE,
+            name="Старый товар",
+            price_minor=FAILED_SENTINEL_PRICE,
+        )
+        with open_scale(counter, "30") as client:
+            client.write_extended_plu(good_sentinel)
+            client.write_extended_plu(bad_sentinel)
+
+        warehouse.fail = True
+        outcomes: list[jobs.Outcome] = []
+        jobs.run_scales(
+            settings,
+            ["counter", "backroom"],
+            "sync",
+            get_secret,
+            lambda _message: None,
+            outcomes.append,
+            diagnostics_directory=tmp_path,
+        )
+
+        assert [outcome.key for outcome in outcomes] == ["counter", "backroom"]
+        assert outcomes[0].ok, outcomes[0].message
+        assert "Подтверждено 1" in outcomes[0].message
+        assert not outcomes[1].ok
+        assert "HTTP 500" in outcomes[1].message
+
+        with open_scale(counter, "30") as client:
+            good = client.read_extended_plu(GOOD_PLU)
+            bad = client.read_extended_plu(FAILED_PLU)
+            assert client.find_plu_by_item_code(GOOD_CODE) == GOOD_PLU
+            with pytest.raises(DeviceError) as not_written:
+                client.find_plu_by_item_code(FAILED_CODE)
+            assert not_written.value.code in (139, 156)
+
+        assert (good.item_code, good.name, good.price_minor) == (
+            GOOD_CODE,
+            "Яблоки",
+            GOOD_PRICE,
+        )
+        assert (bad.item_code, bad.name, bad.price_minor) == (
+            FAILED_SENTINEL_CODE,
+            "Старый товар",
+            FAILED_SENTINEL_PRICE,
+        )
+        assert shop.credentials == {("shop-user", "shop-password")}
+        assert warehouse.credentials == {("warehouse-user", "warehouse-password")}

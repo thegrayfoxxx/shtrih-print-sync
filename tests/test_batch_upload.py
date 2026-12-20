@@ -139,7 +139,7 @@ def test_write_plan_lists_conflicts_and_changes_without_writing(tmp_path, monkey
     monkeypatch.setattr(jobs, "prepare_upload", prepare)
     device = replace(DEVICE, batch_upload=True, fast_load=True)
     (result,) = jobs.plan_scales(
-        Settings(SOURCE, {"retail": PROFILE}, {"scale": device}),
+        Settings({"default": SOURCE}, {"retail": PROFILE}, {"scale": device}),
         ["scale"],
         lambda _env: "1234",
         diagnostics_directory=tmp_path,
@@ -198,7 +198,7 @@ def _run_scales(
     monkeypatch.setattr(scale_module, "open_scale", lambda *_: nullcontext(fake))
     monkeypatch.setattr(jobs, "operation_lock", lambda _name: nullcontext())
     outcomes = []
-    settings = Settings(SOURCE, {"retail": PROFILE}, {"scale": device})
+    settings = Settings({"default": SOURCE}, {"retail": PROFILE}, {"scale": device})
     progress = (
         {} if on_scale_progress is None else {"on_scale_progress": on_scale_progress}
     )
@@ -244,7 +244,7 @@ def _run_scales_many(
         return "1234"
 
     outcomes = []
-    settings = Settings(SOURCE, {"retail": PROFILE}, devices)
+    settings = Settings({"default": SOURCE}, {"retail": PROFILE}, devices)
     jobs.run_scales(
         settings,
         list(devices),
@@ -802,3 +802,113 @@ def test_check_action_does_not_consult_stop_request(tmp_path, monkeypatch):
     assert calls == []
     assert fake.events == []
     assert fake.plu_reads == Counter()
+
+
+def test_two_sources_plan_and_upload_isolate_failed_source(tmp_path, monkeypatch):
+    opened: list[str] = []
+
+    class FakeInfobase:
+        def __init__(self, source: Source) -> None:
+            self.source = source
+
+        async def __aenter__(self):
+            opened.append(self.source.publication)
+            if self.source.publication == "main":
+                raise OSError("main unavailable")
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    monkeypatch.setattr(
+        jobs, "open_source", lambda source, _get_secret: FakeInfobase(source)
+    )
+    branch_products = [Product(2, 202, "Филиал", 20000)]
+
+    async def read_catalog(
+        infobase, profile, *, trace=None, timezone=None, cutoff=None
+    ):
+        assert infobase.source.publication == "branch"
+        return CatalogResult(branch_products, [])
+
+    monkeypatch.setattr(jobs, "read_catalog", read_catalog)
+    monkeypatch.setattr(jobs, "operation_lock", lambda _name: nullcontext())
+
+    main_source = Source(
+        "https://main.example",
+        "main",
+        "MAIN_USER",
+        "MAIN_PASSWORD",
+        "Europe/Moscow",
+        title="Основная",
+    )
+    branch_source = Source(
+        "https://branch.example",
+        "branch",
+        "BRANCH_USER",
+        "BRANCH_PASSWORD",
+        "Asia/Vladivostok",
+        title="Филиал",
+    )
+    main_profile = replace(PROFILE, source_id="main")
+    branch_profile = replace(PROFILE, source_id="branch")
+    main_device = replace(
+        DEVICE, name="Основные весы", port=1111, profile="main_profile"
+    )
+    branch_device = replace(
+        DEVICE, name="Весы филиала", port=2222, profile="branch_profile"
+    )
+    settings = Settings(
+        {"main": main_source, "branch": branch_source},
+        {"main_profile": main_profile, "branch_profile": branch_profile},
+        {"main": main_device, "branch": branch_device},
+    )
+    main_fake = FakeScale()
+    branch_fake = FakeScale()
+
+    def open_scale(scale, _password):
+        return nullcontext(branch_fake if scale.port == 2222 else main_fake)
+
+    monkeypatch.setattr(scale_module, "open_scale", open_scale)
+
+    def get_secret(_name):
+        return "TOP-SECRET"
+
+    plan = jobs.plan_scales(
+        settings,
+        ["main", "branch"],
+        get_secret,
+        diagnostics_directory=tmp_path,
+    )
+    main_plan, branch_plan = plan
+    assert not main_plan.ok
+    assert "Основная" in main_plan.error
+    assert "main.example" not in main_plan.error
+    assert "TOP-SECRET" not in main_plan.error
+    assert "MAIN_PASSWORD" not in main_plan.error
+    assert branch_plan.ok
+    assert [entry.product.plu for entry in branch_plan.entries] == [2]
+    assert branch_fake.writes == []
+    assert main_fake.writes == []
+
+    outcomes = []
+    messages = []
+    jobs.run_scales(
+        settings,
+        ["main", "branch"],
+        "sync",
+        get_secret,
+        messages.append,
+        outcomes.append,
+        diagnostics_directory=tmp_path,
+    )
+    main_outcome, branch_outcome = outcomes
+    assert [outcome.key for outcome in outcomes] == ["main", "branch"]
+    assert not main_outcome.ok
+    assert "Основная" in main_outcome.message
+    assert "main.example" not in main_outcome.message
+    assert main_fake.writes == [] and main_fake.events == []
+    assert branch_outcome.ok
+    assert "Подтверждено 1, записано 1" in branch_outcome.message
+    assert branch_fake.records[2].price_minor == 20000
+    assert sorted(opened) == ["branch", "branch", "main", "main"]

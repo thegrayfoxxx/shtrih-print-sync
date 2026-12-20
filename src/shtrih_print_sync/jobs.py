@@ -15,7 +15,7 @@ from filelock import FileLock
 from python_1c_odata import Infobase, ODataError
 
 from .catalog import CatalogResult
-from .config import Profile, Settings, Source
+from .config import DEFAULT_SOURCE_ID, Profile, Settings, Source
 from .diagnostics import Trace, step
 from .odata import product_key, read_catalog, read_rows
 from .scale import (
@@ -92,6 +92,36 @@ def open_source(source: Source, get_secret: SecretReader) -> Infobase:
     )
 
 
+def source_label(source: Source, source_id: str = DEFAULT_SOURCE_ID) -> str:
+    """Безопасное имя источника для сообщений: без адреса публикации и секретов."""
+    if source.title and (title := source.title.strip()):
+        return title
+    if source_id != DEFAULT_SOURCE_ID:
+        return source_id
+    return "1С"
+
+
+def source_diagnostic_label(source: Source, source_id: str) -> str:
+    return f"{source_id} ({source_label(source, source_id)})"
+
+
+def source_error_message(
+    source: Source, error: Exception, *, source_id: str = DEFAULT_SOURCE_ID
+) -> str:
+    return f"{source_label(source, source_id)}: {describe_error(error)}"
+
+
+def source_for_profile(
+    settings: Settings, profile: Profile, profile_key: str | None = None
+) -> tuple[str, Source]:
+    source_id = profile.source_id
+    source = settings.sources.get(source_id)
+    if source is None:
+        profile_note = f" профиля «{profile_key}»" if profile_key else ""
+        raise ValueError(f"Не найден источник «{source_id}»{profile_note}.")
+    return source_id, source
+
+
 def describe_error(error: Exception) -> str:
     if isinstance(error, ODataError):
         return f"1С вернула HTTP {error.status}. Проверьте доступ и настройки OData."
@@ -149,22 +179,59 @@ async def prepare_profiles(
     *,
     trace: Trace | None = None,
 ) -> dict[str, CatalogResult | str]:
-    catalogs: dict[str, CatalogResult | str] = {}
+    profiles = list(dict.fromkeys(keys))
     cutoff = datetime.now(UTC)
-    async with open_source(settings.source, get_secret) as infobase:
-        for key in dict.fromkeys(keys):
-            try:
-                with step(trace, "Чтение одного ассортимента"):
-                    catalogs[key] = await read_catalog(
-                        infobase,
-                        settings.profiles[key],
-                        trace=trace,
-                        timezone=settings.source.timezone,
-                        cutoff=cutoff,
-                    )
-            except SOURCE_ERRORS as error:
-                catalogs[key] = describe_error(error)
-    return catalogs
+    grouped: dict[str, list[str]] = {}
+    for key in profiles:
+        source_id = settings.profiles[key].source_id
+        grouped.setdefault(source_id, []).append(key)
+
+    catalogs: dict[str, CatalogResult | str] = {}
+    for source_id, profile_keys in grouped.items():
+        source = settings.sources.get(source_id)
+        if source is None:
+            message = f"Не найден источник «{source_id}»."
+            if trace is not None:
+                trace.note(f"Подготовка ассортимента: {message}", level="ERROR")
+            for key in profile_keys:
+                catalogs[key] = message
+            continue
+        diagnostic = source_diagnostic_label(source, source_id)
+        try:
+            async with open_source(source, get_secret) as infobase:
+                for key in profile_keys:
+                    try:
+                        with step(
+                            trace,
+                            f"Чтение ассортимента «{key}» (источник {diagnostic})",
+                        ):
+                            catalogs[key] = await read_catalog(
+                                infobase,
+                                settings.profiles[key],
+                                trace=trace,
+                                timezone=source.timezone,
+                                cutoff=cutoff,
+                            )
+                    except SOURCE_ERRORS as error:
+                        catalogs[key] = source_error_message(
+                            source, error, source_id=source_id
+                        )
+                        if trace is not None:
+                            trace.note(
+                                f"Профиль «{key}» (источник {diagnostic}): "
+                                f"{describe_error(error)}.",
+                                level="ERROR",
+                            )
+        except SOURCE_ERRORS as error:
+            message = source_error_message(source, error, source_id=source_id)
+            if trace is not None:
+                trace.note(
+                    f"Сеанс источника {diagnostic}: {describe_error(error)}.",
+                    level="ERROR",
+                )
+            for key in profile_keys:
+                catalogs.setdefault(key, message)
+    return {key: catalogs[key] for key in profiles}
 
 
 async def prepare_upload(

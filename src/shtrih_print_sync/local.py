@@ -15,11 +15,12 @@ from pathlib import Path
 from filelock import FileLock, Timeout
 from keyring.backends.Windows import WinVaultKeyring
 
-from .config import parse_settings, section, write_json
+from .config import normalize_sources, parse_settings, section, write_json
 from .jobs import HistoryAction, Outcome
 
 VAULT_SERVICE = "shtrih-print-sync"
 ADMIN_LOCK_TIMEOUT = 1.0
+SETTINGS_LOCK_TIMEOUT = ADMIN_LOCK_TIMEOUT
 RECOVERY_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 RECOVERY_LENGTH = 28
 RECOVERY_GROUP = 4
@@ -57,9 +58,13 @@ def recovery_hash(code: str, salt: bytes) -> str:
 
 
 def credential_refs(data: Mapping[str, object]) -> set[str]:
-    source = section(data.get("source"), "source")
-    scales = section(data.get("scales"), "scales")
-    refs = [source.get("username_env"), source.get("password_env")]
+    normalized = normalize_sources(data)
+    sources = section(normalized.get("sources"), "sources")
+    scales = section(normalized.get("scales", {}), "scales")
+    refs: list[object] = []
+    for key, value in sources.items():
+        source = section(value, f"sources.{key}")
+        refs.extend((source.get("username_env"), source.get("password_env")))
     refs.extend(
         section(scale, key).get("password_env") for key, scale in scales.items()
     )
@@ -93,33 +98,46 @@ class LocalSettings:
             )
         return value
 
+    def _settings_lock(self) -> FileLock:
+        return FileLock(
+            self.path.with_name("settings.lock"), timeout=SETTINGS_LOCK_TIMEOUT
+        )
+
     def save(self, data: Mapping[str, object], pending: Mapping[str, str]) -> None:
         parse_settings(data)
         required = credential_refs(data)
-        previous = credential_refs(self.read())
-        if previous.intersection(pending):
-            raise ValueError("Для новых учётных данных требуется новый идентификатор.")
-        for key in required - pending.keys():
-            self.get_secret(key)
-        created: list[str] = []
         try:
-            for key in required.intersection(pending):
-                try:
-                    self.vault.set_password(
-                        f"{VAULT_SERVICE}:{key}", "local", pending[key]
-                    )
-                except Exception:
+            with self._settings_lock():
+                previous = credential_refs(self.read())
+                if previous.intersection(pending):
                     raise ValueError(
-                        "Не удалось сохранить учётные данные Windows."
-                    ) from None
-                created.append(key)
-            write_json(self.path, data)
-        except (OSError, ValueError):
-            for key in created:
-                self.remove_secret(key)
-            raise
-        for key in previous - required:
-            self.remove_secret(key)
+                        "Для новых учётных данных требуется новый идентификатор."
+                    )
+                for key in required - pending.keys():
+                    self.get_secret(key)
+                created: list[str] = []
+                try:
+                    for key in required.intersection(pending):
+                        try:
+                            self.vault.set_password(
+                                f"{VAULT_SERVICE}:{key}", "local", pending[key]
+                            )
+                        except Exception:
+                            raise ValueError(
+                                "Не удалось сохранить учётные данные Windows."
+                            ) from None
+                        created.append(key)
+                    write_json(self.path, data)
+                except (OSError, ValueError):
+                    for key in created:
+                        self.remove_secret(key)
+                    raise
+                for key in previous - required:
+                    self.remove_secret(key)
+        except Timeout:
+            raise ValueError(
+                "Не удалось сохранить настройки: настройки заняты другим процессом."
+            ) from None
 
     def remove_secret(self, key: str) -> None:
         try:

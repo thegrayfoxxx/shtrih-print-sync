@@ -3,15 +3,27 @@ from contextlib import closing
 from pathlib import Path
 
 import pytest
+from filelock import FileLock
 
-from shtrih_print_sync.config import ScaleGroup, load_settings
+from shtrih_print_sync.config import (
+    DEFAULT_SOURCE_ID,
+    ScaleGroup,
+    load_settings,
+    normalize_sources,
+)
 from shtrih_print_sync.diagnostic_settings import (
     LogSettings,
     load_log_settings,
     save_log_settings,
 )
 from shtrih_print_sync.jobs import Outcome
-from shtrih_print_sync.local import History, HistoryStatus, LocalSettings
+from shtrih_print_sync.local import (
+    History,
+    HistoryStatus,
+    LocalSettings,
+    credential_refs,
+    write_json,
+)
 
 
 def test_log_settings_are_persistent_and_default_if_damaged(tmp_path: Path) -> None:
@@ -117,6 +129,185 @@ def test_credential_rotation_keeps_previous_config_on_failure(
     assert storage.read() == replacement
     assert storage.get_secret("new") == "new secret"
     assert "old secret" not in vault.values.values()
+
+
+def test_credential_refs_support_legacy_canonical_and_empty_formats() -> None:
+    scale = {"password_env": "scale_password"}
+    assert credential_refs(
+        {
+            "source": {
+                "username_env": "legacy_user",
+                "password_env": "legacy_password",
+            },
+            "profiles": {},
+            "scales": {"counter": scale},
+        }
+    ) == {"legacy_user", "legacy_password", "scale_password"}
+    assert credential_refs(
+        {
+            "sources": {
+                "north": {
+                    "username_env": "north_user",
+                    "password_env": "north_password",
+                },
+                "south": {
+                    "username_env": "south_user",
+                    "password_env": "south_password",
+                },
+            },
+            "profiles": {},
+            "scales": {"counter": scale},
+        }
+    ) == {
+        "north_user",
+        "north_password",
+        "south_user",
+        "south_password",
+        "scale_password",
+    }
+    assert credential_refs({"source": {}, "profiles": {}, "scales": {}}) == set()
+
+
+def test_local_read_does_not_rewrite_legacy_or_create_empty_files(
+    tmp_path: Path,
+) -> None:
+    storage = LocalSettings(tmp_path / "fresh")
+    assert storage.read() == {"source": {}, "profiles": {}, "scales": {}}
+    assert not storage.path.exists()
+
+    legacy = {
+        "source": {
+            "url": "https://example.com/a/sbm/demo",
+            "username_env": "user",
+            "password_env": "password",
+        },
+        "profiles": {},
+        "scales": {},
+    }
+    write_json(storage.path, legacy)
+    before = storage.path.read_text(encoding="utf-8")
+    assert storage.read() == legacy
+    assert normalize_sources(storage.read()) == {
+        "sources": {
+            DEFAULT_SOURCE_ID: {
+                "url": "https://example.com/a/sbm/demo",
+                "username_env": "user",
+                "password_env": "password",
+            }
+        },
+        "profiles": {},
+        "scales": {},
+    }
+    assert storage.path.read_text(encoding="utf-8") == before
+
+
+def test_local_canonical_multi_source_save_keeps_refs_without_churn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    vault = Vault()
+    monkeypatch.setattr("shtrih_print_sync.local.WinVaultKeyring", lambda: vault)
+    storage = LocalSettings(tmp_path)
+
+    def source(name: str) -> dict[str, object]:
+        return {
+            "url": f"https://example.com/{name}",
+            "username_env": f"{name}_user",
+            "password_env": f"{name}_password",
+        }
+
+    profile = {
+        "entity": "Catalog_Goods",
+        "filter": "IsWeighted eq true",
+        "plu": "PLU",
+        "code": "Code",
+        "name": "Description",
+        "price": "Price",
+    }
+    legacy = {
+        "source": source("main"),
+        "profiles": {"retail": profile},
+        "scales": {},
+    }
+    storage.save(
+        legacy,
+        {
+            "main_user": "user",
+            "main_password": "password",
+        },
+    )
+    canonical = {
+        "sources": {"main": source("main")},
+        "profiles": {"retail": {**profile, "source": "main"}},
+        "scales": {},
+    }
+    storage.save(canonical, {})
+    assert storage.read() == canonical
+    assert vault.values == {
+        "shtrih-print-sync:main_user": "user",
+        "shtrih-print-sync:main_password": "password",
+    }
+
+
+def test_save_reports_busy_settings_lock_without_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    vault = Vault()
+    monkeypatch.setattr("shtrih_print_sync.local.WinVaultKeyring", lambda: vault)
+    storage = LocalSettings(tmp_path)
+    initial = {
+        "source": {
+            "url": "https://example.com/a/sbm/demo",
+            "username_env": "user",
+            "password_env": "old",
+        },
+        "profiles": {},
+        "scales": {},
+    }
+    replacement = {
+        **initial,
+        "source": {**initial["source"], "password_env": "new"},
+    }
+    storage.save(initial, {"user": "user", "old": "old secret"})
+    before = storage.path.read_text(encoding="utf-8")
+    pending = {"new": "new secret"}
+
+    with FileLock(tmp_path / "settings.lock", timeout=0):
+        with pytest.raises(ValueError, match="настройки заняты другим процессом"):
+            storage.save(replacement, pending)
+
+    assert storage.path.read_text(encoding="utf-8") == before
+    assert storage.read() == initial
+    assert pending == {"new": "new secret"}
+    assert vault.values == {
+        "shtrih-print-sync:user": "user",
+        "shtrih-print-sync:old": "old secret",
+    }
+
+
+def test_save_does_not_overwrite_malformed_settings_or_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    vault = Vault()
+    monkeypatch.setattr("shtrih_print_sync.local.WinVaultKeyring", lambda: vault)
+    storage = LocalSettings(tmp_path)
+    storage.path.write_text("{broken", encoding="utf-8")
+    data = {
+        "source": {
+            "url": "https://example.com/a/sbm/demo",
+            "username_env": "user",
+            "password_env": "password",
+        },
+        "profiles": {},
+        "scales": {},
+    }
+    pending = {"user": "user", "password": "secret"}
+
+    with pytest.raises(ValueError):
+        storage.save(data, pending)
+
+    assert storage.path.read_text(encoding="utf-8") == "{broken"
+    assert pending == {"user": "user", "password": "secret"}
+    assert vault.values == {}
 
 
 @pytest.mark.parametrize("option", ["batch_upload", "fast_load", "lookup_new_plu_only"])

@@ -49,7 +49,7 @@ from PySide6.QtWidgets import (
 
 from .admin import SettingsPage
 from .catalog import CatalogResult
-from .config import Scale, Settings, parse_settings
+from .config import Scale, Settings, normalize_sources, parse_settings
 from .diagnostics import Trace
 from .help_page import HelpPage
 from .icons import app_icon, glyph_icon, icon_button
@@ -419,15 +419,18 @@ class ExchangePage(QWidget):
     def _setup_section(self) -> str | None:
         try:
             data = self.storage.read()
+            normalized = normalize_sources(data)
         except (OSError, ValueError):
             return "source"
-        source = data.get("source")
-        profiles = data.get("profiles")
-        scales = data.get("scales")
-        if not isinstance(source, dict) or not source:
+        sources = normalized.get("sources")
+        if not isinstance(sources, dict) or not any(
+            isinstance(entry, dict) and entry for entry in sources.values()
+        ):
             return "source"
+        profiles = normalized.get("profiles")
         if not isinstance(profiles, dict) or not profiles:
             return "profiles"
+        scales = normalized.get("scales")
         if not isinstance(scales, dict) or not scales:
             return "scales"
         for entry in scales.values():

@@ -225,7 +225,9 @@ def test_stop_after_current_scale_on_udp_emulator(tmp_path: Path, batch: bool) -
         current, name="Следующие", password_env="pending", profile="pending"
     )
     source = Source("http://127.0.0.1", "base", "USER", "PASSWORD")
-    settings = Settings(source, {}, {"current": current, "pending": pending})
+    settings = Settings(
+        {"default": source}, {}, {"current": current, "pending": pending}
+    )
     first = 300 if batch else 310
     written = [
         Product(plu, 20000 + plu, f"Товар {plu}", 12345)

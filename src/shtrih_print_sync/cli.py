@@ -17,6 +17,8 @@ from .jobs import (
     plan_scales,
     preview_catalog,
     run_scales,
+    source_error_message,
+    source_for_profile,
 )
 
 
@@ -43,17 +45,48 @@ def select_scales(settings: Settings, target: str | None) -> list[str]:
     return [target]
 
 
+def select_source(
+    settings: Settings, source_id: str | None = None
+) -> tuple[str, Source]:
+    sources = settings.sources
+    if not sources:
+        raise ValueError("В настройках нет источников 1С.")
+    if source_id is None:
+        if len(sources) == 1:
+            return next(iter(sources.items()))
+        raise ValueError(
+            "В настройках несколько источников 1С. Укажите --source: "
+            + ", ".join(sources)
+        )
+    if source_id not in sources:
+        raise ValueError(
+            f"Источник «{source_id}» не найден. Доступные: " + ", ".join(sources)
+        )
+    return source_id, sources[source_id]
+
+
 def run(args: argparse.Namespace) -> int:
     settings = load_settings(args.config)
     if args.command == "metadata":
-        asyncio.run(show_metadata(settings.source, args.target))
+        source_id, source = select_source(settings, args.source_id)
+        try:
+            asyncio.run(show_metadata(source, args.target))
+        except SOURCE_ERRORS as error:
+            raise ValueError(
+                source_error_message(source, error, source_id=source_id)
+            ) from None
         return 0
     if args.command == "preview":
         profile = settings.profiles.get(args.target)
         if profile is None:
             raise ValueError(f"Профиль «{args.target}» не найден.")
-
-        catalog = asyncio.run(preview_catalog(settings.source, profile, secret))
+        source_id, source = source_for_profile(settings, profile, args.target)
+        try:
+            catalog = asyncio.run(preview_catalog(source, profile, secret))
+        except SOURCE_ERRORS as error:
+            raise ValueError(
+                source_error_message(source, error, source_id=source_id)
+            ) from None
         print("ПЛУ\tКод\tЦена за кг\tНазвание")
         for item in catalog.products:
             rubles, kopecks = divmod(item.price_kopecks, 100)
@@ -100,6 +133,9 @@ def main() -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     metadata = commands.add_parser(
         "metadata", help="Показать опубликованные ресурсы 1С"
+    )
+    metadata.add_argument(
+        "--source", dest="source_id", help="Идентификатор источника 1С"
     )
     metadata.add_argument("target", nargs="?", help="Имя набора")
     preview = commands.add_parser(
