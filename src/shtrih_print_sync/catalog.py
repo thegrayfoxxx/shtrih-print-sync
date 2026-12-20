@@ -5,6 +5,7 @@ from decimal import Decimal, InvalidOperation
 
 LABEL_LINE_LENGTH = 28
 LABEL_NAME_LENGTH = 2 * LABEL_LINE_LENGTH
+MAX_SHELF_LIFE_DAYS = 9999
 
 
 @dataclass(frozen=True)
@@ -13,12 +14,18 @@ class Product:
     code: int
     name: str
     price_kopecks: int
+    shelf_life_days: int | None = None
+    description: str | None = None
 
 
 @dataclass(frozen=True)
 class CatalogResult:
     products: list[Product]
     skipped: list[str]
+
+    @property
+    def zero_price_count(self) -> int:
+        return sum(product.price_kopecks == 0 for product in self.products)
 
     def skip_summary(self) -> str:
         if not self.skipped:
@@ -38,14 +45,20 @@ def bounded_integer(
     return value
 
 
-def price_to_kopecks(value: object) -> int:
+def price_to_kopecks(value: object, *, allow_zero: bool = False) -> int:
+    if allow_zero and (value is None or isinstance(value, str) and not value.strip()):
+        return 0
     if type(value) not in (str, int, float, Decimal):
         raise ValueError("Не указана цена за кг.")
     try:
         price = Decimal(str(value))
     except InvalidOperation:
         raise ValueError("Некорректная цена за кг.") from None
-    if not price.is_finite() or not 0 < price <= Decimal("9999.99"):
+    if (
+        not price.is_finite()
+        or not 0 <= price <= Decimal("9999.99")
+        or (price == 0 and not allow_zero)
+    ):
         raise ValueError("Цена за кг вне допустимого диапазона.")
     rounded = price.quantize(Decimal("0.01"))
     if price != rounded:
@@ -81,6 +94,13 @@ def validate_catalog(products: list[Product]) -> list[Product]:
     seen_codes: set[int] = set()
     for product in products:
         label_lines(product)
+        if product.shelf_life_days is not None:
+            bounded_integer(
+                product.shelf_life_days,
+                f"ПЛУ {product.plu}: срок годности в днях",
+                MAX_SHELF_LIFE_DAYS,
+                minimum=0,
+            )
         if product.plu in seen_plu:
             raise ValueError(f"Повторяется ПЛУ {product.plu}.")
         if product.code in seen_codes:

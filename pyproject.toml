@@ -13,7 +13,7 @@ dependencies = [
     "keyring>=25,<26",
     "pyside6-essentials>=6.10,<7",
     "python-1c-odata>=0.6.0,<0.7",
-    "shtrih-print-sdk>=1.0.0,<2",
+    "shtrih-print-sdk>=1.1.0,<2",
     "truststore>=0.10,<1",
     "tzdata>=2026.6",
 ]

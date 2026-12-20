@@ -9,6 +9,7 @@ from python_1c_odata import Infobase
 
 from .catalog import (
     LABEL_NAME_LENGTH,
+    MAX_SHELF_LIFE_DAYS,
     CatalogResult,
     Product,
     bounded_integer,
@@ -29,6 +30,9 @@ UNF_PLU = "InformationRegister_КодыТоваровPLUНаОборудован
 UNIT_CATALOG = "Catalog_КлассификаторЕдиницИзмерения"
 SCALE_RULE_TYPE = "ВесыСПечатьюЭтикеток"
 EMPTY_GUID = str(UUID(int=0))
+UNF_SHELF_LIFE = "СрокГодности"
+UNF_SHELF_LIFE_UNIT = "ЕдиницаИзмеренияСрокаГодности"
+UNF_DESCRIPTION = "Комментарий"
 
 
 async def read_rows(
@@ -36,6 +40,8 @@ async def read_rows(
     entity: str,
     fields: Sequence[str],
     odata_filter: str | None,
+    *,
+    optional_fields: Sequence[tuple[str, ...]] = (),
 ) -> list[Row]:
     try:
         metadata = await infobase.entity_type_for_set(entity)
@@ -53,7 +59,11 @@ async def read_rows(
     raw_count = await infobase.get(f"{entity}/$count", odata_filter=odata_filter)
     if type(raw_count) is not int or raw_count < 0:
         raise ValueError(f"{entity}: 1С не вернула количество записей.")
-    selected = tuple(dict.fromkeys((*metadata.keys, *fields)))
+    extra_fields: list[str] = []
+    for group in optional_fields:
+        if available.issuperset(group):
+            extra_fields.extend(group)
+    selected = tuple(dict.fromkeys((*metadata.keys, *fields, *extra_fields)))
     rows: list[Row] = []
     seen: set[tuple[object, ...]] = set()
     while len(rows) < raw_count:
@@ -101,13 +111,19 @@ async def read_matching_rows(
     fields: Sequence[str],
     odata_filter: str | None,
     matches: Sequence[str],
+    *,
+    optional_fields: Sequence[tuple[str, ...]] = (),
 ) -> list[Row]:
     rows: list[Row] = []
     for batch in batched(matches, 15):
         condition = " or ".join(batch)
         if odata_filter:
             condition = f"({odata_filter}) and ({condition})"
-        rows.extend(await read_rows(infobase, entity, fields, condition))
+        rows.extend(
+            await read_rows(
+                infobase, entity, fields, condition, optional_fields=optional_fields
+            )
+        )
     return rows
 
 
@@ -330,8 +346,19 @@ async def read_catalog_products(infobase: Infobase, profile: Profile) -> list[Ro
         )
         if field
     ]
+    optional_fields = (
+        ((UNF_SHELF_LIFE, UNF_SHELF_LIFE_UNIT), (UNF_DESCRIPTION,))
+        if profile.entity == UNF_CATALOG
+        else ()
+    )
     if profile.selected_products is None:
-        return await read_rows(infobase, profile.entity, product_fields, profile.filter)
+        return await read_rows(
+            infobase,
+            profile.entity,
+            product_fields,
+            profile.filter,
+            optional_fields=optional_fields,
+        )
     else:
         selection = set(profile.selected_products)
         rows = await read_matching_rows(
@@ -340,6 +367,7 @@ async def read_catalog_products(infobase: Infobase, profile: Profile) -> list[Ro
             [*product_fields, "Ref_Key"],
             profile.filter,
             [f"Ref_Key eq guid'{key}'" for key in profile.selected_products],
+            optional_fields=optional_fields,
         )
         found = {str(UUID(product_key(row["Ref_Key"]))) for row in rows}
         if found - selection:
@@ -427,6 +455,25 @@ async def read_catalog(
     return result
 
 
+def unf_shelf_life_days(row: Row) -> int | None:
+    if UNF_SHELF_LIFE not in row or UNF_SHELF_LIFE_UNIT not in row:
+        return None
+    amount = bounded_integer(
+        row[UNF_SHELF_LIFE], "Срок годности", MAX_SHELF_LIFE_DAYS, minimum=0
+    )
+    if amount == 0:
+        return 0
+    unit = row[UNF_SHELF_LIFE_UNIT]
+    match unit:
+        case "День" | "Сутки":
+            days = amount
+        case "Месяц":
+            days = amount * 30
+        case _:
+            raise ValueError(f"Не поддерживается единица срока годности: {unit!r}.")
+    return bounded_integer(days, "Срок годности в днях", MAX_SHELF_LIFE_DAYS)
+
+
 def validate_products(
     profile: Profile,
     entries: list[tuple[str, Row]],
@@ -449,7 +496,10 @@ def validate_products(
                     raise ValueError("Не найден SKU без характеристики и партии.")
                 plu, code = codes[key]
             if profile.prices:
-                if key in wrong_units or key not in prices or prices[key] is None:
+                price = prices.get(key)
+                if key in wrong_units or (
+                    price is None and not profile.upload_zero_price
+                ):
                     reason = (
                         "цена указана не за килограмм"
                         if key in wrong_units
@@ -459,13 +509,30 @@ def validate_products(
                         skipped.append(f"ПЛУ {plu} «{name.strip()}»: {reason}")
                         continue
                     raise ValueError(f"{reason.capitalize()}.")
-                price = prices[key]
             else:
                 price = row[profile.price] if profile.price else None
             label_name = name.strip()
             if profile.shorten_names and len(label_name) > LABEL_NAME_LENGTH:
                 label_name = label_name[: LABEL_NAME_LENGTH - 3].rstrip() + "..."
-            products.append(Product(plu, code, label_name, price_to_kopecks(price)))
+            shelf_life = None
+            description = None
+            if profile.entity == UNF_CATALOG:
+                shelf_life = unf_shelf_life_days(row)
+                if UNF_DESCRIPTION in row:
+                    value = row[UNF_DESCRIPTION]
+                    if value is not None and not isinstance(value, str):
+                        raise ValueError("Описание товара должно быть текстом.")
+                    description = value if value is not None else ""
+            products.append(
+                Product(
+                    plu,
+                    code,
+                    label_name,
+                    price_to_kopecks(price, allow_zero=profile.upload_zero_price),
+                    shelf_life,
+                    description,
+                )
+            )
         except ValueError as error:
             label = (
                 f"«{name.strip()}»"

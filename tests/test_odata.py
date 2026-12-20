@@ -171,11 +171,22 @@ def test_unf_rule_loads_assigned_plu_sku_and_latest_price(monkeypatch, price_iss
     if include_other:
         prices.append(dict(older, Номенклатура_Key=other_product))
 
-    async def read_rows(infobase, entity, fields, condition):
+    async def read_rows(infobase, entity, fields, condition, *, optional_fields=()):
         match entity:
             case odata.UNF_CATALOG:
+                assert (
+                    odata.UNF_SHELF_LIFE,
+                    odata.UNF_SHELF_LIFE_UNIT,
+                ) in optional_fields
+                assert (odata.UNF_DESCRIPTION,) in optional_fields
                 return [
-                    {"Ref_Key": product, "Description": name},
+                    {
+                        "Ref_Key": product,
+                        "Description": name,
+                        odata.UNF_SHELF_LIFE: "2",
+                        odata.UNF_SHELF_LIFE_UNIT: "Месяц",
+                        odata.UNF_DESCRIPTION: "Текст для этикетки",
+                    },
                     {"Ref_Key": other_product, "Description": "Груши"},
                 ]
             case odata.UNF_RULES:
@@ -255,7 +266,16 @@ def test_unf_rule_loads_assigned_plu_sku_and_latest_price(monkeypatch, price_iss
     else:
         label = "Я" * 53 + "..." if price_issue == "long_name" else name
         result = asyncio.run(read_catalog(infobase, profile))
-        assert result.products == [odata.Product(7, 501, label, 11000)]
+        assert result.products == [
+            odata.Product(
+                7,
+                501,
+                label,
+                11000,
+                shelf_life_days=60,
+                description="Текст для этикетки",
+            )
+        ]
         assert result.skipped == ["«Груши»: нет назначения ПЛУ в правиле УНФ."]
 
 
@@ -264,7 +284,7 @@ def test_sku_mode_uses_only_profile_assortment(monkeypatch, base_sku_count):
     product = str(UUID(int=1))
     condition = "Весовой eq true and Description eq 'Яблоки'"
 
-    async def read_rows(infobase, entity, fields, odata_filter):
+    async def read_rows(infobase, entity, fields, odata_filter, *, optional_fields=()):
         if entity == odata.UNF_CATALOG:
             assert odata_filter == condition
             return [{"Ref_Key": product, "Description": "Яблоки", "Price": "30"}]
@@ -306,7 +326,7 @@ def test_saved_product_selection_is_applied_before_validation(monkeypatch, found
     key = str(UUID(int=1))
     condition = "IsWeighted eq true"
 
-    async def read_rows(infobase, entity, fields, odata_filter):
+    async def read_rows(infobase, entity, fields, odata_filter, *, optional_fields=()):
         assert entity == "Catalog_Goods"
         assert odata_filter == f"({condition}) and (Ref_Key eq guid'{key}')"
         assert "Ref_Key" in fields
@@ -356,7 +376,7 @@ def read_latest_price(
         for period, price in periods
     ]
 
-    async def read_rows(infobase, entity, fields, odata_filter):
+    async def read_rows(infobase, entity, fields, odata_filter, *, optional_fields=()):
         return rows
 
     monkeypatch.setattr(odata, "read_rows", read_rows)
@@ -572,3 +592,109 @@ def test_prepare_profiles_uses_one_cutoff_for_all_profiles(monkeypatch) -> None:
     assert {timezone for timezone, _ in seen} == {"Europe/Moscow"}
     assert len({cutoff for _, cutoff in seen}) == 1
     assert FakeDateTime.calls == 1
+
+
+ABSENT_PRICE = object()
+
+
+def profile_for_price(source, *, upload_zero_price, skip_missing=False):
+    table = {
+        "entity": "Catalog_Goods",
+        "filter": "IsWeighted eq true",
+        "plu": "PLU",
+        "code": "Code",
+        "name": "Description",
+    }
+    if source == "inline":
+        table["price"] = "Price"
+    else:
+        prices = {
+            "entity": "InformationRegister_Цены",
+            "product_key": "Номенклатура_Key",
+            "value": "Цена",
+            "filter": "ВидЦен_Key eq guid'00000000-0000-0000-0000-000000000003'",
+        }
+        if skip_missing:
+            prices["missing_kg_price"] = "skip"
+        table.update(product_key="Ref_Key", prices=prices)
+    if upload_zero_price is not False:
+        table["upload_zero_price"] = upload_zero_price
+    return load_profile(table)
+
+
+def validate_price(profile, *, inline_price=ABSENT_PRICE, external_price=ABSENT_PRICE):
+    row = {"PLU": 5, "Code": 12, "Description": "Яблоки"}
+    if inline_price is not ABSENT_PRICE:
+        row["Price"] = inline_price
+    prices = {} if external_price is ABSENT_PRICE else {"product": external_price}
+    return odata.validate_products(profile, [("product", row)], {}, prices, set())
+
+
+def test_upload_zero_price_is_an_opt_in_profile_boolean() -> None:
+    assert (
+        profile_for_price("inline", upload_zero_price=False).upload_zero_price is False
+    )
+    assert profile_for_price("inline", upload_zero_price=True).upload_zero_price is True
+    with pytest.raises(ValueError, match="upload_zero_price.*true или false"):
+        profile_for_price("inline", upload_zero_price="true")
+
+
+@pytest.mark.parametrize(
+    ("source", "upload_zero_price", "price_value", "skip_missing", "expected"),
+    [
+        ("inline", True, 0, False, 0),
+        ("inline", True, None, False, 0),
+        ("inline", True, "", False, 0),
+        ("inline", False, 0, False, "вне допустимого диапазона"),
+        ("inline", False, None, False, "Не указана цена"),
+        ("inline", True, "abc", False, "Некорректная цена"),
+        ("external", True, 0, False, 0),
+        ("external", True, ABSENT_PRICE, False, 0),
+        ("external", True, None, False, 0),
+        ("external", True, "", False, 0),
+        ("external", True, ABSENT_PRICE, True, 0),
+        ("external", False, ABSENT_PRICE, False, "Не найдена цена"),
+        ("external", False, 0, False, "вне допустимого диапазона"),
+        ("external", True, "-1", False, "вне допустимого диапазона"),
+    ],
+)
+def test_upload_zero_price_price_matrix(
+    source, upload_zero_price, price_value, skip_missing, expected
+) -> None:
+    profile = profile_for_price(
+        source, upload_zero_price=upload_zero_price, skip_missing=skip_missing
+    )
+    inline_price = price_value if source == "inline" else ABSENT_PRICE
+    external_price = price_value if source == "external" else ABSENT_PRICE
+    if expected == 0:
+        result = validate_price(
+            profile, inline_price=inline_price, external_price=external_price
+        )
+        assert result.products == [odata.Product(5, 12, "Яблоки", 0)]
+        assert result.skipped == []
+    else:
+        with pytest.raises(ValueError, match=expected):
+            validate_price(
+                profile, inline_price=inline_price, external_price=external_price
+            )
+
+
+def test_upload_zero_price_keeps_wrong_unit_as_error_or_skip() -> None:
+    row = {"PLU": 5, "Code": 12, "Description": "Яблоки"}
+    profile = profile_for_price("external", upload_zero_price=True)
+    with pytest.raises(ValueError, match="не за килограмм"):
+        odata.validate_products(
+            profile, [("product", row)], {}, {"product": 150}, {"product"}
+        )
+    skip_profile = profile_for_price(
+        "external", upload_zero_price=True, skip_missing=True
+    )
+    result = odata.validate_products(
+        skip_profile,
+        [("product", row), ("other", {"PLU": 6, "Code": 13, "Description": "Груши"})],
+        {},
+        {"product": 150, "other": "80.00"},
+        {"product"},
+    )
+    assert result.products == [odata.Product(6, 13, "Груши", 8000)]
+    assert result.skipped == ["ПЛУ 5 «Яблоки»: цена указана не за килограмм"]

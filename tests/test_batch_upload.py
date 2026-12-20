@@ -2,6 +2,7 @@ from collections import Counter
 from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from shtrih_print_sdk import (
@@ -9,6 +10,9 @@ from shtrih_print_sdk import (
     CatalogEntryStatus,
     DeviceError,
     ExtendedPlu,
+    MessageLine,
+    MessageLineResult,
+    MessageUploadResult,
     ResponseTimeoutError,
 )
 
@@ -30,6 +34,29 @@ PROFILE = Profile(
     product_key=None,
     prices=None,
 )
+
+
+def test_partial_message_block_reports_acknowledged_line_count():
+    client = Mock()
+    lines = [
+        MessageLine(message_number=1, line_number=number, text="Текст")
+        for number in range(1, 4)
+    ]
+    client.upload_messages.return_value = MessageUploadResult(
+        (
+            MessageLineResult(1, 1, CatalogEntryStatus.ACKNOWLEDGED),
+            MessageLineResult(1, 2, CatalogEntryStatus.REJECTED),
+            MessageLineResult(1, 3, CatalogEntryStatus.SKIPPED),
+        )
+    )
+    with pytest.raises(
+        scale_module.ScaleError,
+        match=r"не подтверждена строка описания 2.*подтверждено: 1 из 3",
+    ):
+        scale_module.write_descriptions(
+            client, lines, batch=True, verify=False, trace=None
+        )
+    client.upload_messages.assert_called_once_with(lines, verify=False)
 
 
 class FakeScale:
@@ -92,6 +119,7 @@ class FakeScale:
 
 def test_write_plan_lists_conflicts_and_changes_without_writing(tmp_path, monkeypatch):
     products = [Product(plu, 100 + plu, f"Товар {plu}", 12900) for plu in range(1, 7)]
+    products[1] = replace(products[1], price_kopecks=0)
     fake = FakeScale(
         [
             ExtendedPlu(number=2, item_code=102, name="Товар 2", price_minor=11900),
@@ -131,7 +159,9 @@ def test_write_plan_lists_conflicts_and_changes_without_writing(tmp_path, monkey
     assert "уже используется в ПЛУ 7" in result.entries[4].reason
     assert "превышает вместимость" in result.entries[5].reason
     assert result.skipped == ("Без цены",)
-    assert "119,00 → 129,00 ₽/кг" in jobs.format_write_plan(result)
+    plan = jobs.format_write_plan(result)
+    assert "119,00 → 0,00 ₽/кг" in plan
+    assert "обычная этикетка не печатается" in plan
     assert fake.records == saved and fake.events == []
 
 

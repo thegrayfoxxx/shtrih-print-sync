@@ -80,6 +80,7 @@ PROFILE_SCHEMA: Schema = {
     "name": (_string, "строкой"),
     "long_names": (_string, "строкой"),
     "price": (_string, "строкой"),
+    "upload_zero_price": (_boolean, "true или false"),
     "product_key": (_string, "строкой"),
     "code_source": (_string, "строкой"),
     "exchange_rule": (_string, "строкой"),
@@ -105,7 +106,11 @@ SCALE_SCHEMA: Schema = {
     "enabled": (_boolean, "true или false"),
     "batch_upload": (_boolean, "true или false"),
     "fast_load": (_boolean, "true или false"),
+    "upload_descriptions": (_boolean, "true или false"),
     "lookup_new_plu_only": (_boolean, "true или false"),
+    "verify_item_code": (_boolean, "true или false"),
+    "verify_plu": (_boolean, "true или false"),
+    "verify_messages": (_boolean, "true или false"),
     "udp_read_retries": (_integer, "целым числом"),
 }
 SCALE_GROUP_SCHEMA: Schema = {

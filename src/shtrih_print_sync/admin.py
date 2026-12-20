@@ -70,6 +70,8 @@ from .jobs import (
 from .local import LocalSettings
 from .profile_discovery import PublishedSchema, discover_schema
 from .profile_wizard import (
+    ZERO_PRICE_HELP,
+    ZERO_PRICE_LABEL,
     CatalogPreview,
     DraftProfile,
     ProfileWizard,
@@ -455,6 +457,12 @@ class SettingsPage(QWidget):
             self._profile_edits[key] = edit_field
         for field in (self._profile_id, *self._profile_edits.values()):
             field.textChanged.connect(lambda _text: self._mark_form_edited("profile"))
+        self._profile_zero_price = QCheckBox(ZERO_PRICE_LABEL)
+        self._profile_zero_price.setToolTip(ZERO_PRICE_HELP)
+        self._profile_zero_price.toggled.connect(
+            lambda _checked: self._mark_form_edited("profile")
+        )
+        form.addRow(self._profile_zero_price)
         form.addRow(
             self._form_buttons(
                 "Сохранить ассортимент", self._save_profile, self._cancel_profile
@@ -604,8 +612,8 @@ class SettingsPage(QWidget):
         advanced.hide()
         self._scale_batch = QCheckBox("Записывать товары блоками")
         self._scale_batch.setToolTip(
-            "Записывать изменённые товары группами до шести и сверять "
-            "каждую запись после отправки."
+            "Записывать изменённые товары группами до шести, строки описаний "
+            "группами до восьми."
         )
         self._scale_batch.toggled.connect(
             lambda _checked: self._mark_form_edited("scale")
@@ -620,6 +628,34 @@ class SettingsPage(QWidget):
             lambda _checked: self._mark_form_edited("scale")
         )
         advanced_form.addRow(self._scale_fast_load)
+        self._scale_upload_descriptions = QCheckBox("Выгружать описания товаров")
+        self._scale_upload_descriptions.setToolTip(
+            "Требуется раскладка с сообщениями. Приложение использует номер ПЛУ "
+            "как номер сообщения. Эти номера должны быть зарезервированы под "
+            "описания и не использоваться другими товарами."
+        )
+        self._scale_upload_descriptions.toggled.connect(
+            lambda _checked: self._mark_form_edited("scale")
+        )
+        advanced_form.addRow(self._scale_upload_descriptions)
+        self._scale_verify_plu = QCheckBox("Сверять ПЛУ после записи")
+        self._scale_verify_messages = QCheckBox("Сверять описания после записи")
+        for checkbox in (self._scale_verify_plu, self._scale_verify_messages):
+            checkbox.setToolTip(
+                "Без сверки результат определяется по ответу весов на команду записи."
+            )
+            checkbox.toggled.connect(lambda _checked: self._mark_form_edited("scale"))
+            advanced_form.addRow(checkbox)
+        self._scale_verify_item_code = QCheckBox("Проверять уникальность кода товара")
+        self._scale_verify_item_code.setToolTip(
+            "Искать код товара в каталоге весов перед записью. Если снять галочку, "
+            "проверка занятой ячейки ПЛУ останется, но один и тот же код может "
+            "оказаться в разных ячейках."
+        )
+        self._scale_verify_item_code.toggled.connect(
+            lambda _checked: self._mark_form_edited("scale")
+        )
+        advanced_form.addRow(self._scale_verify_item_code)
         self._scale_lookup_new_only = QCheckBox(
             "Искать код товара только для новых ПЛУ"
         )
@@ -631,6 +667,9 @@ class SettingsPage(QWidget):
             lambda _checked: self._mark_form_edited("scale")
         )
         advanced_form.addRow(self._scale_lookup_new_only)
+        self._scale_verify_item_code.toggled.connect(
+            self._scale_lookup_new_only.setEnabled
+        )
         self._scale_udp_read_retries = QComboBox()
         for retries in range(MAX_UDP_READ_RETRIES + 1):
             self._scale_udp_read_retries.addItem(str(retries), retries)
@@ -1568,6 +1607,7 @@ class SettingsPage(QWidget):
         self._profile_id.clear()
         for field, edit in self._profile_edits.items():
             edit.setText(str(values.get(field, "")))
+        self._profile_zero_price.setChecked(values.get("upload_zero_price") is True)
         self._edited_forms.discard("profile")
         self._set_error(self._profile_error, "")
         self._profile_form.show()
@@ -1598,6 +1638,10 @@ class SettingsPage(QWidget):
                     target.pop(field, None)
             if prices:
                 candidate["prices"] = prices
+            if self._profile_zero_price.isChecked():
+                candidate["upload_zero_price"] = True
+            else:
+                candidate.pop("upload_zero_price", None)
             self._persist(profiles={**self._profiles, name: candidate})
         except (OSError, ValueError) as error:
             self._set_error(self._profile_error, describe_error(error))
@@ -1713,6 +1757,10 @@ class SettingsPage(QWidget):
             "fast_load": False,
             "lookup_new_plu_only": False,
             "udp_read_retries": DEFAULT_UDP_READ_RETRIES,
+            "upload_descriptions": False,
+            "verify_item_code": True,
+            "verify_plu": True,
+            "verify_messages": True,
             "profile": next(iter(self._profiles)) if len(self._profiles) == 1 else "",
             **old,
         }
@@ -1734,7 +1782,17 @@ class SettingsPage(QWidget):
         self._scale_enabled.setCurrentText(str(values["enabled"]))
         self._scale_batch.setChecked(values["batch_upload"] is True)
         self._scale_fast_load.setChecked(values["fast_load"] is True)
+        self._scale_upload_descriptions.setChecked(
+            values.get("upload_descriptions") is True
+        )
         self._scale_lookup_new_only.setChecked(values["lookup_new_plu_only"] is True)
+        verify_item_code = values.get("verify_item_code", True) is True
+        self._scale_verify_item_code.setChecked(verify_item_code)
+        self._scale_lookup_new_only.setEnabled(verify_item_code)
+        self._scale_verify_plu.setChecked(values.get("verify_plu", True) is True)
+        self._scale_verify_messages.setChecked(
+            values.get("verify_messages", True) is True
+        )
         retries_index = self._scale_udp_read_retries.findData(
             values["udp_read_retries"]
         )
@@ -1818,7 +1876,11 @@ class SettingsPage(QWidget):
                 "batch_upload": self._scale_batch.isChecked(),
                 "fast_load": self._scale_fast_load.isChecked(),
                 "lookup_new_plu_only": self._scale_lookup_new_only.isChecked(),
+                "verify_item_code": self._scale_verify_item_code.isChecked(),
+                "verify_plu": self._scale_verify_plu.isChecked(),
+                "verify_messages": self._scale_verify_messages.isChecked(),
                 "udp_read_retries": self._scale_udp_read_retries.currentData(),
+                "upload_descriptions": self._scale_upload_descriptions.isChecked(),
                 "password_env": self._secret_ref(password, old.get("password_env")),
             }
             self._persist(scales={**self._scales, name: entry})

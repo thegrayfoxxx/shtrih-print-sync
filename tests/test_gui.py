@@ -732,6 +732,14 @@ def test_unf_wizard_previews_selected_price_before_saving(
             assert wizard.preview.skipped.count() == 1
             assert "Груши" in wizard.preview.skipped.item(0).text()
             wizard.back.click()
+            assert not wizard.upload_zero_price.isChecked()
+            wizard.upload_zero_price.setChecked(True)
+            wizard.next.click()
+            wait_for(lambda: not window.settings_busy)
+            assert wizard.preview.skipped.count() == 0
+            assert wizard.table.item(1, 2).text() == "0,00 ₽"
+            assert "С ценой 0,00 ₽/кг: 1." in wizard.preview.summary.text()
+            wizard.back.click()
             wizard.assortment_mode.setCurrentIndex(1)
             wizard.load_products.click()
             wait_for(lambda: not window.settings_busy)
@@ -768,6 +776,7 @@ def test_unf_wizard_previews_selected_price_before_saving(
             [(key, saved)] = parse_settings(storage.read()).profiles.items()
             assert window.exchange.setup_section == "scales"
             assert saved.title == "retail_new"
+            assert saved.upload_zero_price
             assert saved.selected_products == (product,)
             assert (
                 saved.prices is not None
@@ -777,6 +786,7 @@ def test_unf_wizard_previews_selected_price_before_saving(
             page._profile_edit_button.click()
             wait_for(lambda: not window.settings_busy)
             assert wizard.isVisible()
+            assert wizard.upload_zero_price.isChecked()
             title, edited = wizard.proposal()
             assert title == "retail_new"
             assert edited["selected_products"] == [product]

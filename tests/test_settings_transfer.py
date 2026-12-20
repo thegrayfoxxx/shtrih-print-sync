@@ -35,6 +35,7 @@ def settings_data() -> dict[str, Any]:
                 "code": "Code",
                 "name": "Description",
                 "price": "Price",
+                "upload_zero_price": True,
                 "long_names": "shorten",
                 "title": "Фрукты",
                 "selected_products": [PRODUCT_1, PRODUCT_2],
@@ -114,6 +115,7 @@ def test_export_is_versioned_sanitized_and_uses_placeholder_refs(
     retail = raw["profiles"]["retail"]
     assert retail["title"] == "Фрукты"
     assert retail["long_names"] == "shorten"
+    assert retail["upload_zero_price"] is True
     assert retail["selected_products"] == [PRODUCT_1, PRODUCT_2]
     assert "comment" not in retail
     assert raw["profiles"]["priced"]["prices"] == {

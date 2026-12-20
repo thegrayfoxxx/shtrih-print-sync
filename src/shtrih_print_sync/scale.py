@@ -5,6 +5,7 @@ from collections.abc import Callable, Generator
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from functools import partial
+from textwrap import wrap
 from time import monotonic
 from typing import Literal
 
@@ -15,6 +16,7 @@ from shtrih_print_sdk import (
     DriverConfig,
     DriverError,
     ExtendedPlu,
+    MessageLine,
     ResponseTimeoutError,
     ScaleClient,
     UdpConfig,
@@ -50,6 +52,7 @@ class CheckedRecord:
     previous: ExtendedPlu | None
     target: ExtendedPlu | None
     conflict: str = ""
+    message_changes: tuple[MessageLine, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -209,6 +212,59 @@ def planned_product(product: Product) -> ExtendedPlu:
         name=first,
         second_name=second,
         price_minor=product.price_kopecks,
+        shelf_life_days=product.shelf_life_days or 0,
+    )
+
+
+def description_lines(description: str, plu: int) -> list[str]:
+    lines: list[str] = []
+    for paragraph in description.strip().splitlines():
+        text = paragraph.expandtabs().strip()
+        try:
+            text.encode("cp1251")
+        except UnicodeEncodeError:
+            raise PluConflict(
+                f"ПЛУ {plu}: описание содержит символы вне Windows-1251."
+            ) from None
+        if text and not text.isprintable():
+            raise PluConflict(f"ПЛУ {plu}: описание содержит непечатаемые символы.")
+        lines.extend(wrap(text, 50, break_on_hyphens=False) or [""])
+    return lines
+
+
+def check_description(
+    record: CheckedRecord,
+    description: str,
+    message_capacity: int,
+    line_count: int,
+    shared_numbers: set[int],
+    read_line: Callable[[int, int], MessageLine],
+) -> CheckedRecord:
+    target = record.target
+    assert target is not None
+    plu = target.number
+    if plu in shared_numbers or target.message_number not in (0, plu):
+        raise PluConflict(f"ПЛУ {plu}: нужна отдельная ячейка сообщения с номером ПЛУ.")
+    if not line_count or plu > message_capacity:
+        raise PluConflict(
+            f"ПЛУ {plu}: в раскладке весов нет ячейки сообщения с этим номером."
+        )
+    lines = description_lines(description, plu)
+    if len(lines) > line_count:
+        raise PluConflict(
+            f"ПЛУ {plu}: описание занимает {len(lines)} строк, "
+            f"а раскладка вмещает {line_count}."
+        )
+    changes = []
+    padded = [*lines, *([""] * (line_count - len(lines)))]
+    for number, text in enumerate(padded, 1):
+        desired = MessageLine(message_number=plu, line_number=number, text=text)
+        if read_line(plu, number) != desired:
+            changes.append(desired)
+    return CheckedRecord(
+        record.previous,
+        replace(target, message_number=plu if lines else 0),
+        message_changes=tuple(changes),
     )
 
 
@@ -216,7 +272,7 @@ def open_checked_scale(
     session: ExitStack,
     scale: Scale,
     password: str,
-    records: list[ExtendedPlu],
+    products: list[Product],
     trace: Trace | None,
     *,
     on_progress: Callable[[str], None] | None = None,
@@ -270,6 +326,14 @@ def open_checked_scale(
                 client = session.enter_context(open_scale(scale, password))
 
     checked: list[CheckedRecord] = []
+
+    def read_line(plu: int, number: int) -> MessageLine:
+        return read(
+            "Чтение строки описания",
+            lambda device: device.read_message_line(plu, number),
+            plu=plu,
+        )
+
     with step(trace, "Проверка перед записью"):
         report("Сверка ассортимента с весами…")
         capacity = bounded_integer(
@@ -282,9 +346,10 @@ def open_checked_scale(
             raise ScaleError(
                 "На весах должно быть настроено два знака после запятой для цен."
             )
-        count = len(records)
+        count = len(products)
         progress_step = max(1, count // 10)
-        for position, record in enumerate(records, 1):
+        for position, product in enumerate(products, 1):
+            record = planned_product(product)
             previous = None
             try:
                 if record.number > capacity:
@@ -296,7 +361,9 @@ def open_checked_scale(
                     partial(read_matching_plu, desired=record),
                     plu=record.number,
                 )
-                if previous is None or not scale.lookup_new_plu_only:
+                if scale.verify_item_code and (
+                    previous is None or not scale.lookup_new_plu_only
+                ):
                     read(
                         "Поиск по коду товара",
                         partial(check_item_code, record=record),
@@ -317,12 +384,66 @@ def open_checked_scale(
                         name=record.name,
                         second_name=record.second_name,
                         price_minor=record.price_minor,
+                        shelf_life_days=(
+                            previous.shelf_life_days
+                            if product.shelf_life_days is None
+                            else record.shelf_life_days
+                        ),
                         piece_goods=False,
                     )
                 )
                 checked.append(CheckedRecord(previous, target))
             if position == count or position % progress_step == 0:
                 report(f"Сверка ассортимента: {position} из {count}…")
+        if scale.upload_descriptions:
+            candidates = [
+                (index, product, record)
+                for index, (product, record) in enumerate(
+                    zip(products, checked, strict=True)
+                )
+                if record.target is not None
+                and product.description is not None
+                and (
+                    product.description.strip()
+                    or record.target.message_number == product.plu
+                )
+            ]
+            if candidates:
+                report("Сверка описаний на весах…")
+                message_capacity = read(
+                    "Чтение вместимости сообщений",
+                    lambda device: device.read_message_capacity(),
+                )
+                line_count = read(
+                    "Чтение числа строк сообщения",
+                    lambda device: device.read_message_line_count(),
+                )
+                shared_numbers = {
+                    record.previous.message_number
+                    for record in checked
+                    if record.previous is not None
+                    and record.previous.message_number
+                    not in (0, record.previous.number)
+                }
+                for index, product, record in candidates:
+                    assert product.description is not None
+                    try:
+                        checked[index] = check_description(
+                            record,
+                            product.description,
+                            message_capacity,
+                            line_count,
+                            shared_numbers,
+                            read_line,
+                        )
+                    except PluConflict as error:
+                        if not collect_conflicts:
+                            raise
+                        checked[index] = CheckedRecord(
+                            record.previous, None, str(error)
+                        )
+                        if trace:
+                            trace.note(str(error), plu=product.plu, level="WARNING")
     return client, checked
 
 
@@ -336,14 +457,13 @@ def plan_scale(
 ) -> tuple[WritePlanEntry, ...]:
     """Сверить записи с весами, не включая быструю загрузку и не записывая ПЛУ."""
     products = validate_catalog(products)
-    records = [planned_product(product) for product in products]
     try:
         with ExitStack() as session:
             _, checked = open_checked_scale(
                 session,
                 scale,
                 password,
-                records,
+                products,
                 trace,
                 on_progress=on_progress,
                 collect_conflicts=True,
@@ -362,14 +482,25 @@ def _plan_entry(product: Product, record: CheckedRecord) -> WritePlanEntry:
     if target is None:
         return WritePlanEntry(product, "conflict", price, record.conflict)
     if previous is None:
-        return WritePlanEntry(product, "new")
-    if target == previous:
+        additions = []
+        if target.shelf_life_days:
+            additions.append(f"срок годности: {target.shelf_life_days} дн.")
+        if target.message_number:
+            additions.append("описание")
+        return WritePlanEntry(product, "new", reason=", ".join(additions))
+    if target == previous and not record.message_changes:
         return WritePlanEntry(product, "unchanged", price)
     changes = []
     if (previous.name, previous.second_name) != (target.name, target.second_name):
         changes.append("наименование")
     if previous.piece_goods != target.piece_goods:
         changes.append("признак весового товара")
+    if previous.shelf_life_days != target.shelf_life_days:
+        changes.append(
+            f"срок годности: {previous.shelf_life_days} → {target.shelf_life_days} дн."
+        )
+    if previous.message_number != target.message_number or record.message_changes:
+        changes.append("описание")
     return WritePlanEntry(product, "changed", price, ", ".join(changes))
 
 
@@ -420,7 +551,7 @@ def fast_load_mode(
                 if failure is not None:
                     failure.add_note(message)
                 else:
-                    raise ScaleError(f"Данные записаны и сверены. {message}") from error
+                    raise ScaleError(f"Данные записаны. {message}") from error
 
 
 def write_failure(entry: CatalogEntryResult) -> str:
@@ -439,6 +570,64 @@ def write_failure(entry: CatalogEntryResult) -> str:
             cause = "запись не отправлена"
     details = f". {describe_sdk_error(entry.error)}" if entry.error else "."
     return f"ПЛУ {entry.plu_number}: {cause}{details}"
+
+
+def write_descriptions(
+    client: ScaleClient,
+    lines: list[MessageLine],
+    *,
+    batch: bool,
+    verify: bool,
+    trace: Trace | None,
+) -> None:
+    if not lines:
+        return
+    label = "Запись и сверка описаний" if verify else "Запись описаний"
+    with scale_step(
+        trace,
+        f"{label} блоками" if batch else label,
+        plu=None if batch else lines[0].message_number,
+    ):
+        if batch:
+            options = {} if verify else {"verify": False}
+            result = client.upload_messages(lines, **options)
+            expected_status = (
+                CatalogEntryStatus.VERIFIED
+                if verify
+                else CatalogEntryStatus.ACKNOWLEDGED
+            )
+            for accepted, entry in enumerate(result.entries):
+                if entry.status is not expected_status:
+                    detail = (
+                        f" ({describe_sdk_error(entry.error)})" if entry.error else ""
+                    )
+                    raise ScaleError(
+                        f"ПЛУ {entry.message_number}: не подтверждена строка описания "
+                        f"{entry.line_number}{detail}. "
+                        f"Строк описаний подтверждено: {accepted} из {len(lines)}."
+                    )
+        else:
+            for accepted, line in enumerate(lines):
+                try:
+                    client.write_message_line(line)
+                    if (
+                        not verify
+                        or client.read_message_line(
+                            line.message_number, line.line_number
+                        )
+                        == line
+                    ):
+                        continue
+                except SDKError as error:
+                    detail = describe_sdk_error(error)
+                    cause = error
+                else:
+                    detail = "данные не совпали после записи"
+                    cause = None
+                raise ScaleError(
+                    f"Строка описания {line.line_number}: {detail}. "
+                    f"Строк описания подтверждено: {accepted} из {len(lines)}."
+                ) from cause
 
 
 def upload_scale(
@@ -478,28 +667,37 @@ def _upload_scale(
 ) -> UploadResult:
     report = on_progress or (lambda _message: None)
     with step(trace, "Подготовка записей весов"):
-        records = [planned_product(product) for product in validate_catalog(products)]
-    total = len(records)
+        products = validate_catalog(products)
+    total = len(products)
+    verify_writes = True
     confirmed = written = 0
+    description_lines_written = 0
     writing = False
     try:
         with ExitStack() as session:
             client, checked = open_checked_scale(
-                session, scale, password, records, trace, on_progress=on_progress
+                session, scale, password, products, trace, on_progress=on_progress
             )
             changes = [
-                record.target
+                record
                 for record in checked
-                if record.target is not None and record.target != record.previous
+                if record.target != record.previous or record.message_changes
             ]
-            confirmed = len(records) - len(changes)
+            confirmed = total - len(changes)
             if not changes:
                 report(f"Изменений нет: подтверждено {confirmed} из {total}.")
                 return UploadResult(confirmed, 0)
+            plu_changes = sum(record.target != record.previous for record in changes)
+            has_descriptions = any(record.message_changes for record in changes)
+            verify_writes = (not plu_changes or scale.verify_plu) and (
+                not has_descriptions or scale.verify_messages
+            )
             upload = client.upload_catalog_blocks if batch else client.upload_catalog
             groups = (changes,) if batch else ([record] for record in changes)
             remaining = len(changes)
-            if batch:
+            if has_descriptions or not scale.verify_plu:
+                report(f"Обновление товаров на весах: {len(changes)}…")
+            elif batch:
                 report(
                     f"Запись блока изменённых ПЛУ: {len(changes)} и контрольное чтение…"
                 )
@@ -518,7 +716,8 @@ def _upload_scale(
                     or done % progress_step == 0
                     or now - last_report >= 0.5
                 ):
-                    report(f"Запись и проверка: подтверждено {confirmed} из {total}.")
+                    action = "Запись и проверка" if verify_writes else "Выгрузка"
+                    report(f"{action}: подтверждено {confirmed} из {total}.")
                     last_report = now
 
             with (
@@ -529,35 +728,70 @@ def _upload_scale(
                 for position, group in enumerate(groups, 1):
                     remaining -= len(group)
                     writing = True
+                    lines = [
+                        line for record in group for line in record.message_changes
+                    ]
+                    write_descriptions(
+                        client,
+                        lines,
+                        batch=batch,
+                        verify=scale.verify_messages,
+                        trace=trace,
+                    )
+                    description_lines_written += len(lines)
+                    targets = []
+                    for record in group:
+                        target = record.target
+                        assert target is not None
+                        if target == record.previous:
+                            written += 1
+                            confirmed += 1
+                        else:
+                            targets.append(target)
+                    if not targets:
+                        writing = False
+                        report_write(position)
+                        continue
+                    label = "Запись блоками" if batch else "Запись"
+                    if scale.verify_plu:
+                        label += " и контрольное чтение"
                     with scale_step(
                         trace,
-                        "Запись блоками и контрольное чтение"
-                        if batch
-                        else "Запись и контрольное чтение",
-                        plu=None if batch else group[0].number,
+                        label,
+                        plu=None if batch else targets[0].number,
                         verbose=not batch,
                     ):
-                        entries = upload(group).entries
-                        verified = sum(
-                            entry.status is CatalogEntryStatus.VERIFIED
-                            for entry in entries
+                        options = {} if scale.verify_plu else {"verify": False}
+                        entries = upload(targets, **options).entries
+                        expected_status = (
+                            CatalogEntryStatus.VERIFIED
+                            if scale.verify_plu
+                            else CatalogEntryStatus.ACKNOWLEDGED
                         )
-                        written += verified
-                        confirmed += verified
-                        if verified != len(group):
+                        accepted = sum(
+                            entry.status is expected_status for entry in entries
+                        )
+                        written += accepted
+                        confirmed += accepted
+                        if accepted != len(targets):
                             report_write(position, force=True)
                             raise ScaleError(
-                                _report_write_failures(entries, remaining, trace)
+                                _report_write_failures(
+                                    entries, remaining, trace, expected_status
+                                )
                             )
                     writing = False
                     report_write(position)
     except (SDKError, ScaleError) as error:
+        write_label = "Записано и сверено" if verify_writes else "Записано"
         progress = (
-            f"Выгрузка не завершена. Подтверждено {confirmed} из {len(records)}. "
-            f"Записано и сверено: {written}. "
-            if (writing or written) and confirmed < len(records)
+            f"Выгрузка не завершена. Подтверждено {confirmed} из {total}. "
+            f"{write_label}: {written}. "
+            if (writing or written) and confirmed < total
             else ""
         )
+        if description_lines_written and confirmed < total:
+            progress += f"Строк описаний подтверждено в завершённых блоках: {description_lines_written}. "
         message = (
             f"Открытие канала: {describe_sdk_error(error)}"
             if isinstance(error, SDKError)
@@ -570,11 +804,14 @@ def _upload_scale(
 
 
 def _report_write_failures(
-    entries: tuple[CatalogEntryResult, ...], not_sent: int, trace: Trace | None
+    entries: tuple[CatalogEntryResult, ...],
+    not_sent: int,
+    trace: Trace | None,
+    success: CatalogEntryStatus = CatalogEntryStatus.VERIFIED,
 ) -> str:
     failures: list[str] = []
     for entry in entries:
-        if entry.status is CatalogEntryStatus.VERIFIED:
+        if entry.status is success:
             continue
         failures.append(write_failure(entry))
         if entry.status in (CatalogEntryStatus.NOT_SENT, CatalogEntryStatus.SKIPPED):

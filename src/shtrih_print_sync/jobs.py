@@ -267,6 +267,8 @@ def format_write_plan(outcome: ScalePlanOutcome) -> str:
         f"{title}: {len(sections[status])}" for status, title in titles.items()
     )
     lines = [heading, totals + f" · Пропущено в 1С: {len(outcome.skipped)}"]
+    if any(entry.product.price_kopecks == 0 for entry in outcome.entries):
+        lines.append("При нулевой стоимости товара обычная этикетка не печатается.")
     if sections["conflict"]:
         lines.append(
             "Сначала устраните конфликты: обычная выгрузка на эти весы остановится до записи."
@@ -373,6 +375,8 @@ def run_scales(
                                 if scale.lookup_new_plu_only
                                 else "для всех ПЛУ"
                             )
+                            if not scale.verify_item_code:
+                                lookup_scope = "выключен"
                             trace.note(
                                 f"Поиск по коду: {lookup_scope}. "
                                 f"Таймаут ответа: {scale.timeout:g} с.",
@@ -402,6 +406,12 @@ def run_scales(
                                 f"Подтверждено {result.confirmed}, записано {result.written} "
                                 f"({mode} режим)."
                             )
+                            if not scale.verify_plu:
+                                message += " Контрольное чтение ПЛУ отключено."
+                            if scale.upload_descriptions and not scale.verify_messages:
+                                message += " Контрольное чтение описаний отключено."
+                            if zero_price_count := catalog.zero_price_count:
+                                message += f" Товаров в выгрузке с ценой 0,00 ₽/кг: {zero_price_count}."
                             trace.note(message)
                             if catalog.skipped:
                                 partial_result = True

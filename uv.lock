@@ -1007,11 +1007,11 @@ wheels = [
 
 [[package]]
 name = "shtrih-print-sdk"
-version = "1.0.0"
+version = "1.1.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/ba/9a/dc7fd9e3da95ca37811ff31a43dd937af99e23905f529960102be9a50b80/shtrih_print_sdk-1.0.0.tar.gz", hash = "sha256:e3e41c920c641d14ff0c7891b6661dd4bcee59faa6a77e9d6c4ab8f12b118811", size = 131364, upload-time = "2026-12-07T07:07:31.428Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/25/a7/20e0734b914fb4cc361448d205bf9f7f148d9744b4990d4a40180f2941aa/shtrih_print_sdk-1.1.0.tar.gz", hash = "sha256:3699a50c9687cddc680dd89596b43a98ba8e5b351d10b6b143e8fb51f3b13d32", size = 131797, upload-time = "2026-12-19T20:47:11.824Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/5c/f5/1290db0737377361fdad538728f94e187998fef4ef4a118a25ded3375332/shtrih_print_sdk-1.0.0-py3-none-any.whl", hash = "sha256:dae7592ef31c2751404ab808ba57f9256c0bd6966752c4399a0c9c9d041a0d9a", size = 69517, upload-time = "2026-12-07T07:07:29.929Z" },
+    { url = "https://files.pythonhosted.org/packages/9e/91/3c74968fc9387a6df99772389d78590b7d8924bf6b56d5fc713dae95425b/shtrih_print_sdk-1.1.0-py3-none-any.whl", hash = "sha256:f98db2284db0f18ab19e73cf19b5a78110ea2fba242343455ed26e6410f3032e", size = 69731, upload-time = "2026-12-19T20:47:10.625Z" },
 ]
 
 [[package]]
@@ -1049,7 +1049,7 @@ requires-dist = [
     { name = "keyring", specifier = ">=25,<26" },
     { name = "pyside6-essentials", specifier = ">=6.10,<7" },
     { name = "python-1c-odata", specifier = ">=0.6.0,<0.7" },
-    { name = "shtrih-print-sdk", specifier = ">=1.0.0,<2" },
+    { name = "shtrih-print-sdk", specifier = ">=1.1.0,<2" },
     { name = "truststore", specifier = ">=0.10,<1" },
     { name = "tzdata", specifier = ">=2026.6" },
 ]

@@ -62,6 +62,7 @@ class Profile:
     sku_as_plu: bool = False
     selected_products: tuple[str, ...] | None = None
     title: str | None = None
+    upload_zero_price: bool = False
 
 
 class ScaleTransport(StrEnum):
@@ -87,6 +88,10 @@ class Scale:
     fast_load: bool = False
     lookup_new_plu_only: bool = False
     udp_read_retries: int = DEFAULT_UDP_READ_RETRIES
+    upload_descriptions: bool = False
+    verify_item_code: bool = True
+    verify_plu: bool = True
+    verify_messages: bool = True
 
 
 @dataclass(frozen=True)
@@ -194,6 +199,9 @@ def load_profile(table: Mapping[str, object]) -> Profile:
     product_key = None
     exchange_rule = None
     selected_products = None
+    upload_zero_price = table.get("upload_zero_price", False)
+    if not isinstance(upload_zero_price, bool):
+        raise ValueError("Настройка «upload_zero_price» должна быть true или false.")
     if "selected_products" in table:
         selection = table["selected_products"]
         if not isinstance(selection, list) or not selection:
@@ -261,6 +269,7 @@ def load_profile(table: Mapping[str, object]) -> Profile:
         sku_as_plu,
         selected_products,
         required(table, "title") if "title" in table else None,
+        upload_zero_price=upload_zero_price,
     )
 
 
@@ -321,10 +330,26 @@ def parse_settings(data: Mapping[str, object]) -> Settings:
         fast_load = scale.get("fast_load", False)
         if not isinstance(fast_load, bool):
             raise ValueError(f"Весы «{key}»: fast_load должно быть true или false.")
+        upload_descriptions = scale.get("upload_descriptions", False)
+        if not isinstance(upload_descriptions, bool):
+            raise ValueError(
+                f"Весы «{key}»: upload_descriptions должно быть true или false."
+            )
         lookup_new_plu_only = scale.get("lookup_new_plu_only", False)
         if not isinstance(lookup_new_plu_only, bool):
             raise ValueError(
                 f"Весы «{key}»: lookup_new_plu_only должно быть true или false."
+            )
+        verify_item_code = scale.get("verify_item_code", True)
+        if not isinstance(verify_item_code, bool):
+            raise ValueError(
+                f"Весы «{key}»: verify_item_code должно быть true или false."
+            )
+        verify_plu = scale.get("verify_plu", True)
+        verify_messages = scale.get("verify_messages", True)
+        if not isinstance(verify_plu, bool) or not isinstance(verify_messages, bool):
+            raise ValueError(
+                f"Весы «{key}»: verify_plu и verify_messages должны быть true или false."
             )
         udp_read_retries = scale.get("udp_read_retries", DEFAULT_UDP_READ_RETRIES)
         if (
@@ -386,6 +411,10 @@ def parse_settings(data: Mapping[str, object]) -> Settings:
             fast_load=fast_load,
             lookup_new_plu_only=lookup_new_plu_only,
             udp_read_retries=udp_read_retries,
+            upload_descriptions=upload_descriptions,
+            verify_item_code=verify_item_code,
+            verify_plu=verify_plu,
+            verify_messages=verify_messages,
         )
     scale_groups = load_scale_groups(
         section(data.get("scale_groups", {}), "scale_groups"), set(raw_scales)

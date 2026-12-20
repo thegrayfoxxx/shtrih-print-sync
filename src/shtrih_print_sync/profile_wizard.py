@@ -42,6 +42,12 @@ from .profile_discovery import (
 
 type DraftProfile = tuple[str, dict[str, object]]
 
+ZERO_PRICE_LABEL = "Выгружать товары с нулевой или отсутствующей ценой"
+ZERO_PRICE_HELP = (
+    "Если цены нет, на весы будет записано 0,00 ₽/кг. Это может заменить "
+    "прежнюю цену ПЛУ. При нулевой стоимости обычная этикетка не печатается."
+)
+
 _OWN_PROFILE_FIELDS = frozenset(
     {
         "entity",
@@ -50,6 +56,7 @@ _OWN_PROFILE_FIELDS = frozenset(
         "plu",
         "code",
         "price",
+        "upload_zero_price",
         "product_key",
         "prices",
         "code_source",
@@ -130,6 +137,11 @@ class CatalogPreview(QWidget):
         summary = (
             f"К выгрузке: {len(catalog.products)}. Пропущено: {len(catalog.skipped)}."
         )
+        if zero_price_count := catalog.zero_price_count:
+            summary += (
+                f" С ценой 0,00 ₽/кг: {zero_price_count}. "
+                "Обычная этикетка для них не печатается, пока стоимость равна нулю."
+            )
         self.skipped.clear()
         self.skipped.addItems(catalog.skipped)
         self.skipped.setVisible(bool(catalog.skipped))
@@ -256,6 +268,9 @@ class ProfileWizard(QWidget):
         self.price_mode = QComboBox()
         self.price_mode.addItems(["Цена в карточке товара", "Отдельный набор цен"])
         price_source.addRow("Откуда берём цену за кг", self.price_mode)
+        self.upload_zero_price = QCheckBox(ZERO_PRICE_LABEL)
+        self.upload_zero_price.setToolTip(ZERO_PRICE_HELP)
+        price_source.addRow(self.upload_zero_price)
         layout.addLayout(price_source)
 
         self.inline = QWidget()
@@ -279,6 +294,8 @@ class ProfileWizard(QWidget):
         self.skip_without_kg_price.setToolTip(
             "Пропускать, если цена не найдена или при проверке единицы выяснилось, "
             "что цена указана не за килограмм. "
+            "Если включена выгрузка с нулевой ценой, товары без цены выгружаются с 0,00, "
+            "а товары с ценой в другой единице по-прежнему пропускаются. "
             "Ранее записанные на весы данные этих товаров сохранятся."
         )
         external.addRow(self.skip_without_kg_price)
@@ -385,6 +402,7 @@ class ProfileWizard(QWidget):
         self.exchange_rule.textChanged.connect(self._sku_changed)
         self.latest_price.toggled.connect(self.invalidate)
         self.skip_without_kg_price.toggled.connect(self.invalidate)
+        self.upload_zero_price.toggled.connect(self.invalidate)
         self.shorten_names.toggled.connect(self.invalidate)
         for combo in (
             *self.goods.values(),
@@ -445,6 +463,7 @@ class ProfileWizard(QWidget):
             self.latest_price,
             self.shorten_names,
             self.skip_without_kg_price,
+            self.upload_zero_price,
         )
         return (
             *(field.text() for field in fields),
@@ -478,6 +497,9 @@ class ProfileWizard(QWidget):
         self.exchange_rule.clear()
         self.shorten_names.setChecked(False)
         self.skip_without_kg_price.setChecked(False)
+        self.upload_zero_price.setChecked(
+            self._existing.get("upload_zero_price") is True
+        )
         self.advanced_button.setChecked(False)
         self.product_search.clear()
         self.product_list.clear()
@@ -874,6 +896,8 @@ class ProfileWizard(QWidget):
             candidate.update(product_fields)
         if self.shorten_names.isChecked():
             candidate["long_names"] = "shorten"
+        if self.upload_zero_price.isChecked():
+            candidate["upload_zero_price"] = True
         if self.price_mode.currentIndex() == 0:
             price = selected(self.inline_price)
             if not price:
@@ -957,6 +981,8 @@ class ProfileWizard(QWidget):
                 price += f" ({self.price_kind.currentText()})"
         else:
             price = f"поле товара {profile.get('price')}"
+        if profile.get("upload_zero_price"):
+            price += "\nЕсли цены нет, на весы уйдёт 0,00 ₽/кг взамен прежней цены ПЛУ."
         self.review_sources.setText(f"{codes}\nЦена за кг: {price}")
         self.preview.show_catalog(catalog)
         self.mapping.hide()

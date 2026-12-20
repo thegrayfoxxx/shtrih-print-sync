@@ -61,6 +61,10 @@ def test_exchange_with_emulator(transport: ScaleTransport) -> None:
         upload_scale(scale, "30", [cheaper, collision])
     with pytest.raises(ScaleError, match="уже используется в ПЛУ"):
         upload_scale(scale, "30", [cheaper, Product(3, 2345, oranges.name, 18905)])
+    relaxed = replace(scale, verify_item_code=False)
+    duplicate = Product(3, oranges.code, oranges.name, oranges.price_kopecks)
+    assert plan_scale(relaxed, "30", [duplicate])[0].status == "new"
+    assert plan_scale(relaxed, "30", [collision])[0].status == "conflict"
     plan = plan_scale(
         replace(scale, fast_load=True, batch_upload=True),
         "30",
@@ -120,6 +124,88 @@ def test_batch_upload_multiple_blocks_on_emulator(transport: ScaleTransport) -> 
     )
     with open_scale(scale, "30") as client:
         assert not client.read_mode().mode_flags & (1 << 14)
+
+
+@requires_emulator
+@emulator_transports
+@pytest.mark.parametrize("batch", [False, True])
+def test_shelf_life_and_descriptions_on_emulator(
+    transport: ScaleTransport, batch: bool
+) -> None:
+    scale = Scale(
+        "Эмулятор",
+        "127.0.0.1",
+        int(os.environ["SHTRIH_TEST_EMULATOR_PORT"]),
+        int(os.environ.get("SHTRIH_TEST_LOCAL_PORT", "0")),
+        "unused",
+        "retail",
+        transport,
+        upload_descriptions=True,
+    )
+    plu = 666 + 2 * (transport is ScaleTransport.DRIVER) + batch
+    upload = upload_scale_batch if batch else upload_scale
+    product = Product(plu, 1000 + plu, "Тестовый товар", 10000)
+    assert upload(scale, "30", [product]) == UploadResult(1, 1)
+    with open_scale(scale, "30") as client:
+        has_message_slot = client.read_message_capacity() >= plu
+        existing = replace(
+            client.read_extended_plu(plu), group_code_or_date=42, tare_grams=150
+        )
+        client.write_extended_plu(existing)
+
+    detailed = replace(
+        product,
+        price_kopecks=0,
+        shelf_life_days=60,
+        description="Состав\nУсловия хранения",
+    )
+    (plan,) = plan_scale(scale, "30", [detailed])
+    if not has_message_slot:
+        assert plan.status == "conflict" and "раскладке" in plan.reason
+        shelf_only = replace(scale, upload_descriptions=False)
+        assert upload(shelf_only, "30", [detailed]) == UploadResult(1, 1)
+        with open_scale(scale, "30") as client:
+            assert client.read_extended_plu(plu) == replace(
+                existing, price_minor=0, shelf_life_days=60
+            )
+        return
+    assert plan.status == "changed"
+    assert plan.previous_price == product.price_kopecks
+    assert "срок годности" in plan.reason and "описание" in plan.reason
+    with open_scale(scale, "30") as client:
+        assert client.read_extended_plu(plu) == existing
+        assert client.read_message_line(plu, 1).text == ""
+
+    assert upload(scale, "30", [detailed]) == UploadResult(1, 1)
+    with open_scale(scale, "30") as client:
+        assert client.read_extended_plu(plu) == replace(
+            existing, price_minor=0, shelf_life_days=60, message_number=plu
+        )
+        assert client.read_message_line(plu, 2).text == "Условия хранения"
+    assert upload(scale, "30", [detailed]) == UploadResult(1, 0)
+
+    shorter = replace(detailed, description="Состав")
+    (plan,) = plan_scale(scale, "30", [shorter])
+    assert plan.status == "changed" and plan.reason == "описание"
+    assert upload(scale, "30", [shorter]) == UploadResult(1, 1)
+    with open_scale(scale, "30") as client:
+        assert client.read_message_line(plu, 1).text == "Состав"
+        assert client.read_message_line(plu, 2).text == ""
+
+    cleared = replace(product, shelf_life_days=0, description="")
+    assert upload(scale, "30", [cleared]) == UploadResult(1, 1)
+    assert upload(scale, "30", [cleared]) == UploadResult(1, 0)
+    with open_scale(scale, "30") as client:
+        assert client.read_extended_plu(plu) == existing
+        assert client.read_message_line(plu, 1).text == ""
+
+    without_plu_readback = replace(scale, verify_plu=False)
+    assert upload(without_plu_readback, "30", [detailed]) == UploadResult(1, 1)
+    without_message_readback = replace(scale, verify_messages=False)
+    assert upload(without_message_readback, "30", [cleared]) == UploadResult(1, 1)
+    with open_scale(scale, "30") as client:
+        assert client.read_extended_plu(plu) == existing
+        assert client.read_message_line(plu, 1).text == ""
 
 
 @requires_emulator
