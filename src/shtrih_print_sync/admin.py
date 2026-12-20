@@ -68,12 +68,12 @@ from .jobs import (
     preview_catalog,
 )
 from .local import LocalSettings
+from .odata import UNF_PRICES
 from .profile_discovery import PublishedSchema, discover_schema
 from .profile_wizard import (
-    ZERO_PRICE_HELP,
-    ZERO_PRICE_LABEL,
     CatalogPreview,
     DraftProfile,
+    PricePolicyFields,
     ProfileWizard,
 )
 from .scale import ScaleError, check_scale, diagnose_scale
@@ -100,7 +100,6 @@ PROFILE_FIELDS = (
     ("prices_value", "Поле цены в наборе цен"),
     ("prices_filter", "Отбор цен OData (необязательно)"),
     ("prices_period", "Поле периода (для выбора последней цены)"),
-    ("prices_missing_kg_price", "Нет цены за кг (skip — пропустить товар)"),
 )
 SCALE_FIELDS = (
     ("name", "Название на экране кассира"),
@@ -169,16 +168,25 @@ class SettingsPage(QWidget):
         return bool(self._edited_forms) or not self._wizard.isHidden()
 
     def open_section(self, section: str) -> None:
-        self._tabs.setCurrentIndex(
-            {
-                "source": self._source_tab,
-                "profiles": self._profiles_tab,
-                "scales": self._scales_tab,
-                "diagnostics": self._diagnostics_tab,
-                "updates": self._updates_tab,
-                "transfer": self._transfer_tab,
-            }[section]
-        )
+        if section in ("source", "profiles", "scales"):
+            self._tabs.setCurrentIndex(
+                {
+                    "source": self._source_tab,
+                    "profiles": self._profiles_tab,
+                    "scales": self._scales_tab,
+                }[section]
+            )
+            return
+        maintenance_sections = {
+            "password": self._password_tab,
+            "diagnostics": self._diagnostics_tab,
+            "updates": self._updates_tab,
+            "transfer": self._transfer_tab,
+        }
+        if section not in maintenance_sections:
+            raise KeyError(section)
+        self._tabs.setCurrentIndex(self._maintenance_tab)
+        self._maintenance_tabs.setCurrentIndex(maintenance_sections[section])
 
     def open(self) -> None:
         """Вызывается при входе на страницу; при необходимости снова просит пароль."""
@@ -197,7 +205,7 @@ class SettingsPage(QWidget):
 
         title = QLabel("Настройки выгрузки")
         title.setObjectName("pageTitle")
-        subtitle = QLabel("Подключение к 1С, ассортимент и весы.")
+        subtitle = QLabel("Подключение к 1С, ассортимент, весы и обслуживание.")
         subtitle.setObjectName("subtitle")
         subtitle.setWordWrap(True)
         layout.addWidget(title)
@@ -220,40 +228,23 @@ class SettingsPage(QWidget):
         self._setup_route.setWordWrap(True)
         editor.addWidget(self._setup_route)
         self._tabs = QTabWidget()
-        for title, glyph, panel in (
-            ("Подключение к 1С", "source", self._build_source_panel()),
-            ("Ассортимент", "catalog", self._build_profiles_panel()),
-            ("Весы", "scale", self._build_scales_panel()),
-            ("Пароль настроек", "lock", self._build_password_panel()),
-            ("Диагностика", "diagnostics", self._build_diagnostics_panel()),
-            ("Обновления", "refresh", self._build_updates_panel()),
-            ("Перенос", "export", self._build_transfer_panel()),
-        ):
-            content = QWidget()
-            content.setObjectName("settingsTab")
-            tab_layout = QVBoxLayout(content)
-            tab_layout.setContentsMargins(10, 10, 10, 10)
-            tab_layout.addWidget(panel)
-            tab_layout.addStretch()
-            scroll = QScrollArea()
-            scroll.setWidgetResizable(True)
-            scroll.setFrameShape(QFrame.Shape.NoFrame)
-            scroll.setWidget(content)
-            index = self._tabs.addTab(scroll, glyph_icon(glyph), title)
-            if title == "Подключение к 1С":
-                self._source_tab = index
-            elif title == "Ассортимент":
-                self._profiles_tab = index
-                self._profiles_scroll = scroll
-            elif title == "Весы":
-                self._scales_tab = index
-                self._scales_scroll = scroll
-            elif title == "Диагностика":
-                self._diagnostics_tab = index
-            elif title == "Обновления":
-                self._updates_tab = index
-            elif title == "Перенос":
-                self._transfer_tab = index
+        self._source_tab, _ = self._add_scrollable_tab(
+            "1С", "source", self._build_source_panel()
+        )
+        self._tabs.setTabToolTip(self._source_tab, "Подключение к 1С")
+        self._profiles_tab, self._profiles_scroll = self._add_scrollable_tab(
+            "Ассортимент", "catalog", self._build_profiles_panel()
+        )
+        self._scales_tab, self._scales_scroll = self._add_scrollable_tab(
+            "Весы", "scale", self._build_scales_panel()
+        )
+        self._maintenance_tab = self._tabs.addTab(
+            self._build_maintenance_panel(), glyph_icon("settings"), "Обслуживание"
+        )
+        self._tabs.setTabToolTip(
+            self._maintenance_tab,
+            "Пароль настроек, технические журналы, обновления и перенос.",
+        )
         editor.addWidget(self._tabs, 1)
         self._operation_error = self._error_label()
         editor.addWidget(self._operation_error)
@@ -267,6 +258,53 @@ class SettingsPage(QWidget):
         self._tabs.currentChanged.connect(self._sync_wizard_controls)
         editor.addLayout(footer)
         layout.addWidget(self._editor, 1)
+
+    def _scrollable_tab(self, panel: QWidget) -> QScrollArea:
+        content = QWidget()
+        content.setObjectName("settingsTab")
+        tab_layout = QVBoxLayout(content)
+        tab_layout.setContentsMargins(10, 10, 10, 10)
+        tab_layout.addWidget(panel)
+        tab_layout.addStretch()
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setWidget(content)
+        return scroll
+
+    def _add_scrollable_tab(
+        self, title: str, glyph: str, panel: QWidget
+    ) -> tuple[int, QScrollArea]:
+        scroll = self._scrollable_tab(panel)
+        return self._tabs.addTab(scroll, glyph_icon(glyph), title), scroll
+
+    def _build_maintenance_panel(self) -> QWidget:
+        container = QWidget()
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self._maintenance_tabs = QTabWidget()
+        for caption, tooltip, panel in (
+            ("Пароль", "Пароль настроек", self._build_password_panel()),
+            (
+                "Журналы",
+                "Технические журналы",
+                self._build_diagnostics_panel(),
+            ),
+            ("Обновления", "Обновления программы", self._build_updates_panel()),
+            ("Перенос", "Перенос настроек", self._build_transfer_panel()),
+        ):
+            index = self._maintenance_tabs.addTab(self._scrollable_tab(panel), caption)
+            self._maintenance_tabs.setTabToolTip(index, tooltip)
+            if caption == "Пароль":
+                self._password_tab = index
+            elif caption == "Журналы":
+                self._diagnostics_tab = index
+            elif caption == "Обновления":
+                self._updates_tab = index
+            elif caption == "Перенос":
+                self._transfer_tab = index
+        layout.addWidget(self._maintenance_tabs)
+        return container
 
     def _build_auth(self) -> QFrame:
         panel = QFrame()
@@ -457,12 +495,20 @@ class SettingsPage(QWidget):
             self._profile_edits[key] = edit_field
         for field in (self._profile_id, *self._profile_edits.values()):
             field.textChanged.connect(lambda _text: self._mark_form_edited("profile"))
-        self._profile_zero_price = QCheckBox(ZERO_PRICE_LABEL)
-        self._profile_zero_price.setToolTip(ZERO_PRICE_HELP)
-        self._profile_zero_price.toggled.connect(
-            lambda _checked: self._mark_form_edited("profile")
+        self._profile_price_policies = PricePolicyFields()
+        self._profile_edits["prices_entity"].textChanged.connect(
+            lambda entity: self._profile_price_policies.show_units(
+                entity.strip() == UNF_PRICES
+            )
         )
-        form.addRow(self._profile_zero_price)
+        for policy in (
+            self._profile_price_policies.missing,
+            self._profile_price_policies.wrong_unit,
+        ):
+            policy.currentIndexChanged.connect(
+                lambda _index: self._mark_form_edited("profile")
+            )
+        form.addRow(self._profile_price_policies)
         form.addRow(
             self._form_buttons(
                 "Сохранить ассортимент", self._save_profile, self._cancel_profile
@@ -493,14 +539,17 @@ class SettingsPage(QWidget):
         self._scale_hint.setWordWrap(True)
         self._scale_hint.setObjectName("subtitle")
         layout.addWidget(self._scale_hint)
-        row = QHBoxLayout()
-        self._scale_list = QListWidget()
-        self._scale_list.setMinimumHeight(110)
-        self._scale_list.itemSelectionChanged.connect(self._update_actions_enabled)
-        row.addWidget(self._scale_list, 1)
-        side = QVBoxLayout()
+        actions = QVBoxLayout()
+        actions.setContentsMargins(0, 0, 0, 0)
+        actions.setSpacing(6)
+
+        management = QHBoxLayout()
         self._scale_add = icon_button("Добавить весы…", "add", "primaryButton")
         self._scale_add.clicked.connect(lambda: self._open_scale_form(None))
+        management.addWidget(self._scale_add)
+        edit = icon_button("Изменить…", "edit", "secondaryButton")
+        edit.clicked.connect(self._edit_scale)
+        management.addWidget(edit)
         self._scale_groups_button = icon_button(
             "Группы весов…", "select", "secondaryButton"
         )
@@ -509,36 +558,45 @@ class SettingsPage(QWidget):
             "Именованные группы сохранённых весов. Настройка не запускает выгрузку."
         )
         self._scale_groups_button.clicked.connect(self._open_scale_groups)
-        side.addWidget(self._scale_add)
-        side.addWidget(self._scale_groups_button)
-        edit = icon_button("Изменить…", "edit", "secondaryButton")
-        edit.clicked.connect(self._edit_scale)
-        remove = icon_button("Удалить из программы", "remove", "dangerButton")
-        remove.clicked.connect(self._remove_scale)
-        side.addWidget(edit)
+        management.addWidget(self._scale_groups_button)
+        management.addStretch(1)
+        actions.addLayout(management)
+
+        checks = QHBoxLayout()
         self._scale_check = icon_button("Проверить связь", "diagnostics")
         self._scale_check.setToolTip("Проверить, отвечают ли весы. Данные не меняются.")
         self._scale_check.clicked.connect(self._check_selected_scale)
-        side.addWidget(self._scale_check)
+        checks.addWidget(self._scale_check)
         self._scale_plan = icon_button("План записи…", "view", "secondaryButton")
         self._scale_plan.setToolTip(
             "Сравнить товары и цены из 1С с каталогом выбранных весов без записи."
         )
         self._scale_plan.clicked.connect(self._run_write_plan)
-        side.addWidget(self._scale_plan)
+        checks.addWidget(self._scale_plan)
         self._scale_diagnose = icon_button("Диагностика связи…", "diagnostics")
         self._scale_diagnose.setToolTip(
             "Прочитать существующий ПЛУ без записи и получить подробный отчёт."
         )
         self._scale_diagnose.clicked.connect(self._open_scale_diagnostics)
-        side.addWidget(self._scale_diagnose)
-        side.addWidget(remove)
-        side.addStretch(1)
-        row.addLayout(side)
-        layout.addLayout(row)
-        self._label_check = icon_button("Контрольная этикетка…", "success")
+        checks.addWidget(self._scale_diagnose)
+        checks.addStretch(1)
+        actions.addLayout(checks)
+
+        confirmation = QHBoxLayout()
+        self._label_check = icon_button("Подтвердить контрольную этикетку…", "success")
         self._label_check.clicked.connect(self._confirm_control_label)
-        layout.addWidget(self._label_check)
+        confirmation.addWidget(self._label_check)
+        confirmation.addStretch(1)
+        remove = icon_button("Удалить из программы", "remove", "dangerButton")
+        remove.clicked.connect(self._remove_scale)
+        confirmation.addWidget(remove)
+        actions.addLayout(confirmation)
+        layout.addLayout(actions)
+
+        self._scale_list = QListWidget()
+        self._scale_list.setMinimumHeight(110)
+        self._scale_list.itemSelectionChanged.connect(self._update_actions_enabled)
+        layout.addWidget(self._scale_list, 1)
 
         self._write_plan_dialog = QDialog(self)
         self._write_plan_dialog.setWindowTitle("План записи без изменений на весах")
@@ -565,17 +623,11 @@ class SettingsPage(QWidget):
 
         self._scale_form = QWidget()
         form = self._form(self._scale_form)
-        advanced = QWidget()
-        advanced_form = self._form(advanced)
         self._scale_edits: dict[str, QLineEdit] = {}
-        for field_layout, fields in (
-            (form, SCALE_FIELDS),
-            (advanced_form, SCALE_ADVANCED_FIELDS),
-        ):
-            for key, label in fields:
-                edit_field = QLineEdit()
-                field_layout.addRow(label, edit_field)
-                self._scale_edits[key] = edit_field
+        for key, label in SCALE_FIELDS:
+            edit_field = QLineEdit()
+            form.addRow(label, edit_field)
+            self._scale_edits[key] = edit_field
         self._scale_transport = QComboBox()
         for transport, name in SCALE_TRANSPORT_NAMES.items():
             self._scale_transport.addItem(name, transport)
@@ -602,74 +654,18 @@ class SettingsPage(QWidget):
             lambda _text: self._mark_form_edited("scale")
         )
         form.addRow("Пароль (пусто — оставить прежний)", self._scale_password)
-        self._scale_advanced_button = icon_button(
-            "Расширенные параметры весов", "settings"
-        )
-        self._scale_advanced_button.setCheckable(True)
-        self._scale_advanced_button.toggled.connect(advanced.setVisible)
-        form.addRow(self._scale_advanced_button)
-        form.addRow(advanced)
-        advanced.hide()
-        self._scale_batch = QCheckBox("Записывать товары блоками")
-        self._scale_batch.setToolTip(
-            "Записывать изменённые товары группами до шести, строки описаний "
-            "группами до восьми."
-        )
-        self._scale_batch.toggled.connect(
-            lambda _checked: self._mark_form_edited("scale")
-        )
-        advanced_form.addRow(self._scale_batch)
-        self._scale_fast_load = QCheckBox("Использовать режим быстрой загрузки")
-        self._scale_fast_load.setToolTip(
-            "На время записи и сверки весы приостанавливают взвешивание и печать. "
-            "Для массовой выгрузки можно сочетать с записью блоками."
-        )
-        self._scale_fast_load.toggled.connect(
-            lambda _checked: self._mark_form_edited("scale")
-        )
-        advanced_form.addRow(self._scale_fast_load)
-        self._scale_upload_descriptions = QCheckBox("Выгружать описания товаров")
-        self._scale_upload_descriptions.setToolTip(
-            "Требуется раскладка с сообщениями. Приложение использует номер ПЛУ "
-            "как номер сообщения. Эти номера должны быть зарезервированы под "
-            "описания и не использоваться другими товарами."
-        )
-        self._scale_upload_descriptions.toggled.connect(
-            lambda _checked: self._mark_form_edited("scale")
-        )
-        advanced_form.addRow(self._scale_upload_descriptions)
-        self._scale_verify_plu = QCheckBox("Сверять ПЛУ после записи")
-        self._scale_verify_messages = QCheckBox("Сверять описания после записи")
-        for checkbox in (self._scale_verify_plu, self._scale_verify_messages):
-            checkbox.setToolTip(
-                "Без сверки результат определяется по ответу весов на команду записи."
-            )
-            checkbox.toggled.connect(lambda _checked: self._mark_form_edited("scale"))
-            advanced_form.addRow(checkbox)
-        self._scale_verify_item_code = QCheckBox("Проверять уникальность кода товара")
-        self._scale_verify_item_code.setToolTip(
-            "Искать код товара в каталоге весов перед записью. Если снять галочку, "
-            "проверка занятой ячейки ПЛУ останется, но один и тот же код может "
-            "оказаться в разных ячейках."
-        )
-        self._scale_verify_item_code.toggled.connect(
-            lambda _checked: self._mark_form_edited("scale")
-        )
-        advanced_form.addRow(self._scale_verify_item_code)
-        self._scale_lookup_new_only = QCheckBox(
-            "Искать код товара только для новых ПЛУ"
-        )
-        self._scale_lookup_new_only.setToolTip(
-            "Если в ячейке ПЛУ уже записан правильный код, пропустить поиск по "
-            "всей базе. Для пустых ячеек поиск по коду выполняется всегда."
-        )
-        self._scale_lookup_new_only.toggled.connect(
-            lambda _checked: self._mark_form_edited("scale")
-        )
-        advanced_form.addRow(self._scale_lookup_new_only)
-        self._scale_verify_item_code.toggled.connect(
-            self._scale_lookup_new_only.setEnabled
-        )
+
+        advanced = QWidget()
+        advanced_layout = QVBoxLayout(advanced)
+        advanced_layout.setContentsMargins(0, 0, 0, 0)
+        advanced_layout.setSpacing(10)
+
+        connection_group, connection_layout = self._scale_group("Связь")
+        connection_form = self._form()
+        for key, label in SCALE_ADVANCED_FIELDS:
+            edit_field = QLineEdit()
+            connection_form.addRow(label, edit_field)
+            self._scale_edits[key] = edit_field
         self._scale_udp_read_retries = QComboBox()
         for retries in range(MAX_UDP_READ_RETRIES + 1):
             self._scale_udp_read_retries.addItem(str(retries), retries)
@@ -685,9 +681,106 @@ class SettingsPage(QWidget):
                 self._scale_transport.currentData() == ScaleTransport.UDP.value
             )
         )
-        advanced_form.addRow(
+        connection_form.addRow(
             "Повторы чтения при таймауте UDP", self._scale_udp_read_retries
         )
+        connection_layout.addLayout(connection_form)
+        advanced_layout.addWidget(connection_group)
+
+        writing_group, writing_layout = self._scale_group("Запись на весы")
+        self._scale_batch = QCheckBox("Записывать товары блоками")
+        self._scale_batch.setToolTip(
+            "Записывать изменённые товары группами до шести, строки описаний "
+            "группами до восьми."
+        )
+        self._scale_batch.toggled.connect(
+            lambda _checked: self._mark_form_edited("scale")
+        )
+        writing_layout.addWidget(self._scale_batch)
+        self._scale_fast_load = QCheckBox("Использовать режим быстрой загрузки")
+        self._scale_fast_load.setToolTip(
+            "На время записи и сверки весы приостанавливают взвешивание и печать. "
+            "Для массовой выгрузки можно сочетать с записью блоками."
+        )
+        self._scale_fast_load.toggled.connect(
+            lambda _checked: self._mark_form_edited("scale")
+        )
+        writing_layout.addWidget(self._scale_fast_load)
+        self._scale_fast_load_warning = QLabel(
+            "Внимание: на время записи и сверки весы приостанавливают взвешивание "
+            "и печать. Для массовой выгрузки режим можно сочетать с записью "
+            "блоками. Если связь прервётся и режим не выключится автоматически, "
+            "нажмите «Отмена» на весах. Настройка действует только для этих весов."
+        )
+        self._scale_fast_load_warning.setObjectName("detail")
+        self._scale_fast_load_warning.setTextFormat(Qt.TextFormat.PlainText)
+        self._scale_fast_load_warning.setWordWrap(True)
+        self._scale_fast_load_warning.hide()
+        self._scale_fast_load.toggled.connect(self._scale_fast_load_warning.setVisible)
+        writing_layout.addWidget(self._scale_fast_load_warning)
+        self._scale_upload_descriptions = QCheckBox("Выгружать описания товаров")
+        self._scale_upload_descriptions.setToolTip(
+            "Требуется раскладка с сообщениями. Приложение использует номер ПЛУ "
+            "как номер сообщения. Эти номера должны быть зарезервированы под "
+            "описания и не использоваться другими товарами."
+        )
+        self._scale_upload_descriptions.toggled.connect(
+            lambda _checked: self._mark_form_edited("scale")
+        )
+        writing_layout.addWidget(self._scale_upload_descriptions)
+        advanced_layout.addWidget(writing_group)
+
+        checks_group, checks_layout = self._scale_group("Проверки")
+        self._scale_verify_plu = QCheckBox("Сверять ПЛУ после записи")
+        self._scale_verify_messages = QCheckBox("Сверять описания после записи")
+        for checkbox in (self._scale_verify_plu, self._scale_verify_messages):
+            checkbox.setToolTip(
+                "Без сверки результат определяется по ответу весов на команду записи."
+            )
+            checkbox.toggled.connect(lambda _checked: self._mark_form_edited("scale"))
+            checks_layout.addWidget(checkbox)
+        self._scale_verify_messages.setToolTip(
+            "Доступно при включённой выгрузке описаний товаров. Без сверки результат "
+            "определяется по ответу весов на команду записи."
+        )
+        self._scale_verify_messages.setEnabled(False)
+        self._scale_upload_descriptions.toggled.connect(
+            self._scale_verify_messages.setEnabled
+        )
+        self._scale_verify_item_code = QCheckBox("Проверять уникальность кода товара")
+        self._scale_verify_item_code.setToolTip(
+            "Искать код товара в каталоге весов перед записью. Если снять галочку, "
+            "проверка занятой ячейки ПЛУ останется, но один и тот же код может "
+            "оказаться в разных ячейках."
+        )
+        self._scale_verify_item_code.toggled.connect(
+            lambda _checked: self._mark_form_edited("scale")
+        )
+        checks_layout.addWidget(self._scale_verify_item_code)
+        self._scale_lookup_new_only = QCheckBox(
+            "Искать код товара только для новых ПЛУ"
+        )
+        self._scale_lookup_new_only.setToolTip(
+            "Если в ячейке ПЛУ уже записан правильный код, пропустить поиск по "
+            "всей базе. Для пустых ячеек поиск по коду выполняется всегда."
+        )
+        self._scale_lookup_new_only.toggled.connect(
+            lambda _checked: self._mark_form_edited("scale")
+        )
+        checks_layout.addWidget(self._scale_lookup_new_only)
+        self._scale_verify_item_code.toggled.connect(
+            self._scale_lookup_new_only.setEnabled
+        )
+        advanced_layout.addWidget(checks_group)
+
+        self._scale_advanced_button = icon_button(
+            "Расширенные параметры весов", "settings"
+        )
+        self._scale_advanced_button.setCheckable(True)
+        self._scale_advanced_button.toggled.connect(advanced.setVisible)
+        form.addRow(self._scale_advanced_button)
+        form.addRow(advanced)
+        advanced.hide()
         form.addRow(
             self._form_buttons("Сохранить весы", self._save_scale, self._cancel_scale)
         )
@@ -1161,7 +1254,7 @@ class SettingsPage(QWidget):
         self.update_preferences_saved.emit()
 
     def _build_diagnostics_panel(self) -> QFrame:
-        panel, layout = self._panel("Диагностика")
+        panel, layout = self._panel("Технические журналы")
         hint = QLabel(
             "Здесь настраиваются технические журналы. Изменения действуют "
             "со следующей операции; сводки в журнале кассира сохраняются "
@@ -1258,6 +1351,19 @@ class SettingsPage(QWidget):
         heading.setFont(font)
         layout.addWidget(heading)
         return panel, layout
+
+    @staticmethod
+    def _scale_group(title: str) -> tuple[QWidget, QVBoxLayout]:
+        group = QWidget()
+        layout = QVBoxLayout(group)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+        heading = QLabel(title)
+        font = heading.font()
+        font.setBold(True)
+        heading.setFont(font)
+        layout.addWidget(heading)
+        return group, layout
 
     @staticmethod
     def _form(parent: QWidget | None = None) -> QFormLayout:
@@ -1597,6 +1703,7 @@ class SettingsPage(QWidget):
                 values.update(
                     {f"prices_{name}": value for name, value in prices.items()}
                 )
+            self._profile_price_policies.load(values)
         except ValueError as error:
             self._set_error(self._profile_error, str(error))
             return
@@ -1607,7 +1714,6 @@ class SettingsPage(QWidget):
         self._profile_id.clear()
         for field, edit in self._profile_edits.items():
             edit.setText(str(values.get(field, "")))
-        self._profile_zero_price.setChecked(values.get("upload_zero_price") is True)
         self._edited_forms.discard("profile")
         self._set_error(self._profile_error, "")
         self._profile_form.show()
@@ -1638,10 +1744,7 @@ class SettingsPage(QWidget):
                     target.pop(field, None)
             if prices:
                 candidate["prices"] = prices
-            if self._profile_zero_price.isChecked():
-                candidate["upload_zero_price"] = True
-            else:
-                candidate.pop("upload_zero_price", None)
+            self._profile_price_policies.save_to(candidate)
             self._persist(profiles={**self._profiles, name: candidate})
         except (OSError, ValueError) as error:
             self._set_error(self._profile_error, describe_error(error))
@@ -1782,6 +1885,7 @@ class SettingsPage(QWidget):
         self._scale_enabled.setCurrentText(str(values["enabled"]))
         self._scale_batch.setChecked(values["batch_upload"] is True)
         self._scale_fast_load.setChecked(values["fast_load"] is True)
+        self._scale_fast_load_warning.setVisible(self._scale_fast_load.isChecked())
         self._scale_upload_descriptions.setChecked(
             values.get("upload_descriptions") is True
         )
@@ -1793,11 +1897,17 @@ class SettingsPage(QWidget):
         self._scale_verify_messages.setChecked(
             values.get("verify_messages", True) is True
         )
+        self._scale_verify_messages.setEnabled(
+            self._scale_upload_descriptions.isChecked()
+        )
         retries_index = self._scale_udp_read_retries.findData(
             values["udp_read_retries"]
         )
         self._scale_udp_read_retries.setCurrentIndex(
             retries_index if retries_index >= 0 else DEFAULT_UDP_READ_RETRIES
+        )
+        self._scale_udp_read_retries.setEnabled(
+            self._scale_transport.currentData() == ScaleTransport.UDP.value
         )
         self._scale_password.clear()
         self._scale_advanced_button.setChecked(False)
@@ -2040,10 +2150,11 @@ class SettingsPage(QWidget):
         if (
             QMessageBox.question(
                 self,
-                "Контрольная этикетка",
-                "Выгрузите тестовый ассортимент обычной кнопкой, затем напечатайте "
-                "этикетку на выбранных весах. Сверьте название и цену за кг, "
-                "отсканируйте этикетку на кассе и проверьте, что распознан тот же товар.\n\n"
+                "Подтверждение контрольной этикетки",
+                "Программа не печатает этикетки. Выгрузите тестовый ассортимент "
+                "обычной кнопкой, затем напечатайте этикетку на выбранных весах. "
+                "Сверьте название и цену за кг, отсканируйте этикетку на кассе и "
+                "проверьте, что распознан тот же товар.\n\n"
                 "Вы выполнили эту проверку для выбранных весов?",
                 yes | no,
                 no,
@@ -2161,7 +2272,8 @@ class SettingsPage(QWidget):
             and scale.get("enabled", True)
         )
         self._label_check.setToolTip(
-            "Подтвердить печать и сканирование пробной этикетки."
+            "Отметить, что пробная этикетка напечатана и проверена на кассе. "
+            "Кнопка ничего не печатает и не записывает на весы."
             if self._label_check.isEnabled()
             else "Сначала выберите включённые весы и проверьте связь."
         )
@@ -2237,14 +2349,14 @@ class SettingsPage(QWidget):
             "Изменить подключение…" if has_source else "Подключить 1С…"
         )
         self._profile_hint.setText(
-            "Сначала сохраните подключение на вкладке «Подключение к 1С»."
+            "Сначала сохраните подключение на вкладке «1С»."
             if not has_source
             else "Создайте первый ассортимент, чтобы назначить его весам."
             if not self._profiles
             else "Выберите ассортимент, чтобы посмотреть товары или изменить отбор."
         )
         self._scale_hint.setText(
-            "Сначала создайте ассортимент на соседней вкладке."
+            "Сначала создайте ассортимент на вкладке «Ассортимент»."
             if not self._profiles
             else "Добавьте весы и выберите, какой ассортимент на них выгружать."
             if not self._scales

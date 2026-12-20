@@ -48,6 +48,7 @@ def settings_data() -> dict[str, Any]:
                 "code": "Code",
                 "name": "Description",
                 "product_key": "Ref_Key",
+                "missing_price": "skip",
                 "prices": {
                     "entity": "InformationRegister_Prices",
                     "product_key": "Nomenclature_Key",
@@ -55,6 +56,7 @@ def settings_data() -> dict[str, Any]:
                     "filter": "PriceType eq 'Retail'",
                     "period": "Period",
                     "missing_kg_price": "skip",
+                    "wrong_unit_price": "stop",
                     "comment": "unknown prices field",
                 },
             },
@@ -118,6 +120,7 @@ def test_export_is_versioned_sanitized_and_uses_placeholder_refs(
     assert retail["upload_zero_price"] is True
     assert retail["selected_products"] == [PRODUCT_1, PRODUCT_2]
     assert "comment" not in retail
+    assert raw["profiles"]["priced"]["missing_price"] == "skip"
     assert raw["profiles"]["priced"]["prices"] == {
         "entity": "InformationRegister_Prices",
         "product_key": "Nomenclature_Key",
@@ -125,6 +128,7 @@ def test_export_is_versioned_sanitized_and_uses_placeholder_refs(
         "filter": "PriceType eq 'Retail'",
         "period": "Period",
         "missing_kg_price": "skip",
+        "wrong_unit_price": "stop",
     }
 
     counter = raw["scales"]["counter"]

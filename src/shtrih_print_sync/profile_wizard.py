@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QFormLayout,
+    QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -23,6 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 from .catalog import LABEL_NAME_LENGTH, CatalogResult, Product
+from .config import MissingPrice, load_price_policies
 from .icons import glyph_icon, icon_button
 from .odata import UNF_CATALOG, UNF_PRICES, UNF_SKU
 from .profile_discovery import (
@@ -42,10 +44,9 @@ from .profile_discovery import (
 
 type DraftProfile = tuple[str, dict[str, object]]
 
-ZERO_PRICE_LABEL = "Выгружать товары с нулевой или отсутствующей ценой"
 ZERO_PRICE_HELP = (
-    "Если цены нет, на весы будет записано 0,00 ₽/кг. Это может заменить "
-    "прежнюю цену ПЛУ. При нулевой стоимости обычная этикетка не печатается."
+    "Режим разрешает и явную нулевую цену. Ноль может заменить прежнюю цену ПЛУ; "
+    "при нулевой стоимости обычная этикетка не печатается."
 )
 
 _OWN_PROFILE_FIELDS = frozenset(
@@ -57,6 +58,7 @@ _OWN_PROFILE_FIELDS = frozenset(
         "code",
         "price",
         "upload_zero_price",
+        "missing_price",
         "product_key",
         "prices",
         "code_source",
@@ -65,9 +67,77 @@ _OWN_PROFILE_FIELDS = frozenset(
         "selected_products",
     }
 )
-_OWN_PRICE_FIELDS = frozenset(
-    {"entity", "product_key", "value", "filter", "period", "missing_kg_price"}
-)
+_OWN_PRICE_FIELDS = frozenset({"entity", "product_key", "value", "filter", "period"})
+
+
+class PricePolicyFields(QWidget):
+    """Одинаковый выбор действий с ценами в мастере и ручном редакторе."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.form = QFormLayout(self)
+        self.form.setContentsMargins(0, 0, 0, 0)
+        self.form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        self.missing = QComboBox()
+        self.missing.addItem("Остановить выгрузку", MissingPrice.STOP.value)
+        self.missing.addItem("Пропустить товар", MissingPrice.SKIP.value)
+        self.missing.addItem("Записать 0,00 ₽/кг", MissingPrice.ZERO.value)
+        self.form.addRow("Если цена отсутствует", self.missing)
+        self.wrong_unit = QComboBox()
+        self.wrong_unit.addItem("Остановить выгрузку", "stop")
+        self.wrong_unit.addItem("Пропустить товар", "skip")
+        self.wrong_unit.setToolTip(
+            "Цена в другой единице не заменяется нулём. "
+            "При пропуске прежняя запись ПЛУ на весах сохраняется."
+        )
+        self.form.addRow("Если цена не за кг", self.wrong_unit)
+        self.hint = QLabel()
+        self.hint.setObjectName("subtitle")
+        self.hint.setWordWrap(True)
+        self.form.addRow(self.hint)
+        self.missing.currentIndexChanged.connect(self._update_hint)
+        self._update_hint()
+        self.show_units(False)
+
+    def _update_hint(self) -> None:
+        hint = {
+            MissingPrice.ZERO: ZERO_PRICE_HELP,
+            MissingPrice.SKIP: "При пропуске прежняя запись ПЛУ на весах сохраняется.",
+        }.get(self.missing.currentData(), "")
+        self.hint.setText(hint)
+        self.hint.setVisible(bool(hint))
+
+    def show_units(self, visible: bool) -> None:
+        self.form.setRowVisible(self.wrong_unit, visible)
+
+    def load(self, profile: dict[str, object]) -> None:
+        prices = profile.get("prices")
+        missing, skip_wrong_unit = load_price_policies(
+            profile, prices if isinstance(prices, dict) else {}
+        )
+        self.missing.setCurrentIndex(self.missing.findData(missing.value))
+        self.wrong_unit.setCurrentIndex(1 if skip_wrong_unit else 0)
+
+    def save_to(self, profile: dict[str, object]) -> None:
+        profile.pop("upload_zero_price", None)
+        missing = self.missing.currentData()
+        if missing == MissingPrice.STOP:
+            profile.pop("missing_price", None)
+        else:
+            profile["missing_price"] = missing
+
+        prices = profile.get("prices")
+        if isinstance(prices, dict):
+            prices.pop("missing_kg_price", None)
+            if (
+                prices.get("entity") == UNF_PRICES
+                and self.wrong_unit.currentData() == "skip"
+            ):
+                prices["wrong_unit_price"] = "skip"
+            else:
+                prices.pop("wrong_unit_price", None)
+            if not prices:
+                profile.pop("prices")
 
 
 def product_table() -> QTableWidget:
@@ -264,19 +334,18 @@ class ProfileWizard(QWidget):
         self.assortment_panel.hide()
         layout.addWidget(self.assortment_panel)
 
+        price_section = QGroupBox("Цена за кг")
+        price_layout = QVBoxLayout(price_section)
         price_source = self._form()
         self.price_mode = QComboBox()
         self.price_mode.addItems(["Цена в карточке товара", "Отдельный набор цен"])
-        price_source.addRow("Откуда берём цену за кг", self.price_mode)
-        self.upload_zero_price = QCheckBox(ZERO_PRICE_LABEL)
-        self.upload_zero_price.setToolTip(ZERO_PRICE_HELP)
-        price_source.addRow(self.upload_zero_price)
-        layout.addLayout(price_source)
+        price_source.addRow("Источник цены", self.price_mode)
+        price_layout.addLayout(price_source)
 
         self.inline = QWidget()
         self.inline_price = QComboBox()
-        self._form(self.inline).addRow("Цена за кг", self.inline_price)
-        layout.addWidget(self.inline)
+        self._form(self.inline).addRow("Поле с ценой", self.inline_price)
+        price_layout.addWidget(self.inline)
 
         self.separate = QWidget()
         external = self._form(self.separate)
@@ -290,15 +359,6 @@ class ProfileWizard(QWidget):
         external.addRow(self.kind_hint)
         self.latest_price = QCheckBox("Брать последнюю цену на текущую дату")
         external.addRow(self.latest_price)
-        self.skip_without_kg_price = QCheckBox("Пропускать товары без цены за кг")
-        self.skip_without_kg_price.setToolTip(
-            "Пропускать, если цена не найдена или при проверке единицы выяснилось, "
-            "что цена указана не за килограмм. "
-            "Если включена выгрузка с нулевой ценой, товары без цены выгружаются с 0,00, "
-            "а товары с ценой в другой единице по-прежнему пропускаются. "
-            "Ранее записанные на весы данные этих товаров сохранятся."
-        )
-        external.addRow(self.skip_without_kg_price)
         self.price_technical = QWidget()
         price_settings = QVBoxLayout(self.price_technical)
         price_settings.setContentsMargins(0, 0, 0, 0)
@@ -319,7 +379,10 @@ class ProfileWizard(QWidget):
         self.price_mapping.toggled.connect(price_fields.setVisible)
         price_fields.hide()
         technical_layout.addWidget(self.price_technical)
-        layout.addWidget(self.separate)
+        price_layout.addWidget(self.separate)
+        self.price_policies = PricePolicyFields()
+        price_layout.addWidget(self.price_policies)
+        layout.addWidget(price_section)
 
         self.shorten_names = QCheckBox(
             f"Сокращать названия длиннее {LABEL_NAME_LENGTH} символов для этикеток"
@@ -401,14 +464,14 @@ class ProfileWizard(QWidget):
         self.use_sku.toggled.connect(self._sku_changed)
         self.exchange_rule.textChanged.connect(self._sku_changed)
         self.latest_price.toggled.connect(self.invalidate)
-        self.skip_without_kg_price.toggled.connect(self.invalidate)
-        self.upload_zero_price.toggled.connect(self.invalidate)
         self.shorten_names.toggled.connect(self.invalidate)
         for combo in (
             *self.goods.values(),
             *self.external.values(),
             self.inline_price,
             self.price_kind,
+            self.price_policies.missing,
+            self.price_policies.wrong_unit,
         ):
             combo.currentIndexChanged.connect(self.invalidate)
         for field in (self.profile_name, self.custom_goods, self.custom_prices):
@@ -455,6 +518,8 @@ class ProfileWizard(QWidget):
             self.register,
             self.inline_price,
             self.price_kind,
+            self.price_policies.missing,
+            self.price_policies.wrong_unit,
             *self.goods.values(),
             *self.external.values(),
         )
@@ -462,8 +527,6 @@ class ProfileWizard(QWidget):
             self.use_sku,
             self.latest_price,
             self.shorten_names,
-            self.skip_without_kg_price,
-            self.upload_zero_price,
         )
         return (
             *(field.text() for field in fields),
@@ -496,10 +559,7 @@ class ProfileWizard(QWidget):
         self.custom_prices.clear()
         self.exchange_rule.clear()
         self.shorten_names.setChecked(False)
-        self.skip_without_kg_price.setChecked(False)
-        self.upload_zero_price.setChecked(
-            self._existing.get("upload_zero_price") is True
-        )
+        self.price_policies.load(self._existing)
         self.advanced_button.setChecked(False)
         self.product_search.clear()
         self.product_list.clear()
@@ -579,9 +639,6 @@ class ProfileWizard(QWidget):
             self._choose(self.external["price_value"], prices.get("value"))
             self._apply_price_filter(prices.get("filter"))
             self.latest_price.setChecked(bool(self._text(prices.get("period"))))
-            self.skip_without_kg_price.setChecked(
-                prices.get("missing_kg_price") == "skip"
-            )
         else:
             self.price_mode.setCurrentIndex(0)
             self._choose(self.inline_price, existing.get("price"))
@@ -685,6 +742,7 @@ class ProfileWizard(QWidget):
             kind.key for kind in kinds if kind.title.casefold() == "розничная цена"
         ]
         unf = selected(self.register) == UNF_PRICES
+        self.price_policies.show_units(unf and self.price_mode.currentIndex() == 1)
         set_options(
             self.price_kind,
             ((kind.key, kind.title) for kind in kinds),
@@ -745,6 +803,9 @@ class ProfileWizard(QWidget):
         self.separate.setVisible(external)
         self.price_technical.setVisible(external)
         self.custom_prices.setEnabled(external)
+        self.price_policies.show_units(
+            external and selected(self.register) == UNF_PRICES
+        )
         self.invalidate()
 
     def _assortment_changed(self) -> None:
@@ -896,8 +957,6 @@ class ProfileWizard(QWidget):
             candidate.update(product_fields)
         if self.shorten_names.isChecked():
             candidate["long_names"] = "shorten"
-        if self.upload_zero_price.isChecked():
-            candidate["upload_zero_price"] = True
         if self.price_mode.currentIndex() == 0:
             price = selected(self.inline_price)
             if not price:
@@ -911,6 +970,7 @@ class ProfileWizard(QWidget):
             else:
                 product_key = None
             candidate.update(self._separate_prices(product_key))
+        self.price_policies.save_to(candidate)
         if self._specific() and require_selection:
             if not self._selected_products:
                 raise ValueError(
@@ -955,8 +1015,6 @@ class ProfileWizard(QWidget):
             ):
                 period = self._text(source.get("period"))
             prices["period"] = period
-        if self.skip_without_kg_price.isChecked():
-            prices["missing_kg_price"] = "skip"
         if kind:
             predicate = f"{kind_fields[0]} eq guid'{kind}'"
             prices["filter"] = f"{predicate} and ({custom})" if custom else predicate
@@ -981,7 +1039,7 @@ class ProfileWizard(QWidget):
                 price += f" ({self.price_kind.currentText()})"
         else:
             price = f"поле товара {profile.get('price')}"
-        if profile.get("upload_zero_price"):
+        if profile.get("missing_price") == MissingPrice.ZERO:
             price += "\nЕсли цены нет, на весы уйдёт 0,00 ₽/кг взамен прежней цены ПЛУ."
         self.review_sources.setText(f"{codes}\nЦена за кг: {price}")
         self.preview.show_catalog(catalog)

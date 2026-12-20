@@ -16,7 +16,7 @@ from .catalog import (
     price_to_kopecks,
     validate_catalog,
 )
-from .config import Prices, Profile, iana_timezone
+from .config import MissingPrice, Prices, Profile, iana_timezone
 from .diagnostics import Trace, step
 
 type Row = Mapping[str, object]
@@ -325,7 +325,7 @@ async def read_prices(
             if row["ЕдиницаИзмерения_Type"] != f"StandardODATA.{UNIT_CATALOG}"
             or str(row["ЕдиницаИзмерения"]).lower() not in kilos
         }
-        if wrong_units and not source.skip_without_kg_price:
+        if wrong_units and not source.skip_wrong_unit:
             examples = ", ".join(sorted(str(names[key]) for key in wrong_units)[:5])
             raise ValueError(
                 f"Последняя цена указана не за килограмм у товаров "
@@ -495,22 +495,27 @@ def validate_products(
                 if key not in codes:
                     raise ValueError("Не найден SKU без характеристики и партии.")
                 plu, code = codes[key]
-            if profile.prices:
-                price = prices.get(key)
-                if key in wrong_units or (
-                    price is None and not profile.upload_zero_price
-                ):
-                    reason = (
-                        "цена указана не за килограмм"
-                        if key in wrong_units
-                        else "не найдена цена по выбранному виду и отбору"
-                    )
-                    if profile.prices.skip_without_kg_price:
-                        skipped.append(f"ПЛУ {plu} «{name.strip()}»: {reason}")
-                        continue
-                    raise ValueError(f"{reason.capitalize()}.")
-            else:
-                price = row[profile.price] if profile.price else None
+            price = prices.get(key) if profile.prices else row.get(profile.price or "")
+            if profile.prices and key in wrong_units:
+                if not profile.prices.skip_wrong_unit:
+                    raise ValueError("Цена указана не за килограмм.")
+                skipped.append(
+                    f"ПЛУ {plu} «{name.strip()}»: цена указана не за килограмм"
+                )
+                continue
+            allow_zero = profile.missing_price is MissingPrice.ZERO
+            if not allow_zero and (
+                price is None or (isinstance(price, str) and not price.strip())
+            ):
+                reason = (
+                    "не найдена цена по выбранному виду и отбору"
+                    if profile.prices
+                    else "не указана цена за кг"
+                )
+                if profile.missing_price is MissingPrice.SKIP:
+                    skipped.append(f"ПЛУ {plu} «{name.strip()}»: {reason}")
+                    continue
+                raise ValueError(f"{reason.capitalize()}.")
             label_name = name.strip()
             if profile.shorten_names and len(label_name) > LABEL_NAME_LENGTH:
                 label_name = label_name[: LABEL_NAME_LENGTH - 3].rstrip() + "..."
@@ -528,7 +533,7 @@ def validate_products(
                     plu,
                     code,
                     label_name,
-                    price_to_kopecks(price, allow_zero=profile.upload_zero_price),
+                    price_to_kopecks(price, allow_zero=allow_zero),
                     shelf_life,
                     description,
                 )

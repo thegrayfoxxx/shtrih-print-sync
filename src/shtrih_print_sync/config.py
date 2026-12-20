@@ -44,7 +44,13 @@ class Prices:
     value: str
     filter: str | None
     period: str | None = None
-    skip_without_kg_price: bool = False
+    skip_wrong_unit: bool = False
+
+
+class MissingPrice(StrEnum):
+    STOP = "stop"
+    SKIP = "skip"
+    ZERO = "zero"
 
 
 @dataclass(frozen=True)
@@ -62,7 +68,7 @@ class Profile:
     sku_as_plu: bool = False
     selected_products: tuple[str, ...] | None = None
     title: str | None = None
-    upload_zero_price: bool = False
+    missing_price: MissingPrice = MissingPrice.STOP
 
 
 class ScaleTransport(StrEnum):
@@ -193,15 +199,48 @@ def load_source(table: Mapping[str, object]) -> Source:
     )
 
 
+def load_price_policies(
+    table: Mapping[str, object], prices: Mapping[str, object]
+) -> tuple[MissingPrice, bool]:
+    # Профили 0.4.0: missing_kg_price управлял и пропусками, и единицей цены.
+    legacy_zero = table.get("upload_zero_price", False)
+    if not isinstance(legacy_zero, bool):
+        raise ValueError("Настройка «upload_zero_price» должна быть true или false.")
+    legacy_skip = "missing_kg_price" in prices
+    if legacy_skip and required(prices, "missing_kg_price") != "skip":
+        raise ValueError("Для настройки «missing_kg_price» допустимо значение skip.")
+
+    if "missing_price" in table:
+        try:
+            missing = MissingPrice(required(table, "missing_price"))
+        except ValueError:
+            raise ValueError(
+                "Для настройки «missing_price» допустимы stop, skip и zero."
+            ) from None
+    elif legacy_zero:
+        missing = MissingPrice.ZERO
+    elif legacy_skip:
+        missing = MissingPrice.SKIP
+    else:
+        missing = MissingPrice.STOP
+
+    skip_wrong_unit = legacy_skip
+    if "wrong_unit_price" in prices:
+        wrong_unit = required(prices, "wrong_unit_price")
+        if wrong_unit not in {"stop", "skip"}:
+            raise ValueError("Для настройки «wrong_unit_price» допустимы stop и skip.")
+        skip_wrong_unit = wrong_unit == "skip"
+    return missing, skip_wrong_unit
+
+
 def load_profile(table: Mapping[str, object]) -> Profile:
     prices = None
     price = None
     product_key = None
     exchange_rule = None
     selected_products = None
-    upload_zero_price = table.get("upload_zero_price", False)
-    if not isinstance(upload_zero_price, bool):
-        raise ValueError("Настройка «upload_zero_price» должна быть true или false.")
+    data = section(table["prices"], "prices") if "prices" in table else {}
+    missing_price, skip_wrong_unit = load_price_policies(table, data)
     if "selected_products" in table:
         selection = table["selected_products"]
         if not isinstance(selection, list) or not selection:
@@ -238,20 +277,14 @@ def load_profile(table: Mapping[str, object]) -> Profile:
     if "prices" in table:
         if "price" in table:
             raise ValueError("Выберите поле цены в товаре или отдельный источник цен.")
-        data = section(table["prices"], "prices")
         product_key = identifier(table, "product_key")
-        skip = "missing_kg_price" in data
-        if skip and required(data, "missing_kg_price") != "skip":
-            raise ValueError(
-                "Для настройки «missing_kg_price» допустимо значение skip."
-            )
         prices = Prices(
             identifier(data, "entity"),
             identifier(data, "product_key"),
             identifier(data, "value"),
             required(data, "filter") if "filter" in data else None,
             identifier(data, "period") if "period" in data else None,
-            skip,
+            skip_wrong_unit,
         )
     else:
         price = identifier(table, "price")
@@ -269,7 +302,7 @@ def load_profile(table: Mapping[str, object]) -> Profile:
         sku_as_plu,
         selected_products,
         required(table, "title") if "title" in table else None,
-        upload_zero_price=upload_zero_price,
+        missing_price=missing_price,
     )
 
 

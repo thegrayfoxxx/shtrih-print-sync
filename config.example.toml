@@ -13,7 +13,7 @@ plu = "ПЛУ"
 code = "КодДляЭтикетки"
 name = "Description"
 price = "ЦенаЗаКг"
-# upload_zero_price = true  # Разрешить 0,00 и подставлять 0,00 при отсутствии цены.
+# missing_price = "zero"  # stop — остановить, skip — пропустить, zero — записать 0,00.
 
 # Если цена публикуется отдельно, удалите price и укажите product_key
 # в [profiles.retail] и блок [profiles.retail.prices]. Например:
@@ -24,6 +24,7 @@ price = "ЦенаЗаКг"
 # product_key = "Номенклатура_Key"
 # value = "Цена"
 # filter = "ВидЦены_Key eq guid'00000000-0000-0000-0000-000000000001'"
+# wrong_unit_price = "skip" # только для регистра цен УНФ; иначе ошибка.
 
 [scales.counter]
 name = "Прилавок"

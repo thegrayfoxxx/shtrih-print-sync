@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import time
+from dataclasses import replace
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
@@ -14,9 +15,11 @@ from python_1c_odata import Infobase
 from shtrih_print_sync import jobs, odata
 from shtrih_print_sync.catalog import CatalogResult
 from shtrih_print_sync.config import (
+    MissingPrice,
     Prices,
     Settings,
     Source,
+    load_price_policies,
     load_profile,
     load_source,
 )
@@ -632,11 +635,56 @@ def validate_price(profile, *, inline_price=ABSENT_PRICE, external_price=ABSENT_
 
 def test_upload_zero_price_is_an_opt_in_profile_boolean() -> None:
     assert (
-        profile_for_price("inline", upload_zero_price=False).upload_zero_price is False
+        profile_for_price("inline", upload_zero_price=False).missing_price
+        is MissingPrice.STOP
     )
-    assert profile_for_price("inline", upload_zero_price=True).upload_zero_price is True
+    assert (
+        profile_for_price("inline", upload_zero_price=True).missing_price
+        is MissingPrice.ZERO
+    )
     with pytest.raises(ValueError, match="upload_zero_price.*true или false"):
         profile_for_price("inline", upload_zero_price="true")
+
+
+@pytest.mark.parametrize(
+    ("profile", "prices", "expected"),
+    [
+        ({}, {"missing_kg_price": "skip"}, (MissingPrice.SKIP, True)),
+        (
+            {"upload_zero_price": True},
+            {"missing_kg_price": "skip"},
+            (MissingPrice.ZERO, True),
+        ),
+        (
+            {"missing_price": "skip"},
+            {"wrong_unit_price": "stop"},
+            (MissingPrice.SKIP, False),
+        ),
+        (
+            {"missing_price": "stop"},
+            {"wrong_unit_price": "skip"},
+            (MissingPrice.STOP, True),
+        ),
+    ],
+)
+def test_price_policies_preserve_legacy_rules_and_are_independent(
+    profile, prices, expected
+) -> None:
+    assert load_price_policies(profile, prices) == expected
+
+
+def test_skip_missing_inline_price_keeps_priced_products() -> None:
+    profile = replace(
+        profile_for_price("inline", upload_zero_price=False),
+        missing_price=MissingPrice.SKIP,
+    )
+    entries: list[tuple[str, odata.Row]] = [
+        ("one", {"PLU": 5, "Code": 12, "Description": "Яблоки", "Price": None}),
+        ("two", {"PLU": 6, "Code": 13, "Description": "Груши", "Price": "80.00"}),
+    ]
+    result = odata.validate_products(profile, entries, {}, {}, set())
+    assert result.products == [odata.Product(6, 13, "Груши", 8000)]
+    assert result.skipped == ["ПЛУ 5 «Яблоки»: не указана цена за кг"]
 
 
 @pytest.mark.parametrize(

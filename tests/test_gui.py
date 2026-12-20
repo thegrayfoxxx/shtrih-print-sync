@@ -15,7 +15,12 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 from shtrih_print_sync.catalog import CatalogResult, Product
-from shtrih_print_sync.config import ScaleTransport, Settings, parse_settings
+from shtrih_print_sync.config import (
+    MissingPrice,
+    ScaleTransport,
+    Settings,
+    parse_settings,
+)
 from shtrih_print_sync.diagnostic_settings import LogSettings, load_log_settings
 from shtrih_print_sync.diagnostics import Trace, resolve_report
 from shtrih_print_sync.gui import (
@@ -258,7 +263,12 @@ def test_retry_selects_only_failed_scales(
 
         page._auth_password.setText("test-password")
         page._auth_button.click()
-        assert page._tabs.count() >= 4
+        assert [page._tabs.tabText(index) for index in range(page._tabs.count())] == [
+            "1С",
+            "Ассортимент",
+            "Весы",
+            "Обслуживание",
+        ]
         page._tabs.setCurrentIndex(page._scales_tab)
         page._open_scale_form(None)
         assert not page._scale_advanced_button.isChecked()
@@ -281,7 +291,16 @@ def test_retry_selects_only_failed_scales(
         page._scale_edits["timeout"].setText("2.5")
         page._scale_batch.setChecked(True)
         page._scale_fast_load.setChecked(True)
+        assert page._scale_fast_load_warning.isVisible()
+        assert "взвешивание и печать" in page._scale_fast_load_warning.text()
         page._scale_lookup_new_only.setChecked(True)
+        assert not page._scale_verify_messages.isEnabled()
+        assert page._scale_verify_messages.isChecked()
+        page._scale_upload_descriptions.setChecked(True)
+        assert page._scale_verify_messages.isEnabled()
+        page._scale_verify_messages.setChecked(False)
+        page._scale_upload_descriptions.setChecked(False)
+        assert not page._scale_verify_messages.isEnabled()
         page._save_scale()
         saved = parse_settings(storage.read()).scales["front"]
         assert saved.transport is ScaleTransport.DRIVER
@@ -290,6 +309,8 @@ def test_retry_selects_only_failed_scales(
         assert saved.fast_load is True
         assert saved.lookup_new_plu_only is True
         assert saved.udp_read_retries == 3
+        assert saved.upload_descriptions is False
+        assert saved.verify_messages is False
         page._open_scale_form("front")
         assert not page._scale_advanced_button.isChecked()
         assert not page._scale_batch.isVisible()
@@ -298,6 +319,10 @@ def test_retry_selects_only_failed_scales(
         assert page._scale_lookup_new_only.isChecked()
         assert page._scale_udp_read_retries.currentData() == 3
         assert not page._scale_udp_read_retries.isEnabled()
+        page._scale_upload_descriptions.setChecked(True)
+        assert page._scale_verify_messages.isEnabled()
+        assert not page._scale_verify_messages.isChecked()
+        page._scale_upload_descriptions.setChecked(False)
         page._scale_fast_load.setChecked(False)
         assert page.dirty
         page._save_scale()
@@ -725,15 +750,18 @@ def test_unf_wizard_previews_selected_price_before_saving(
             assert wizard.register.currentData() == register
             assert wizard.price_kind.itemText(1) == "Розничная"
             wizard.price_kind.setCurrentIndex(1)
-            assert not wizard.skip_without_kg_price.isChecked()
-            wizard.skip_without_kg_price.setChecked(True)
+            policies = wizard.price_policies
+            assert policies.missing.currentData() == "stop"
+            assert policies.wrong_unit.currentData() == "stop"
+            policies.missing.setCurrentIndex(policies.missing.findData("skip"))
             wizard.next.click()
             wait_for(lambda: not window.settings_busy)
             assert wizard.preview.skipped.count() == 1
             assert "Груши" in wizard.preview.skipped.item(0).text()
             wizard.back.click()
-            assert not wizard.upload_zero_price.isChecked()
-            wizard.upload_zero_price.setChecked(True)
+            policies.missing.setCurrentIndex(policies.missing.findData("zero"))
+            assert "может заменить прежнюю цену ПЛУ" in policies.hint.text()
+            policies.wrong_unit.setCurrentIndex(policies.wrong_unit.findData("skip"))
             wizard.next.click()
             wait_for(lambda: not window.settings_busy)
             assert wizard.preview.skipped.count() == 0
@@ -776,17 +804,18 @@ def test_unf_wizard_previews_selected_price_before_saving(
             [(key, saved)] = parse_settings(storage.read()).profiles.items()
             assert window.exchange.setup_section == "scales"
             assert saved.title == "retail_new"
-            assert saved.upload_zero_price
+            assert saved.missing_price is MissingPrice.ZERO
             assert saved.selected_products == (product,)
             assert (
                 saved.prices is not None
                 and saved.prices.filter == expected_price_filter
-                and saved.prices.skip_without_kg_price
+                and saved.prices.skip_wrong_unit
             )
             page._profile_edit_button.click()
             wait_for(lambda: not window.settings_busy)
             assert wizard.isVisible()
-            assert wizard.upload_zero_price.isChecked()
+            assert policies.missing.currentData() == "zero"
+            assert policies.wrong_unit.currentData() == "skip"
             title, edited = wizard.proposal()
             assert title == "retail_new"
             assert edited["selected_products"] == [product]
@@ -813,6 +842,17 @@ def test_unf_wizard_previews_selected_price_before_saving(
                 profiles[key], title="Фрукты для кассы — копия"
             )
             assert "Ассортимент: Сохранено" in page._setup_route.text()
+            page._open_profile_form(copy_id)
+            manual_policies = page._profile_price_policies
+            assert manual_policies.missing.currentData() == "zero"
+            assert manual_policies.wrong_unit.currentData() == "skip"
+            manual_policies.missing.setCurrentIndex(
+                manual_policies.missing.findData("stop")
+            )
+            page._save_profile()
+            manual = parse_settings(storage.read()).profiles[copy_id]
+            assert manual.missing_price is MissingPrice.STOP
+            assert manual.prices is not None and manual.prices.skip_wrong_unit
             assert "test-secret" not in storage.path.read_text(encoding="utf-8")
             assert [
                 widget for widget in qt.topLevelWidgets() if widget.isVisible()
@@ -980,6 +1020,7 @@ def test_admin_label_confirmation_is_invalidated_by_scale_edit(
         wait_for(lambda: not window.settings_busy)
         assert "Весы: Проверено" in page._setup_route.text()
         assert page._label_check.isEnabled()
+        assert page._label_check.text() == "Подтвердить контрольную этикетку…"
         monkeypatch.setattr(
             QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Yes
         )
@@ -1433,10 +1474,9 @@ def test_diagnostics_settings_persist_from_gui(
     try:
         page._auth_password.setText("test-password")
         page._auth_button.click()
-        assert page._tabs.tabText(page._diagnostics_tab) == "Диагностика"
-        assert page._diagnostics_tab == 4
-        assert page._updates_tab == 5
-        page._tabs.setCurrentIndex(page._diagnostics_tab)
+        page.open_section("diagnostics")
+        assert page._tabs.currentIndex() == page._maintenance_tab
+        assert page._maintenance_tabs.currentIndex() == page._diagnostics_tab
         assert load_log_settings(tmp_path) == LogSettings()
 
         page._log_level.setCurrentIndex(page._log_level.findData("DEBUG"))
@@ -1548,9 +1588,9 @@ def test_manual_update_check_shows_banner_and_opens_release(
         page._auth_password.setText("test-password")
         page._auth_button.click()
         assert page._editor.isVisible()
-        assert page._tabs.tabText(page._updates_tab) == "Обновления"
-        assert page._updates_tab == 5
-        page._tabs.setCurrentIndex(page._updates_tab)
+        page.open_section("updates")
+        assert page._tabs.currentIndex() == page._maintenance_tab
+        assert page._maintenance_tabs.currentIndex() == page._updates_tab
         assert page._installed_version.text() == "Текущая версия: 0.1.0"
 
         page._check_update.click()
@@ -1738,7 +1778,7 @@ def test_update_check_failure_keeps_application_usable(
         window.nav_buttons[2].click()
         page._auth_password.setText("test-password")
         page._auth_button.click()
-        page._tabs.setCurrentIndex(page._updates_tab)
+        page.open_section("updates")
 
         page._check_update.click()
         wait_for(lambda: window._update_job is None)

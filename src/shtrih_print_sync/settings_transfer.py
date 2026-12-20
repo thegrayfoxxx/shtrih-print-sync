@@ -81,6 +81,7 @@ PROFILE_SCHEMA: Schema = {
     "long_names": (_string, "строкой"),
     "price": (_string, "строкой"),
     "upload_zero_price": (_boolean, "true или false"),
+    "missing_price": (_string, "строкой"),
     "product_key": (_string, "строкой"),
     "code_source": (_string, "строкой"),
     "exchange_rule": (_string, "строкой"),
@@ -94,6 +95,7 @@ PROFILE_PRICES_SCHEMA: Schema = {
     "filter": (_string, "строкой"),
     "period": (_string, "строкой"),
     "missing_kg_price": (_string, "строкой"),
+    "wrong_unit_price": (_string, "строкой"),
 }
 SCALE_SCHEMA: Schema = {
     "name": (_string, "строкой"),
