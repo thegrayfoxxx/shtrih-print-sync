@@ -1,12 +1,28 @@
 # Все имена наборов и полей ниже условные. Подставьте имена из $metadata.
-[source]
+# Каждый источник 1С задаётся отдельным разделом [sources.<id>], а профиль
+# указывает свой источник полем source.
+# Прежний одиночный раздел [source] тоже принимается, но его нельзя
+# указывать одновременно с [sources.*].
+[sources.retail]
+title = "Основная 1С"
 url = "https://example.com/base"
-username_env = "SHTRIH_ODATA_USER"
-password_env = "SHTRIH_ODATA_PASSWORD"
+username_env = "SHTRIH_ODATA_RETAIL_USER"
+password_env = "SHTRIH_ODATA_RETAIL_PASSWORD"
 # Обязательно, если даты действия цен приходят без смещения.
 # timezone = "Europe/Moscow" # укажите часовой пояс публикации 1С
 
+# Второй источник необязателен. Чтобы подключить ещё одну публикацию,
+# раскомментируйте раздел и создайте отдельный профиль с полем
+# source = "warehouse".
+# [sources.warehouse]
+# title = "Складская 1С"
+# url = "https://example.org/base"
+# username_env = "SHTRIH_ODATA_WAREHOUSE_USER"
+# password_env = "SHTRIH_ODATA_WAREHOUSE_PASSWORD"
+# timezone = "Europe/Moscow" # укажите часовой пояс публикации 1С
+
 [profiles.retail]
+source = "retail"
 entity = "Catalog_Товары"
 filter = "Весовой eq true and DeletionMark eq false"
 plu = "ПЛУ"

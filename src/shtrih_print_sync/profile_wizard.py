@@ -246,6 +246,7 @@ def selected(combo: QComboBox) -> str:
 class ProfileWizard(QWidget):
     preview_requested = Signal()
     products_requested = Signal()
+    source_change_requested = Signal()
     profile_confirmed = Signal()
     cancelled = Signal()
 
@@ -258,8 +259,29 @@ class ProfileWizard(QWidget):
         self._products_loaded = False
         self.reviewed: DraftProfile | None = None
         self._initial_inputs: tuple[object, ...] = ()
+        self.source_id = ""
+        self.source_title = ""
         stages = QVBoxLayout(self)
         stages.setContentsMargins(0, 0, 0, 0)
+        source_panel = QWidget()
+        source_layout = QHBoxLayout(source_panel)
+        source_layout.setContentsMargins(0, 0, 0, 0)
+        self.source_label = QLabel()
+        self.source_label.setObjectName("wizardSourceLabel")
+        self.source_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.source_label.setWordWrap(True)
+        source_layout.addWidget(self.source_label, 1)
+        self.source_change = icon_button("Сменить источник…", "source")
+        self.source_change.setObjectName("wizardSourceChangeButton")
+        self.source_change.setToolTip(
+            "Загрузить поля другого источника 1С. Выбранные товары и отборы "
+            "цен будут сброшены, результат потребуется проверить заново."
+        )
+        self.source_change.clicked.connect(self.source_change_requested.emit)
+        source_layout.addWidget(self.source_change)
+        source_panel.hide()
+        self.source_panel = source_panel
+        stages.addWidget(source_panel)
         self.mapping = QWidget()
         stages.addWidget(self.mapping)
         layout = QVBoxLayout(self.mapping)
@@ -529,6 +551,7 @@ class ProfileWizard(QWidget):
             self.shorten_names,
         )
         return (
+            self.source_id,
             *(field.text() for field in fields),
             *(option.currentIndex() for option in options),
             *(switch.isChecked() for switch in switches),
@@ -545,9 +568,22 @@ class ProfileWizard(QWidget):
         name: str,
         *,
         existing: dict[str, object] | None = None,
+        source_id: str = "",
+        source_title: str = "",
+        can_change_source: bool = False,
     ) -> None:
         self._schema = schema
         self._existing = dict(existing) if existing else {}
+        self.source_id = source_id if isinstance(source_id, str) else ""
+        self.source_title = (
+            source_title.strip() if isinstance(source_title, str) else ""
+        )
+        label = self.source_title or self.source_id
+        self.source_label.setText(
+            f"Источник 1С: {label}" if label else "Источник 1С не выбран."
+        )
+        self.source_change.setVisible(can_change_source and bool(self.source_id))
+        self.source_panel.show()
         legacy = bool(self._existing.get("exchange_rule"))
         self.exchange_rule.setVisible(legacy)
         self.exchange_rule_label.setVisible(legacy)
@@ -929,12 +965,15 @@ class ProfileWizard(QWidget):
         return entity, name, product_filter
 
     def proposal(self, require_selection: bool = True) -> DraftProfile:
+        if not self.source_id:
+            raise ValueError("Выберите источник 1С для ассортимента.")
         entity, name, product_filter = self.product_query()
         candidate: dict[str, object] = {
             key: value
             for key, value in self._existing.items()
             if key not in _OWN_PROFILE_FIELDS
         }
+        candidate["source"] = self.source_id
         candidate.update(entity=entity, filter=product_filter, name=name)
         rule = self.exchange_rule.text().strip()
         if rule:

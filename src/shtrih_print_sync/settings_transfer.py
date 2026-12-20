@@ -1,12 +1,20 @@
 """Перенос настроек между кассами без паролей и служебных данных.
 
-Файл экспорта — обычный JSON с полем ``version``. В нём нет значений
-учётных данных и ссылок на Credential Manager: поля ``username_env`` и
-``password_env`` в файл не записываются. :func:`read_settings_export` перед
-проверкой подставляет фиксированные заглушки из этого модуля и возвращает их
-в словаре. Интерфейс настроек должен заменить каждую заглушку на новую
-уникальную ссылку и запросить соответствующий секрет, прежде чем сохранять
-настройки.
+Файл экспорта — обычный JSON с полем ``version``. Текущий формат (версия 2)
+хранит несколько источников 1С в разделе ``sources`` и явно связывает каждый
+профиль с источником полем ``profile.source``. При импорте по-прежнему
+принимается формат версии 1 с одним разделом ``source``: он преобразуется в
+источник с идентификатором ``default``.
+
+В файле нет значений учётных данных и ссылок на Credential Manager: поля
+``username_env`` и ``password_env`` в него не записываются.
+:func:`read_settings_export` перед проверкой подставляет фиксированные заглушки
+из этого модуля и возвращает их в словаре в каноническом формате версии 2.
+Одинаковая заглушка для нескольких источников допустима только как временная
+ссылка для :func:`config.parse_settings`: интерфейс настроек должен заменить
+каждую заглушку каждого источника на новую уникальную ссылку и запросить
+соответствующий секрет, а также собрать пароли всех весов, прежде чем атомарно
+сохранять настройки.
 
 Экспортируются только поля, которые понимает :func:`config.parse_settings`.
 Неизвестные поля не попадают ни в файл, ни в результат импорта.
@@ -18,13 +26,21 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .config import parse_settings, write_json
+from .config import (  # noqa: F401 - DEFAULT_SOURCE_ID реэкспортируется
+    DEFAULT_SOURCE_ID,
+    normalize_sources,
+    parse_settings,
+    write_json,
+)
 
-EXPORT_VERSION = 1
+EXPORT_VERSION = 2
+LEGACY_EXPORT_VERSION = 1
 
 # Фиксированные ссылки-заглушки. Они допустимы для parse_settings и никогда
-# не совпадают с реальными ссылками Credential Manager. Интерфейс должен
-# заменить их при применении импорта.
+# не совпадают с реальными ссылками Credential Manager. Для нескольких
+# источников одна и та же заглушка используется только при проверке импорта:
+# интерфейс должен заменить её отдельной уникальной ссылкой для каждого
+# источника и каждого веса при применении импорта.
 SOURCE_USERNAME_REF = "settings_export_username"
 SOURCE_PASSWORD_REF = "settings_export_password"
 SCALE_PASSWORD_REF = "settings_export_scale_password"
@@ -69,10 +85,12 @@ FieldCheck = tuple[Callable[[object], bool], str]
 Schema = dict[str, FieldCheck]
 
 SOURCE_SCHEMA: Schema = {
+    "title": (_string, "строкой"),
     "url": (_string, "строкой"),
     "timezone": (_string, "строкой"),
 }
 PROFILE_SCHEMA: Schema = {
+    "source": (_string, "строкой"),
     "entity": (_string, "строкой"),
     "filter": (_string, "строкой"),
     "plu": (_string, "строкой"),
@@ -163,9 +181,9 @@ def _safe_url(value: object) -> str:
     return url
 
 
-def _sanitized_source(value: object) -> dict[str, object]:
-    source = _mapping(value, "source")
-    result = _allowed(source, SOURCE_SCHEMA, "source")
+def _sanitized_source(value: object, key: str) -> dict[str, object]:
+    source = _mapping(value, f"sources.{key}")
+    result = _allowed(source, SOURCE_SCHEMA, f"sources.{key}")
     if "url" in result:
         result["url"] = _safe_url(result["url"])
     return result
@@ -191,15 +209,49 @@ def _sanitized_group(value: object, key: str) -> dict[str, object]:
     return _allowed(group, SCALE_GROUP_SCHEMA, f"scale_groups.{key}")
 
 
-def _sanitized_settings(data: Mapping[str, object]) -> dict[str, object]:
-    profiles = _mapping(data.get("profiles"), "profiles")
-    scales = _mapping(data.get("scales", {}), "scales")
-    groups = _mapping(data.get("scale_groups", {}), "scale_groups")
+def _require_explicit_profile_sources(data: Mapping[str, object]) -> None:
+    """Запретить неявную привязку профиля к единственному источнику в v2."""
+    profiles = data.get("profiles", {})
+    if not isinstance(profiles, Mapping):
+        return
+    for key, value in profiles.items():
+        if isinstance(value, Mapping) and "source" not in value:
+            raise ValueError(f"Файл настроек: для профиля «{key}» не указан источник.")
+
+
+def _normalize(data: Mapping[str, object], version: int | None) -> dict[str, object]:
+    """Проверить форму версии и вернуть канонические настройки с явными связями."""
+    if version == LEGACY_EXPORT_VERSION:
+        if "source" not in data:
+            raise ValueError("Файл настроек: отсутствует раздел «source».")
+    elif version == EXPORT_VERSION:
+        if "sources" not in data:
+            raise ValueError("Файл настроек: отсутствует раздел «sources».")
+        _require_explicit_profile_sources(data)
+    elif "sources" in data:
+        # Экспорт нового формата тоже требует явной связи профиля с источником,
+        # даже если источник один.
+        _require_explicit_profile_sources(data)
+    return normalize_sources(data)
+
+
+def _sanitized_settings(
+    data: Mapping[str, object], version: int | None = None
+) -> dict[str, object]:
+    normalized = _normalize(data, version)
+    raw_sources = _mapping(normalized.get("sources"), "sources")
+    sources = {key: _sanitized_source(value, key) for key, value in raw_sources.items()}
+
+    raw_profiles = _mapping(normalized.get("profiles"), "profiles")
+    profiles = {
+        key: _sanitized_profile(value, key) for key, value in raw_profiles.items()
+    }
+
+    scales = _mapping(normalized.get("scales", {}), "scales")
+    groups = _mapping(normalized.get("scale_groups", {}), "scale_groups")
     return {
-        "source": _sanitized_source(data.get("source")),
-        "profiles": {
-            key: _sanitized_profile(value, key) for key, value in profiles.items()
-        },
+        "sources": sources,
+        "profiles": profiles,
         "scales": {key: _sanitized_scale(value, key) for key, value in scales.items()},
         "scale_groups": {
             key: _sanitized_group(value, key) for key, value in groups.items()
@@ -209,9 +261,14 @@ def _sanitized_settings(data: Mapping[str, object]) -> dict[str, object]:
 
 def _with_placeholder_refs(settings: Mapping[str, object]) -> dict[str, object]:
     """Копия настроек с заглушками, пригодная для parse_settings."""
-    source = dict(_mapping(settings.get("source"), "source"))
-    source["username_env"] = SOURCE_USERNAME_REF
-    source["password_env"] = SOURCE_PASSWORD_REF
+    sources = {
+        key: {
+            **_mapping(value, f"sources.{key}"),
+            "username_env": SOURCE_USERNAME_REF,
+            "password_env": SOURCE_PASSWORD_REF,
+        }
+        for key, value in _mapping(settings.get("sources"), "sources").items()
+    }
     scales = {
         key: {
             **_mapping(value, key),
@@ -219,16 +276,18 @@ def _with_placeholder_refs(settings: Mapping[str, object]) -> dict[str, object]:
         }
         for key, value in _mapping(settings.get("scales", {}), "scales").items()
     }
-    return {**settings, "source": source, "scales": scales}
+    return {**settings, "sources": sources, "scales": scales}
 
 
 def export_settings(data: Mapping[str, object], path: Path) -> None:
-    """Проверить настройки и атомарно записать экспорт без секретов."""
+    """Проверить настройки и атомарно записать экспорт версии 2 без секретов."""
     if not isinstance(data, Mapping):
         raise ValueError("Настройки должны быть объектом.")
+    # Сначала проверяем канонический v2 контракт: normalize_sources сам
+    # подставил бы единственный источник профилю без поля source.
+    settings = _sanitized_settings(data)
     # Секреты не читаются: parse_settings проверяет только ссылки на них.
     parse_settings(data)
-    settings = _sanitized_settings(data)
     # Экспорт не содержит ссылок на секреты, поэтому отдельно проверяем его
     # с синтетическими ссылками.
     parse_settings(_with_placeholder_refs(settings))
@@ -236,12 +295,16 @@ def export_settings(data: Mapping[str, object], path: Path) -> None:
 
 
 def read_settings_export(path: Path) -> dict[str, object]:
-    """Прочитать, проверить и вернуть настройки с ссылками-заглушками.
+    """Прочитать, проверить и вернуть настройки в каноническом формате версии 2.
 
     Результат не содержит версии и служебных полей. Это готовый словарь для
-    интерфейса настроек: перед сохранением замените ``SOURCE_USERNAME_REF``,
-    ``SOURCE_PASSWORD_REF`` и ``SCALE_PASSWORD_REF`` на реальные уникальные
-    ссылки и запросите секреты. Локальные настройки функция не изменяет.
+    интерфейса настроек: в нём есть ``sources`` с заглушками
+    ``SOURCE_USERNAME_REF`` и ``SOURCE_PASSWORD_REF`` у каждого источника, а
+    также ``scales`` с ``SCALE_PASSWORD_REF``. Перед атомарным сохранением
+    замените каждую заглушку каждого источника и весов на реальную уникальную
+    ссылку и запросите соответствующие секреты. Файлы версии 1 с одним
+    разделом ``source`` преобразуются в источник ``default``. Локальные
+    настройки функция не изменяет.
     """
     try:
         text = path.read_text(encoding="utf-8")
@@ -256,8 +319,11 @@ def read_settings_export(path: Path) -> dict[str, object]:
     if not isinstance(raw, dict):
         raise ValueError("Файл настроек: ожидается JSON-объект.")
     version = raw.get("version")
-    if type(version) is not int or version != EXPORT_VERSION:
+    if type(version) is not int or version not in {
+        LEGACY_EXPORT_VERSION,
+        EXPORT_VERSION,
+    }:
         raise ValueError("Файл настроек: неподдерживаемая версия экспорта.")
-    settings = _with_placeholder_refs(_sanitized_settings(raw))
+    settings = _with_placeholder_refs(_sanitized_settings(raw, version))
     parse_settings(settings)
     return settings

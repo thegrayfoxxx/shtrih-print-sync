@@ -20,6 +20,7 @@ from shtrih_print_sync.config import (
     ScaleTransport,
     Settings,
     parse_settings,
+    section,
 )
 from shtrih_print_sync.diagnostic_settings import LogSettings, load_log_settings
 from shtrih_print_sync.diagnostics import Trace, resolve_report
@@ -738,10 +739,21 @@ def test_unf_wizard_previews_selected_price_before_saving(
             assert "1С отвечает" in page._connection_result.text()
             page._save_source()
             assert "1С: Проверено" in page._setup_route.text()
-            assert storage.read()["profiles"] == {}
-            assert parse_settings(storage.read()).source.timezone == "Europe/Moscow"
+            raw_settings = storage.read()
+            assert "source" not in raw_settings
+            raw_sources = section(raw_settings.get("sources"), "sources")
+            [(source_id, raw_source_value)] = raw_sources.items()
+            raw_source = section(raw_source_value, f"sources.{source_id}")
+            assert raw_source["url"] == f"http://127.0.0.1:{server.server_port}/demo"
+            assert raw_source["timezone"] == "Europe/Moscow"
+            assert raw_settings["profiles"] == {}
+            assert (
+                parse_settings(raw_settings).sources[source_id].timezone
+                == "Europe/Moscow"
+            )
             assert window.exchange.setup_section == "profiles"
             page.open_section("profiles")
+            monkeypatch.setattr(page, "_choose_source", lambda *_: source_id)
             page._profile_wizard_button.click()
             wait_for(lambda: not window.settings_busy)
             wizard = page._wizard
@@ -801,7 +813,14 @@ def test_unf_wizard_previews_selected_price_before_saving(
             wait_for(lambda: not window.settings_busy)
             wizard.agreed.setChecked(True)
             wizard.confirm.click()
-            [(key, saved)] = parse_settings(storage.read()).profiles.items()
+            raw_settings = storage.read()
+            raw_profiles = section(raw_settings.get("profiles"), "profiles")
+            [(key, saved_raw_value)] = raw_profiles.items()
+            saved_raw = section(saved_raw_value, f"profiles.{key}")
+            assert saved_raw["source"] == source_id
+            [(saved_key, saved)] = parse_settings(raw_settings).profiles.items()
+            assert saved_key == key
+            assert saved.source_id == source_id
             assert window.exchange.setup_section == "scales"
             assert saved.title == "retail_new"
             assert saved.missing_price is MissingPrice.ZERO
@@ -927,6 +946,181 @@ def test_admin_manages_scale_groups_without_removing_member_scales(
         window.discard_and_close()
 
 
+def _canonical_two_source_config() -> dict[str, object]:
+    return {
+        "sources": {
+            "shop": {
+                "title": "Магазин",
+                "url": "https://shop.example.com/base",
+                "timezone": "Europe/Moscow",
+                "username_env": "shop_user",
+                "password_env": "shop_password",
+            },
+            "warehouse": {
+                "title": "Склад",
+                "url": "https://warehouse.example.com/base",
+                "username_env": "warehouse_user",
+                "password_env": "warehouse_password",
+            },
+        },
+        "profiles": {
+            "retail": {
+                "source": "shop",
+                "title": "Прилавок",
+                "entity": "Catalog_Goods",
+                "filter": "IsWeighted eq true",
+                "plu": "PLU",
+                "code": "Code",
+                "name": "Description",
+                "price": "Price",
+            },
+            "stock": {
+                "source": "warehouse",
+                "title": "Складской",
+                "entity": "Catalog_Goods",
+                "filter": "IsWeighted eq true",
+                "plu": "PLU",
+                "code": "Code",
+                "name": "Description",
+                "price": "Price",
+            },
+        },
+        "scales": {
+            "front": {
+                "name": "front",
+                "host": "127.0.0.1",
+                "port": 1111,
+                "profile": "retail",
+                "password_env": "front",
+            },
+        },
+    }
+
+
+def _vault(secrets: dict[str, str]) -> SimpleNamespace:
+    return SimpleNamespace(
+        get_password=lambda service, _user: secrets.get(service),
+        set_password=lambda service, _user, value: secrets.__setitem__(service, value),
+        delete_password=lambda service, _user: secrets.pop(service, None),
+    )
+
+
+def test_admin_two_sources_show_labels_and_preview_uses_profile_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qt: QApplication
+) -> None:
+    secrets = {
+        "shtrih-print-sync:shop_user": "shop-login",
+        "shtrih-print-sync:shop_password": "shop-secret",
+        "shtrih-print-sync:warehouse_user": "warehouse-login",
+        "shtrih-print-sync:warehouse_password": "warehouse-secret",
+        "shtrih-print-sync:front": "1234",
+    }
+    monkeypatch.setattr(
+        "shtrih_print_sync.local.WinVaultKeyring", lambda: _vault(secrets)
+    )
+    storage = LocalSettings(tmp_path)
+    storage.set_admin_password("test-password")
+    write_json(storage.path, _canonical_two_source_config())
+    window = OperatorWindow(storage, None)
+    window.show()
+    try:
+        window.nav_buttons[2].click()
+        page = window.settings
+        page._auth_password.setText("test-password")
+        page._auth_button.click()
+        page.open_section("source")
+
+        assert [
+            page._source_list.item(row).text()
+            for row in range(page._source_list.count())
+        ] == [
+            "Магазин — https://shop.example.com/base",
+            "Склад — https://warehouse.example.com/base",
+        ]
+        page._select_key(page._source_list, "warehouse")
+        assert page._source_label.text() == (
+            "Выбран: Склад — https://warehouse.example.com/base"
+        )
+        page._source_button.click()
+        assert page._source_id_view.text() == "warehouse"
+        assert page._source_title_edit.text() == "Склад"
+        assert page._source_url.text() == "https://warehouse.example.com/base"
+        assert page._source_timezone.text() == ""
+        page._cancel_source()
+
+        page._select_key(page._source_list, "shop")
+        page._source_button.click()
+        assert page._source_id_view.text() == "shop"
+        assert page._source_title_edit.text() == "Магазин"
+        assert page._source_url.text() == "https://shop.example.com/base"
+        assert page._source_timezone.text() == "Europe/Moscow"
+        page._source_title_edit.setText("Магазин у дома")
+        page._save_source()
+        raw = storage.read()
+        assert "source" not in raw
+        raw_sources = section(raw.get("sources"), "sources")
+        assert set(raw_sources) == {"shop", "warehouse"}
+        shop_raw = section(raw_sources.get("shop"), "sources.shop")
+        warehouse_raw = section(raw_sources.get("warehouse"), "sources.warehouse")
+        assert shop_raw["title"] == "Магазин у дома"
+        assert warehouse_raw["title"] == "Склад"
+        assert shop_raw["username_env"] == "shop_user"
+        assert shop_raw["password_env"] == "shop_password"
+        assert warehouse_raw["username_env"] == "warehouse_user"
+        assert warehouse_raw["password_env"] == "warehouse_password"
+        raw_profiles = section(raw.get("profiles"), "profiles")
+        assert (
+            section(raw_profiles.get("retail"), "profiles.retail")["source"] == "shop"
+        )
+        assert section(raw_profiles.get("stock"), "profiles.stock")["source"] == (
+            "warehouse"
+        )
+        assert page._source_list.item(0).text() == (
+            "Магазин у дома — https://shop.example.com/base"
+        )
+
+        preview_calls: list[tuple[str, str, str, str]] = []
+
+        async def preview(source, profile, get_secret, **kwargs):
+            preview_calls.append(
+                (
+                    f"{source.server}/{source.publication}",
+                    profile.source_id,
+                    get_secret(source.username_env),
+                    get_secret(source.password_env),
+                )
+            )
+            return CatalogResult([Product(4, 1234, "Груши", 19990)], [])
+
+        monkeypatch.setattr("shtrih_print_sync.admin.preview_catalog", preview)
+        page.open_section("profiles")
+        page._select_key(page._source_list, "shop")
+        page._select_key(page._profile_list, "stock")
+        page._preview_button.click()
+        wait_for(lambda: not window.settings_busy)
+        assert preview_calls[-1] == (
+            "https://warehouse.example.com/base",
+            "warehouse",
+            "warehouse-login",
+            "warehouse-secret",
+        )
+        assert page._preview_box.isVisible()
+
+        page._select_key(page._source_list, "warehouse")
+        page._select_key(page._profile_list, "retail")
+        page._preview_button.click()
+        wait_for(lambda: not window.settings_busy)
+        assert preview_calls[-1] == (
+            "https://shop.example.com/base",
+            "shop",
+            "shop-login",
+            "shop-secret",
+        )
+    finally:
+        wait_for(lambda: not window.settings_busy)
+        window.discard_and_close()
+
+
 def test_admin_transfer_applies_only_after_credentials_and_confirmation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qt: QApplication
 ) -> None:
@@ -967,6 +1161,10 @@ def test_admin_transfer_applies_only_after_credentials_and_confirmation(
         )
         page._export_button.click()
         payload = exchange_file.read_text(encoding="utf-8")
+        exported = json.loads(payload)
+        assert exported["version"] == 2
+        assert "source" not in exported and set(exported["sources"]) == {"default"}
+        assert exported["profiles"]["retail"]["source"] == "default"
         assert "original-password" not in payload and "original-user" not in payload
         assert "username_env" not in payload and "password_env" not in payload
 
@@ -986,11 +1184,211 @@ def test_admin_transfer_applies_only_after_credentials_and_confirmation(
 
         monkeypatch.setattr(page, "_secret_dialog", confirm)
         page._import_button.click()
-        settings = parse_settings(storage.read())
-        assert storage.get_secret(settings.source.username_env) == "new-user"
+        raw = storage.read()
+        assert "source" not in raw
+        raw_sources = section(raw.get("sources"), "sources")
+        [(source_id, raw_source_value)] = raw_sources.items()
+        raw_source = section(raw_source_value, f"sources.{source_id}")
+        raw_profiles = section(raw.get("profiles"), "profiles")
+        assert (
+            section(raw_profiles.get("retail"), "profiles.retail")["source"]
+            == source_id
+        )
+        settings = parse_settings(raw)
+        source = settings.sources[source_id]
+        assert source.username_env == raw_source["username_env"]
+        assert source.password_env == raw_source["password_env"]
+        assert storage.get_secret(source.username_env) == "new-user"
+        assert storage.get_secret(source.password_env) == "new-password"
         assert storage.get_secret(settings.scales["front"].password_env) == "30"
         assert storage.check_admin_password("test-password")
         assert page._tabs.currentIndex() == page._source_tab
+    finally:
+        window.discard_and_close()
+
+
+def test_admin_multi_source_import_requires_all_credentials_and_cancel_keeps_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qt: QApplication
+) -> None:
+    secrets = {
+        "shtrih-print-sync:user": "old-user",
+        "shtrih-print-sync:password": "old-password",
+        "shtrih-print-sync:front": "1234",
+    }
+    original_secrets = dict(secrets)
+    monkeypatch.setattr(
+        "shtrih_print_sync.local.WinVaultKeyring", lambda: _vault(secrets)
+    )
+    storage = LocalSettings(tmp_path / "cashier")
+    storage.set_admin_password("test-password")
+    old_config = _diagnostics_settings_data()
+    write_json(storage.path, old_config)
+
+    exported = json.loads(json.dumps(_canonical_two_source_config()))
+    for source in exported["sources"].values():
+        source.pop("username_env")
+        source.pop("password_env")
+    for scale in exported["scales"].values():
+        scale.pop("password_env")
+    export_file = tmp_path / "two-sources.json"
+    write_json(export_file, {"version": 2, **exported})
+
+    window = OperatorWindow(storage, None)
+    window.show()
+    try:
+        window.nav_buttons[2].click()
+        page = window.settings
+        page._auth_password.setText("test-password")
+        page._auth_button.click()
+        page.open_section("transfer")
+        monkeypatch.setattr(
+            QFileDialog, "getOpenFileName", lambda *_: (str(export_file), "")
+        )
+
+        seen_fields: list[list[tuple[str, bool]]] = []
+
+        def cancel(_title, _message, fields, _action, _apply) -> bool:
+            seen_fields.append(fields)
+            return False
+
+        with monkeypatch.context() as dialog:
+            dialog.setattr(page, "_secret_dialog", cancel)
+            page._import_button.click()
+        assert storage.read() == old_config
+        assert secrets == original_secrets and not page._pending
+        assert len(seen_fields) == 1
+        fields = seen_fields[0]
+        assert len(fields) == 5
+        labels = [caption for caption, _hidden in fields]
+        assert any("Магазин" in label for label in labels)
+        assert any("Склад" in label for label in labels)
+        assert any("front" in label for label in labels)
+
+        def slot(needle: str, hidden: bool) -> int:
+            matches = [
+                index
+                for index, (caption, is_hidden) in enumerate(fields)
+                if needle in caption and is_hidden is hidden
+            ]
+            assert len(matches) == 1, (needle, hidden, labels)
+            return matches[0]
+
+        login_shop = slot("Магазин", False)
+        password_shop = slot("Магазин", True)
+        login_warehouse = slot("Склад", False)
+        password_warehouse = slot("Склад", True)
+        scale_front = slot("front", True)
+        assert (
+            len(
+                {
+                    login_shop,
+                    password_shop,
+                    login_warehouse,
+                    password_warehouse,
+                    scale_front,
+                }
+            )
+            == 5
+        )
+        values = [""] * len(fields)
+        values[login_shop] = "shop-user"
+        values[password_shop] = "shop-pass"
+        values[login_warehouse] = "warehouse-user"
+        values[password_warehouse] = "warehouse-pass"
+        values[scale_front] = "42"
+
+        def confirm(_title, message, confirm_fields, _action, apply) -> bool:
+            assert confirm_fields == fields
+            assert "https://shop.example.com/base" in message
+            assert "https://warehouse.example.com/base" in message
+            missing_password = values.copy()
+            missing_password[password_warehouse] = ""
+            with pytest.raises(ValueError, match="учётные данные"):
+                apply(missing_password)
+            assert storage.read() == old_config and not page._pending
+            assert secrets == original_secrets
+            missing_login = values.copy()
+            missing_login[login_shop] = ""
+            with pytest.raises(ValueError, match="учётные данные"):
+                apply(missing_login)
+            assert storage.read() == old_config and not page._pending
+            assert secrets == original_secrets
+            bad_scale = values.copy()
+            bad_scale[scale_front] = "not digits"
+            with pytest.raises(ValueError, match="от одной до четырёх цифр"):
+                apply(bad_scale)
+            assert storage.read() == old_config and not page._pending
+            assert secrets == original_secrets
+            apply(values)
+            return True
+
+        monkeypatch.setattr(page, "_secret_dialog", confirm)
+        page._import_button.click()
+        raw = storage.read()
+        assert "source" not in raw
+        raw_sources = section(raw.get("sources"), "sources")
+        assert set(raw_sources) == {"shop", "warehouse"}
+        shop_raw = section(raw_sources.get("shop"), "sources.shop")
+        warehouse_raw = section(raw_sources.get("warehouse"), "sources.warehouse")
+        assert shop_raw["title"] == "Магазин"
+        assert shop_raw["url"] == "https://shop.example.com/base"
+        assert shop_raw["timezone"] == "Europe/Moscow"
+        assert warehouse_raw["title"] == "Склад"
+        assert warehouse_raw["url"] == "https://warehouse.example.com/base"
+        assert "timezone" not in warehouse_raw
+        shop_user_env = shop_raw.get("username_env")
+        shop_password_env = shop_raw.get("password_env")
+        warehouse_user_env = warehouse_raw.get("username_env")
+        warehouse_password_env = warehouse_raw.get("password_env")
+        raw_scales = section(raw.get("scales"), "scales")
+        front_raw = section(raw_scales.get("front"), "scales.front")
+        front_password_env = front_raw.get("password_env")
+        assert isinstance(shop_user_env, str)
+        assert isinstance(shop_password_env, str)
+        assert isinstance(warehouse_user_env, str)
+        assert isinstance(warehouse_password_env, str)
+        assert isinstance(front_password_env, str)
+        refs = [
+            shop_user_env,
+            shop_password_env,
+            warehouse_user_env,
+            warehouse_password_env,
+            front_password_env,
+        ]
+        assert len(set(refs)) == 5
+        assert not set(refs) & {
+            "settings_export_username",
+            "settings_export_password",
+            "settings_export_scale_password",
+        }
+        raw_profiles = section(raw.get("profiles"), "profiles")
+        assert (
+            section(raw_profiles.get("retail"), "profiles.retail")["source"] == "shop"
+        )
+        assert section(raw_profiles.get("stock"), "profiles.stock")["source"] == (
+            "warehouse"
+        )
+        assert storage.get_secret(shop_user_env) == "shop-user"
+        assert storage.get_secret(shop_password_env) == "shop-pass"
+        assert storage.get_secret(warehouse_user_env) == "warehouse-user"
+        assert storage.get_secret(warehouse_password_env) == "warehouse-pass"
+        assert storage.get_secret(front_password_env) == "42"
+        parsed = parse_settings(raw)
+        assert parsed.sources["shop"].title == "Магазин"
+        assert parsed.sources["warehouse"].title == "Склад"
+        assert parsed.profiles["retail"].source_id == "shop"
+        assert parsed.profiles["stock"].source_id == "warehouse"
+        assert storage.check_admin_password("test-password")
+        assert page._tabs.currentIndex() == page._source_tab
+        assert page._source_list.count() == 2
+        assert (
+            not {
+                "shtrih-print-sync:user",
+                "shtrih-print-sync:password",
+                "shtrih-print-sync:front",
+            }
+            & secrets.keys()
+        )
     finally:
         window.discard_and_close()
 

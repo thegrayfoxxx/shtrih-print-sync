@@ -1,11 +1,13 @@
 """Настройки источника, профилей и весов внутри главного окна."""
 
 import asyncio
-from collections.abc import Callable
+import json
+from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 
 from filelock import Timeout
@@ -35,6 +37,7 @@ from PySide6.QtWidgets import (
 
 from .catalog import CatalogResult, bounded_integer
 from .config import (
+    DEFAULT_SOURCE_ID,
     DEFAULT_UDP_READ_RETRIES,
     MAX_UDP_READ_RETRIES,
     Scale,
@@ -42,6 +45,7 @@ from .config import (
     Settings,
     load_profile,
     load_source,
+    normalize_sources,
     parse_settings,
     section,
 )
@@ -140,7 +144,8 @@ class SettingsPage(QWidget):
         self._timer = QTimer(self)
         self._timer.setInterval(100)
         self._timer.timeout.connect(self._poll)
-        self._source: dict[str, Any] = {}
+        self._sources: dict[str, Any] = {}
+        self._source_results: dict[str, str] = {}
         self._profiles: dict[str, Any] = {}
         self._scales: dict[str, Any] = {}
         self._scale_groups: dict[str, Any] = {}
@@ -149,13 +154,16 @@ class SettingsPage(QWidget):
         self._unlocked = False
         self._running = False
         self._source_form_checked = False
-        self._source_checked = False
+        self._source_checked: set[str] = set()
         self._checked_profiles: set[str] = set()
         self._checked_scales: set[str] = set()
         self._checked_labels: set[str] = set()
         self._edited_forms: set[str] = set()
+        self._editing_source: str | None = None
+        self._source_form_pending: dict[str, str] | None = None
         self._editing_profile: str | None = None
         self._wizard_profile: str | None = None
+        self._wizard_source: str | None = None
         self._editing_scale: str | None = None
         self._editing_scale_group: str | None = None
         self._auto_install_available = False
@@ -350,15 +358,45 @@ class SettingsPage(QWidget):
 
     def _build_source_panel(self) -> QFrame:
         panel, layout = self._panel("Подключение к 1С")
+        hint = QLabel(
+            "Каждый источник 1С хранится отдельно. Ассортимент явно выбирает "
+            "свой источник, поэтому проверки и выгрузка не зависят от того, "
+            "какой источник открыт последним."
+        )
+        hint.setObjectName("subtitle")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
         row = QHBoxLayout()
         self._source_label = QLabel()
         self._source_label.setTextFormat(Qt.TextFormat.PlainText)
         self._source_label.setWordWrap(True)
         row.addWidget(self._source_label, 1)
         self._source_button = icon_button("Подключить 1С…", "source", "primaryButton")
-        self._source_button.clicked.connect(self._open_source_form)
+        self._source_button.setObjectName("sourceEditButton")
+        self._source_button.clicked.connect(self._edit_source)
         row.addWidget(self._source_button)
         layout.addLayout(row)
+
+        source_row = QHBoxLayout()
+        self._source_list = QListWidget()
+        self._source_list.setObjectName("sourceList")
+        self._source_list.setMinimumHeight(96)
+        self._source_list.itemSelectionChanged.connect(self._source_selected)
+        source_row.addWidget(self._source_list, 1)
+        source_actions = QVBoxLayout()
+        self._source_add = icon_button("Добавить источник…", "add", "secondaryButton")
+        self._source_add.setObjectName("sourceAddButton")
+        self._source_add.clicked.connect(lambda: self._open_source_form(None, new=True))
+        source_actions.addWidget(self._source_add)
+        self._source_delete = icon_button("Удалить источник…", "remove", "dangerButton")
+        self._source_delete.setObjectName("sourceDeleteButton")
+        self._source_delete.clicked.connect(self._remove_source)
+        source_actions.addWidget(self._source_delete)
+        source_actions.addStretch(1)
+        source_row.addLayout(source_actions)
+        layout.addLayout(source_row)
+
         self._connection_result = QLabel("Подключение ещё не проверялось.")
         self._connection_result.setWordWrap(True)
         self._connection_result.setObjectName("subtitle")
@@ -366,6 +404,13 @@ class SettingsPage(QWidget):
 
         self._source_form = QWidget()
         form = self._form(self._source_form)
+        self._source_title_edit = QLineEdit()
+        self._source_title_edit.setObjectName("sourceTitle")
+        self._source_title_edit.setPlaceholderText("Например, «Основная 1С»")
+        self._source_id_view = QLabel()
+        self._source_id_view.setObjectName("sourceId")
+        self._source_id_view.setTextFormat(Qt.TextFormat.PlainText)
+        self._source_id_view.setWordWrap(True)
         self._source_url = QLineEdit()
         self._source_user = QLineEdit()
         self._source_password = QLineEdit()
@@ -376,12 +421,15 @@ class SettingsPage(QWidget):
         )
         self._source_password.setEchoMode(QLineEdit.EchoMode.Password)
         for field in (
+            self._source_title_edit,
             self._source_url,
             self._source_user,
             self._source_password,
             self._source_timezone,
         ):
             field.textChanged.connect(self._source_edited)
+        form.addRow("Название источника", self._source_title_edit)
+        form.addRow("Идентификатор источника", self._source_id_view)
         form.addRow("HTTPS-адрес публикации 1С", self._source_url)
         form.addRow("Логин (пусто — оставить прежний)", self._source_user)
         form.addRow("Пароль (пусто — оставить прежний)", self._source_password)
@@ -409,6 +457,12 @@ class SettingsPage(QWidget):
         advanced.hide()
         advanced_button.toggled.connect(advanced.setVisible)
         layout.addWidget(advanced)
+        self._metadata_hint = QLabel(
+            "Метаданные читаются только у выбранного источника 1С."
+        )
+        self._metadata_hint.setObjectName("subtitle")
+        self._metadata_hint.setWordWrap(True)
+        advanced_layout.addWidget(self._metadata_hint)
         metadata = QHBoxLayout()
         self._metadata_entity = QLineEdit()
         self._metadata_entity.setPlaceholderText("Имя набора; пусто — список наборов")
@@ -440,6 +494,7 @@ class SettingsPage(QWidget):
         self._wizard = ProfileWizard()
         self._wizard.preview_requested.connect(self._review_wizard)
         self._wizard.products_requested.connect(self._read_product_choices)
+        self._wizard.source_change_requested.connect(self._change_wizard_source)
         self._wizard.profile_confirmed.connect(self._confirm_wizard)
         self._wizard.cancelled.connect(self._request_cancel_wizard)
         outer.addWidget(self._wizard)
@@ -457,6 +512,14 @@ class SettingsPage(QWidget):
         self._profile_edit_button = icon_button("Изменить ассортимент…", "edit")
         self._profile_edit_button.clicked.connect(self._edit_profile)
         side.addWidget(self._profile_edit_button)
+        self._profile_source_change = icon_button("Сменить источник…", "source")
+        self._profile_source_change.setObjectName("profileSourceChangeButton")
+        self._profile_source_change.setToolTip(
+            "Перепривязать ассортимент к другому источнику 1С. Выбор товаров и "
+            "отбор цен будут сброшены, результат потребуется проверить заново."
+        )
+        self._profile_source_change.clicked.connect(self._change_profile_source)
+        side.addWidget(self._profile_source_change)
         self._profile_copy = icon_button("Копировать ассортимент", "copy")
         self._profile_copy.clicked.connect(self._copy_profile)
         side.addWidget(self._profile_copy)
@@ -488,6 +551,20 @@ class SettingsPage(QWidget):
         self._profile_id_label = QLabel("Идентификатор профиля")
         self._profile_id = QLineEdit()
         form.addRow(self._profile_id_label, self._profile_id)
+        self._profile_source = QComboBox()
+        self._profile_source.setObjectName("profileSource")
+        self._profile_source.currentIndexChanged.connect(
+            lambda _index: self._mark_form_edited("profile")
+        )
+        self._profile_source_label = QLabel("Источник 1С")
+        form.addRow(self._profile_source_label, self._profile_source)
+        self._profile_source_hint = QLabel(
+            "Источник сохранённого ассортимента меняется отдельной командой "
+            "«Сменить источник…», чтобы не переносить товары и цены вслепую."
+        )
+        self._profile_source_hint.setObjectName("subtitle")
+        self._profile_source_hint.setWordWrap(True)
+        form.addRow(self._profile_source_hint)
         self._profile_edits: dict[str, QLineEdit] = {}
         for key, label in PROFILE_FIELDS:
             edit_field = QLineEdit()
@@ -1490,21 +1567,29 @@ class SettingsPage(QWidget):
         self._editor.show()
         self._update_actions_enabled()
 
+    def _canonical_settings(self, data: Mapping[str, object]) -> dict[str, Any]:
+        """Канонический вид в памяти: sources и profile.source, без записи на диск."""
+        normalized = normalize_sources(data)
+        return {
+            "sources": section(normalized.get("sources", {}), "sources"),
+            "profiles": section(normalized.get("profiles", {}), "profiles"),
+            "scales": section(normalized.get("scales", {}), "scales"),
+            "scale_groups": section(normalized.get("scale_groups", {}), "scale_groups"),
+        }
+
     def _ensure_loaded(self) -> str | None:
         if self._loaded:
             return None
         try:
-            data = self.storage.read()
-            source = section(data.get("source"), "source")
-            profiles = section(data.get("profiles"), "profiles")
-            scales = section(data.get("scales"), "scales")
-            scale_groups = section(data.get("scale_groups", {}), "scale_groups")
+            data = self._canonical_settings(self.storage.read())
         except (OSError, ValueError) as error:
             return describe_error(error)
-        self._source = source
-        self._profiles = profiles
-        self._scales = scales
-        self._scale_groups = scale_groups
+        self._sources = data["sources"]
+        self._profiles = data["profiles"]
+        self._scales = data["scales"]
+        self._scale_groups = data["scale_groups"]
+        self._source_results.clear()
+        self._source_checked.clear()
         self._pending.clear()
         self._loaded = True
         self._reset_forms()
@@ -1518,9 +1603,24 @@ class SettingsPage(QWidget):
         self._wizard.invalidate()
         self._wizard.hide()
         self._wizard_profile = None
+        self._wizard_source = None
         self._profile_standard.show()
         self._source_form.hide()
-        self._source_password.clear()
+        self._editing_source = None
+        self._source_form_pending = None
+        self._source_form_checked = False
+        for field in (
+            self._source_title_edit,
+            self._source_url,
+            self._source_user,
+            self._source_password,
+            self._source_timezone,
+        ):
+            blocked = field.blockSignals(True)
+            field.clear()
+            field.blockSignals(blocked)
+        self._source_id_view.clear()
+        self._source_list.setEnabled(True)
         self._set_error(self._source_error, "")
         self._profile_form.hide()
         self._editing_profile = None
@@ -1543,37 +1643,172 @@ class SettingsPage(QWidget):
         self._set_error(self._operation_error, "")
         self._update_actions_enabled()
 
-    def _open_source_form(self) -> None:
+    def _selected_source_id(self) -> str | None:
+        return self._selected_key(self._source_list)
+
+    @staticmethod
+    def _source_entry_title(key: str, entry: object) -> str:
+        if isinstance(entry, dict):
+            title = entry.get("title")
+            if isinstance(title, str) and title.strip():
+                return title.strip()
+        if key == DEFAULT_SOURCE_ID:
+            return "Основная 1С"
+        if isinstance(entry, dict):
+            url = entry.get("url")
+            if isinstance(url, str) and url.strip():
+                path = urlsplit(url.strip()).path.strip("/")
+                publication = path.removesuffix("/odata/standard.odata")
+                name = unquote(publication.rsplit("/", 1)[-1]).strip()
+                if name:
+                    return name
+        if key.startswith("source_"):
+            return "Источник 1С"
+        return key
+
+    def _source_title(self, key: str) -> str:
+        return self._source_entry_title(key, self._sources.get(key))
+
+    def _source_summary(self, key: str) -> str:
+        entry = self._sources.get(key)
+        if not isinstance(entry, dict):
+            return key
+        url = str(entry.get("url", "")).strip()
+        return f"{self._source_title(key)} — {url or 'адрес не указан'}"
+
+    def _profile_source_key(self, key: str) -> str:
+        profile = self._profiles.get(key)
+        value = profile.get("source") if isinstance(profile, dict) else None
+        return (
+            value.strip()
+            if isinstance(value, str) and value.strip()
+            else (DEFAULT_SOURCE_ID)
+        )
+
+    def _profile_source_available(self, key: str) -> bool:
+        source_id = self._profile_source_key(key)
+        entry = self._sources.get(source_id)
+        return isinstance(entry, dict) and bool(str(entry.get("url", "")).strip())
+
+    def _source_usage(self, source_id: str) -> list[str]:
+        return [
+            self._profile_title(key)
+            for key in self._profiles
+            if self._profile_source_key(key) == source_id
+        ]
+
+    def _refresh_sources(self, preferred: str | None = None) -> None:
+        current = preferred if preferred is not None else self._selected_source_id()
+        if current not in self._sources:
+            current = None
+        if current is None and len(self._sources) == 1:
+            current = next(iter(self._sources))
+        blocked = self._source_list.blockSignals(True)
+        try:
+            self._source_list.clear()
+            for key in self._sources:
+                item = QListWidgetItem(self._source_summary(key))
+                item.setData(Qt.ItemDataRole.UserRole, key)
+                item.setToolTip(
+                    f"{self._source_title(key)}\n"
+                    f"{self._sources[key].get('url', 'адрес не указан')}"
+                    if isinstance(self._sources.get(key), dict)
+                    else key
+                )
+                self._source_list.addItem(item)
+        finally:
+            self._source_list.blockSignals(blocked)
+        if current is not None:
+            self._select_key(self._source_list, current)
+        self._source_selected()
+
+    def _source_selected(self) -> None:
+        source_id = self._selected_source_id()
+        if source_id is None:
+            self._source_label.setText(
+                "Источник не выбран." if self._sources else "Подключение не настроено."
+            )
+            self._connection_result.setText(
+                "Выберите источник 1С или добавьте новый."
+                if self._sources
+                else "Подключение ещё не проверялось."
+            )
+        else:
+            self._source_label.setText(f"Выбран: {self._source_summary(source_id)}")
+            self._connection_result.setText(
+                self._source_results.get(
+                    source_id,
+                    "Проверить сохранённое подключение можно на этой странице.",
+                )
+            )
+        self._update_actions_enabled()
+
+    def _edit_source(self) -> None:
+        key = self._selected_source_id()
+        if key is None:
+            if self._sources:
+                self._set_error(self._source_error, "Выберите источник 1С в списке.")
+                return
+            self._open_source_form(None, new=True)
+        else:
+            self._open_source_form(key)
+
+    def _open_source_form(self, key: str | None = None, *, new: bool = False) -> None:
         if not self._source_form.isHidden():
-            self._source_url.setFocus()
+            self._source_title_edit.setFocus()
             return
         if self._form_open():
             self._set_error(
                 self._source_error, "Сначала сохраните или закройте открытую форму."
             )
             return
-        self._source_url.setText(str(self._source.get("url", "")))
-        self._source_timezone.setText(str(self._source.get("timezone", "")))
-        self._source_user.clear()
-        self._source_password.clear()
+        target = (
+            None
+            if new or (key is None and not self._sources)
+            else (key if key is not None else self._selected_source_id())
+        )
+        if target is not None and target not in self._sources:
+            self._set_error(self._source_error, "Выберите сохранённый источник 1С.")
+            return
+        values = self._sources.get(target, {}) if target is not None else {}
+        if not isinstance(values, dict):
+            self._set_error(self._source_error, "Источник 1С повреждён.")
+            return
+        self._editing_source = target
+        self._source_form_pending = self._pending.copy()
+        for field, value in (
+            (self._source_title_edit, str(values.get("title", ""))),
+            (self._source_url, str(values.get("url", ""))),
+            (self._source_timezone, str(values.get("timezone", ""))),
+            (self._source_user, ""),
+            (self._source_password, ""),
+        ):
+            blocked = field.blockSignals(True)
+            field.setText(value)
+            field.blockSignals(blocked)
+        self._source_id_view.setText(
+            target if target is not None else "Будет назначен автоматически"
+        )
         self._source_form_checked = False
         self._edited_forms.discard("source")
         self._set_error(self._source_error, "")
         self._source_form.show()
+        self._source_list.setEnabled(False)
         self._update_actions_enabled()
         self._source_url.setFocus()
 
     def _cancel_source(self) -> None:
         self._source_password.clear()
         self._source_form.hide()
+        self._editing_source = None
+        if self._source_form_pending is not None:
+            self._pending = self._source_form_pending
+            self._source_form_pending = None
         self._source_form_checked = False
-        self._connection_result.setText(
-            "1С отвечает. OData доступен."
-            if self._source_checked
-            else "Проверить сохранённое подключение можно на этой странице."
-        )
+        self._source_list.setEnabled(True)
         self._edited_forms.discard("source")
         self._set_error(self._source_error, "")
+        self._source_selected()
         self._update_actions_enabled()
 
     def _secret_ref(self, value: str, previous: object) -> str:
@@ -1592,89 +1827,199 @@ class SettingsPage(QWidget):
         self._mark_form_edited("source")
         self._source_form_checked = False
         self._connection_result.setText("Введённые данные ещё не проверены.")
+        self._update_setup_route()
 
-    def _source_candidate(self) -> dict[str, Any]:
-        return {
+    def _source_candidate(self, target: str | None) -> dict[str, Any]:
+        previous = self._sources.get(target, {}) if target is not None else {}
+        if not isinstance(previous, dict):
+            previous = {}
+        candidate: dict[str, Any] = {
             "url": self._source_url.text().strip(),
             "username_env": self._secret_ref(
-                self._source_user.text().strip(), self._source.get("username_env")
+                self._source_user.text().strip(), previous.get("username_env")
             ),
             "password_env": self._secret_ref(
-                self._source_password.text(), self._source.get("password_env")
-            ),
-            **(
-                {"timezone": timezone}
-                if (timezone := self._source_timezone.text().strip())
-                else {}
+                self._source_password.text(), previous.get("password_env")
             ),
         }
+        if title := self._source_title_edit.text().strip():
+            candidate["title"] = title
+        if timezone := self._source_timezone.text().strip():
+            candidate["timezone"] = timezone
+        return candidate
+
+    @staticmethod
+    def _source_transport_signature(entry: object) -> tuple[object, ...]:
+        if not isinstance(entry, dict):
+            return ()
+        return (
+            entry.get("url"),
+            entry.get("timezone"),
+            entry.get("username_env"),
+            entry.get("password_env"),
+        )
+
+    def _material_url_change(
+        self, target: str | None, candidate: Mapping[str, object]
+    ) -> bool:
+        if target is None:
+            return False
+        old = self._sources.get(target)
+        if not isinstance(old, dict):
+            return False
+        old_url = str(old.get("url", "")).strip()
+        new_url = str(candidate.get("url", "")).strip()
+        if old_url == new_url:
+            return False
+        try:
+            old_source = load_source(old)
+            new_source = load_source(candidate)
+        except ValueError:
+            return True
+        return (old_source.server, old_source.publication) != (
+            new_source.server,
+            new_source.publication,
+        )
 
     def _check_source(self) -> None:
         before = self._pending.copy()
         editing = not self._source_form.isHidden()
+        target = self._editing_source if editing else self._selected_source_id()
         try:
-            source = load_source(self._source_candidate() if editing else self._source)
+            if editing:
+                source = load_source(self._source_candidate(target))
+            elif target is not None and isinstance(self._sources.get(target), dict):
+                source = load_source(self._sources[target])
+            else:
+                raise ValueError("Выберите источник 1С.")
             get_secret = self._snapshot_secrets()
         except ValueError as error:
+            self._pending = before
             self._set_error(self._source_error, str(error))
             return
         finally:
             self._pending = before
         self._source_form_checked = False
+        if not editing and target is not None:
+            self._source_checked.discard(target)
+            self._source_results[target] = "Проверяем доступ к 1С…"
+        self._connection_result.setText("Проверяем доступ к 1С…")
+        self._update_setup_route()
 
         async def read() -> None:
             async with open_source(source, get_secret) as client:
                 await client.entity_sets()
 
         def checked(_: None) -> None:
-            self._source_form_checked = editing
-            if not editing:
-                self._source_checked = True
-                self._update_setup_route()
-            self._connection_result.setText(
-                "1С отвечает. Сохраните подключение."
-                if editing
-                else "1С отвечает. OData доступен."
-            )
+            if editing:
+                self._source_form_checked = True
+                message = "1С отвечает. Сохраните подключение."
+            else:
+                message = "1С отвечает. OData доступен."
+                if target is not None:
+                    self._source_checked.add(target)
+                    self._source_results[target] = message
+            self._connection_result.setText(message)
+            self._update_setup_route()
             self._status.clear()
 
-        if not editing:
-            self._source_checked = False
+        def failed() -> None:
+            if editing:
+                self._source_form_checked = False
+                message = "Проверка подключения не пройдена."
+            else:
+                message = "Проверка подключения не пройдена."
+                if target is not None:
+                    self._source_checked.discard(target)
+                    self._source_results[target] = message
+            self._connection_result.setText(message)
             self._update_setup_route()
-        self._connection_result.setText("Проверяем доступ к 1С…")
+
         self._start_read(
             "Проверка подключения…",
             lambda _trace: asyncio.run(read()),
             checked,
             error_label=self._source_error,
-            on_failure=lambda: self._connection_result.setText(
-                "Проверка подключения не пройдена."
-            ),
+            on_failure=failed,
         )
 
     def _save_source(self) -> None:
         before = self._pending.copy()
         checked = self._source_form_checked
+        target = self._editing_source
         try:
-            self._persist(source=self._source_candidate())
+            candidate = self._source_candidate(target)
+            load_source(candidate)
+            if (
+                target is not None
+                and self._material_url_change(target, candidate)
+                and (used := self._source_usage(target))
+            ):
+                raise ValueError(
+                    f"Источник «{self._source_title(target)}» используется "
+                    f"ассортиментом: {', '.join(used)}. Смена адреса публикации "
+                    "перенесла бы товары, ПЛУ и правила в другую базу 1С. "
+                    "Создайте новый источник и заново соберите или привяжите "
+                    "к нему ассортимент."
+                )
+            key = target or f"source_{uuid4().hex}"
+            self._persist(sources={**self._sources, key: candidate})
         except (OSError, ValueError) as error:
             self._pending = before
             self._set_error(self._source_error, describe_error(error))
             return
-        if not self._wizard.isHidden():
-            self._cancel_wizard()
+        self._source_form_pending = None
         self._source_password.clear()
         self._source_form.hide()
+        self._editing_source = None
+        self._source_list.setEnabled(True)
         if checked:
-            self._source_checked = True
+            self._source_checked.add(key)
+            self._source_results[key] = "1С отвечает. OData доступен."
+        elif key not in self._source_checked:
+            self._source_results[key] = "Сохранённое подключение ещё не проверено."
         self._edited_forms.discard("source")
         self._set_error(self._source_error, "")
-        self._connection_result.setText(
-            "1С отвечает. OData доступен."
-            if self._source_checked
-            else "Сохранённое подключение ещё не проверено."
-        )
         self._saved("Подключение сохранено.")
+        self._select_key(self._source_list, key)
+        self._source_selected()
+
+    def _remove_source(self) -> None:
+        if self._form_open():
+            self._set_error(
+                self._source_error, "Сначала сохраните или закройте открытую форму."
+            )
+            return
+        key = self._selected_source_id()
+        if key is None:
+            return
+        if used := self._source_usage(key):
+            self._set_error(
+                self._source_error,
+                f"Источник «{self._source_title(key)}» используется ассортиментом: "
+                f"{', '.join(used)}. Сначала перенесите эти ассортименты на другой "
+                "источник, затем удалите источник.",
+            )
+            return
+        if not self._confirm_removal(
+            f"Удалить источник «{self._source_title(key)}» из программы?"
+        ):
+            return
+        try:
+            self._persist(
+                sources={
+                    name: entry for name, entry in self._sources.items() if name != key
+                }
+            )
+        except (OSError, ValueError) as error:
+            self._set_error(self._source_error, describe_error(error))
+            return
+        self._source_checked.discard(key)
+        self._source_results.pop(key, None)
+        self._set_error(self._source_error, "")
+        remaining = next(iter(self._sources), None)
+        self._refresh_sources(remaining)
+        self._saved("Источник 1С удалён.")
 
     def _open_profile_form(self, key: str | None) -> None:
         if not self._profile_form.isHidden():
@@ -1712,6 +2057,21 @@ class SettingsPage(QWidget):
         self._profile_id_label.setVisible(is_new)
         self._profile_id.setVisible(is_new)
         self._profile_id.clear()
+        self._profile_source.blockSignals(True)
+        try:
+            self._profile_source.clear()
+            self._profile_source.addItem("Выберите источник 1С", "")
+            for source_id in self._sources:
+                self._profile_source.addItem(self._source_summary(source_id), source_id)
+            current_source = self._profile_source_key(key) if key is not None else ""
+            if is_new and len(self._sources) == 1:
+                current_source = next(iter(self._sources))
+            index = self._profile_source.findData(current_source)
+            self._profile_source.setCurrentIndex(index if index >= 0 else 0)
+        finally:
+            self._profile_source.blockSignals(False)
+        self._profile_source.setEnabled(is_new)
+        self._profile_source_hint.setVisible(not is_new)
         for field, edit in self._profile_edits.items():
             edit.setText(str(values.get(field, "")))
         self._edited_forms.discard("profile")
@@ -1733,7 +2093,11 @@ class SettingsPage(QWidget):
         raw = {field: edit.text() for field, edit in self._profile_edits.items()}
         try:
             name = key or self._new_id(self._profile_id.text(), self._profiles)
+            source_id = self._profile_source.currentData()
+            if not isinstance(source_id, str) or source_id not in self._sources:
+                raise ValueError("Выберите источник 1С для ассортимента.")
             candidate = dict(section(self._profiles.get(name, {}), "Ассортимент"))
+            candidate["source"] = source_id
             prices = dict(section(candidate.pop("prices", {}), "Цены"))
             for field, value in raw.items():
                 target = prices if field.startswith("prices_") else candidate
@@ -1760,6 +2124,18 @@ class SettingsPage(QWidget):
         key = self._selected_key(self._profile_list)
         if key is not None:
             self._start_wizard(key)
+
+    def _change_profile_source(self) -> None:
+        if not self._profile_source_change.isEnabled():
+            return
+        key = self._selected_key(self._profile_list)
+        if key is None:
+            return
+        current = self._profile_source_key(key)
+        chosen = self._choose_source("Сменить источник 1С", current)
+        if chosen is None or chosen == current:
+            return
+        self._start_wizard(key, source_id=chosen, retarget=True)
 
     def _copy_profile(self) -> None:
         key = self._selected_key(self._profile_list)
@@ -2064,7 +2440,7 @@ class SettingsPage(QWidget):
             entry = section(self._scales[key], key)
             return parse_settings(
                 {
-                    "source": self._source,
+                    "sources": self._sources,
                     "profiles": self._profiles,
                     "scales": {key: {**entry, "enabled": True}},
                 }
@@ -2241,20 +2617,42 @@ class SettingsPage(QWidget):
     def _update_actions_enabled(self) -> None:
         form_open = self._form_open()
         enabled = self._unlocked and not self._running and not form_open
-        has_source = bool(self._source.get("url"))
+        has_source = bool(self._sources)
+        selected_source = self._selected_source_id() is not None
         has_profile = self._selected_key(self._profile_list) is not None
-        self._preview_button.setEnabled(enabled and has_source and has_profile)
-        self._metadata_button.setEnabled(enabled and has_source)
+        profile_source_ready = has_profile and self._profile_source_available(
+            self._selected_key(self._profile_list) or ""
+        )
+        self._preview_button.setEnabled(enabled and profile_source_ready)
+        self._metadata_button.setEnabled(enabled and selected_source)
         self._profile_wizard_button.setEnabled(enabled and has_source)
         self._profile_wizard_button.setToolTip(
-            "" if has_source else "Сначала сохраните подключение к 1С."
+            "" if has_source else "Сначала сохраните источник 1С."
         )
-        self._profile_edit_button.setEnabled(enabled and has_source and has_profile)
+        self._profile_edit_button.setEnabled(enabled and profile_source_ready)
+        self._profile_source_change.setEnabled(
+            enabled and has_profile and len(self._sources) > 1
+        )
+        self._profile_source_change.setToolTip(
+            "Перепривязать ассортимент к другому источнику 1С."
+            if len(self._sources) > 1
+            else "Добавьте второй источник 1С, чтобы сменить привязку."
+        )
         self._profile_copy.setEnabled(enabled and has_profile)
         self._issue_recovery.setEnabled(enabled)
         self._export_button.setEnabled(enabled and has_source)
         self._import_button.setEnabled(enabled and not self.dirty)
         self._source_button.setVisible(self._source_form.isHidden())
+        self._source_button.setEnabled(
+            enabled and (selected_source or not self._sources)
+        )
+        self._source_add.setVisible(self._source_form.isHidden())
+        self._source_add.setEnabled(enabled and has_source)
+        self._source_delete.setVisible(self._source_form.isHidden())
+        self._source_delete.setEnabled(enabled and selected_source)
+        self._source_list.setEnabled(
+            self._unlocked and not self._running and self._source_form.isHidden()
+        )
         self._profile_wizard_button.setVisible(self._profile_form.isHidden())
         self._scale_add.setVisible(self._scale_form.isHidden())
         self._scale_add.setEnabled(enabled and bool(self._profiles))
@@ -2280,7 +2678,7 @@ class SettingsPage(QWidget):
         self._source_check.setEnabled(
             self._unlocked
             and not self._running
-            and (has_source or not self._source_form.isHidden())
+            and (selected_source or not self._source_form.isHidden())
         )
         self._updates_save.setEnabled(
             self._unlocked and not self._running and "updates" in self._edited_forms
@@ -2300,6 +2698,11 @@ class SettingsPage(QWidget):
             for key, entry in self._scales.items()
             if isinstance(entry, dict) and entry.get("enabled", True)
         }
+        configured_sources = {
+            key
+            for key, entry in self._sources.items()
+            if isinstance(entry, dict) and str(entry.get("url", "")).strip()
+        }
 
         def state(configured: bool, checked: bool) -> str:
             return (
@@ -2310,7 +2713,10 @@ class SettingsPage(QWidget):
                 else "Не настроено"
             )
 
-        source = state(bool(self._source.get("url")), self._source_checked)
+        source = state(
+            bool(configured_sources),
+            bool(configured_sources) and configured_sources <= self._source_checked,
+        )
         profiles = state(
             bool(self._profiles), self._profiles.keys() <= self._checked_profiles
         )
@@ -2324,10 +2730,16 @@ class SettingsPage(QWidget):
             f"1С: {source} → Ассортимент: {profiles} → Весы: {scales} → "
             f"Контрольная этикетка: {labels}"
         )
+        source_notes = ", ".join(
+            f"{self._source_title(key)}: "
+            f"{'проверен' if key in self._source_checked else 'не проверен'}"
+            for key in configured_sources
+        )
         self._setup_route.setToolTip(
             "Проверки относятся к текущему сеансу. Для ассортимента и весов "
             "статус «Проверено» означает, что проверены все сохранённые "
             "ассортименты и все включённые весы соответственно."
+            + (f" Источники 1С — {source_notes}." if source_notes else "")
         )
 
     def _sync_wizard_controls(self) -> None:
@@ -2339,17 +2751,13 @@ class SettingsPage(QWidget):
         self._wizard.navigation.setEnabled(not self._running)
 
     def _refresh(self) -> None:
-        has_source = bool(self._source.get("url"))
-        self._source_label.setText(
-            f"Адрес: {self._source['url']}"
-            if has_source
-            else "Подключение не настроено."
-        )
+        has_source = bool(self._sources)
+        self._refresh_sources()
         self._source_button.setText(
-            "Изменить подключение…" if has_source else "Подключить 1С…"
+            "Изменить подключение…" if self._sources else "Подключить 1С…"
         )
         self._profile_hint.setText(
-            "Сначала сохраните подключение на вкладке «1С»."
+            "Сначала добавьте источник 1С на вкладке «1С»."
             if not has_source
             else "Создайте первый ассортимент, чтобы назначить его весам."
             if not self._profiles
@@ -2367,8 +2775,15 @@ class SettingsPage(QWidget):
 
         self._profile_list.clear()
         for key in self._profiles:
-            item = QListWidgetItem(self._profile_title(key))
+            source_id = self._profile_source_key(key)
+            source_note = (
+                self._source_title(source_id)
+                if source_id in self._sources
+                else "источник не найден"
+            )
+            item = QListWidgetItem(f"{self._profile_title(key)} · {source_note}")
             item.setData(Qt.ItemDataRole.UserRole, key)
+            item.setToolTip(f"Источник 1С: {source_note}")
             self._profile_list.addItem(item)
 
         self._scale_list.clear()
@@ -2421,70 +2836,205 @@ class SettingsPage(QWidget):
 
         return get_secret
 
-    def _start_wizard(self, key: str | None = None) -> None:
-        if not self._source.get("url"):
+    def _choose_source(self, title: str, current: str | None) -> str | None:
+        """Явный выбор источника. При нескольких источниках нет угадывания."""
+        if not self._sources:
+            return None
+        if len(self._sources) == 1:
+            return next(iter(self._sources))
+        dialog = QDialog(self)
+        dialog.setObjectName("sourceChoiceDialog")
+        dialog.setWindowTitle(title)
+        dialog.resize(460, 170)
+        layout = QVBoxLayout(dialog)
+        hint = QLabel(
+            "Выберите источник 1С. Поля, товары и цены будут прочитаны именно из него."
+        )
+        hint.setWordWrap(True)
+        hint.setObjectName("subtitle")
+        layout.addWidget(hint)
+        form = self._form()
+        combo = QComboBox()
+        combo.setObjectName("sourceChoice")
+        combo.addItem("Выберите источник 1С", "")
+        for source_id in self._sources:
+            combo.addItem(self._source_summary(source_id), source_id)
+        index = combo.findData(current) if current is not None else -1
+        if index < 0 and len(self._sources) == 1:
+            index = 1
+        combo.setCurrentIndex(max(0, index))
+        form.addRow("Источник 1С", combo)
+        layout.addLayout(form)
+        error = self._error_label()
+        layout.addWidget(error)
+
+        def submit() -> None:
+            chosen = combo.currentData()
+            if not isinstance(chosen, str) or chosen not in self._sources:
+                self._set_error(error, "Выберите источник 1С.")
+                return
+            dialog.accept()
+
+        layout.addWidget(self._form_buttons("Продолжить", submit, dialog.reject))
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        chosen = combo.currentData() if accepted else None
+        dialog.deleteLater()
+        return chosen if isinstance(chosen, str) else None
+
+    @staticmethod
+    def _retarget_existing(existing: Mapping[str, object]) -> dict[str, object]:
+        """Сбросить привязки к старой базе перед сменой источника."""
+        result = deepcopy(dict(existing))
+        result.pop("selected_products", None)
+        result.pop("exchange_rule", None)
+        result.pop("product_key", None)
+        result.pop("code_source", None)
+        prices = result.get("prices")
+        if isinstance(prices, dict):
+            prices = dict(prices)
+            prices.pop("filter", None)
+            prices.pop("period", None)
+            prices.pop("product_key", None)
+            if prices:
+                result["prices"] = prices
+            else:
+                result.pop("prices", None)
+        return result
+
+    def _start_wizard(
+        self,
+        key: str | None = None,
+        *,
+        source_id: str | None = None,
+        retarget: bool = False,
+    ) -> None:
+        if not self._sources:
             self._tabs.setCurrentIndex(self._source_tab)
-            self._open_source_form()
+            self._open_source_form(None, new=True)
             self._status.setText(
-                "Введите адрес 1С и учётные данные, затем сохраните подключение."
+                "Добавьте источник 1С, адрес и учётные данные, затем сохраните."
+            )
+            return
+        existing: dict[str, object] | None = None
+        if key is not None:
+            try:
+                existing = dict(section(self._profiles[key], "Ассортимент"))
+            except (KeyError, ValueError) as error:
+                self._set_error(self._operation_error, describe_error(error))
+                return
+            if source_id is None:
+                source_id = self._profile_source_key(key)
+            elif retarget and source_id == self._profile_source_key(key):
+                return
+            if retarget:
+                existing = self._retarget_existing(existing)
+        elif source_id is None:
+            source_id = self._choose_source("Источник 1С для нового ассортимента", None)
+            if source_id is None:
+                return
+        if source_id not in self._sources:
+            self._set_error(
+                self._operation_error,
+                "Источник 1С не найден. Выберите другой источник для ассортимента.",
             )
             return
         try:
-            source = load_source(self._source)
+            source = load_source(self._sources[source_id])
         except ValueError as error:
             self._set_error(self._operation_error, str(error))
             return
+        source_title = self._source_title(source_id)
         get_secret = self._snapshot_secrets()
+        notice = (
+            "Источник изменён. Проверьте поля, товары и цены заново."
+            if retarget
+            else ""
+        )
 
         async def read() -> PublishedSchema:
             async with open_source(source, get_secret) as infobase:
                 return await discover_schema(infobase)
 
         self._start_read(
-            "Чтение полей товаров и цен…",
+            f"Чтение полей источника «{source_title}»…",
             lambda _trace: asyncio.run(read()),
-            lambda schema: self._show_wizard(schema, key),
+            lambda schema: self._show_wizard(schema, key, source_id, existing, notice),
         )
 
-    def _show_wizard(self, schema: PublishedSchema, key: str | None) -> None:
+    def _show_wizard(
+        self,
+        schema: PublishedSchema,
+        key: str | None,
+        source_id: str,
+        existing: dict[str, object] | None = None,
+        notice: str = "",
+    ) -> None:
         self._wizard_profile = key
+        self._wizard_source = source_id
         name = "Весовые товары"
         used_names = {self._profile_title(profile) for profile in self._profiles}
         suffix = 2
         while name in used_names:
             name = f"Весовые товары {suffix}"
             suffix += 1
+        can_change_source = len(self._sources) > 1
         if key is not None:
             self._wizard.begin(
                 schema,
                 self._profile_title(key),
-                existing=section(self._profiles[key], "Ассортимент"),
+                existing=existing,
+                source_id=source_id,
+                source_title=self._source_title(source_id),
+                can_change_source=can_change_source,
             )
         else:
-            self._wizard.begin(schema, name)
+            self._wizard.begin(
+                schema,
+                name,
+                source_id=source_id,
+                source_title=self._source_title(source_id),
+                can_change_source=can_change_source,
+            )
         self._profile_standard.hide()
         self._wizard.show()
         self._tabs.setCurrentIndex(self._profiles_tab)
         self._profiles_scroll.verticalScrollBar().setValue(0)
-        self._status.clear()
+        self._status.setText(notice)
         self._update_actions_enabled()
+
+    def _change_wizard_source(self) -> None:
+        if self._wizard.isHidden():
+            return
+        current = self._wizard_source
+        chosen = self._choose_source("Источник 1С ассортимента", current)
+        if chosen is None or chosen == current:
+            return
+        self._start_wizard(self._wizard_profile, source_id=chosen, retarget=True)
 
     def _read_product_choices(self) -> None:
         self._set_error(self._operation_error, "")
+        source_id = self._wizard_source
         try:
             entity, name, odata_filter = self._wizard.product_query()
-            source = load_source(self._source)
+            if source_id is None or source_id not in self._sources:
+                raise ValueError("Выберите источник 1С для ассортимента.")
+            source = load_source(self._sources[source_id])
         except ValueError as error:
             self._set_error(self._operation_error, str(error))
             return
+        source_title = self._source_title(source_id)
         get_secret = self._snapshot_secrets()
 
         def loaded(rows: list[tuple[str, str]]) -> None:
+            if self._wizard_source != source_id:
+                return
             self._wizard.show_products(rows)
-            self._status.setText(f"Доступно товаров для выбора: {len(rows)}.")
+            self._status.setText(
+                f"«{source_title}»: доступно товаров для выбора — {len(rows)}."
+            )
 
         self._start_read(
-            "Чтение списка товаров…",
+            f"Чтение списка товаров из «{source_title}»…",
             lambda trace: asyncio.run(
                 list_products(
                     source, entity, name, odata_filter, get_secret, trace=trace
@@ -2499,21 +3049,29 @@ class SettingsPage(QWidget):
             draft = self._wizard.proposal()
             if not draft[0].strip():
                 raise ValueError("Введите название ассортимента.")
-            source = load_source(self._source)
+            source_id = draft[1].get("source")
+            if not isinstance(source_id, str) or source_id not in self._sources:
+                raise ValueError("Выберите источник 1С для ассортимента.")
+            source = load_source(self._sources[source_id])
             profile = load_profile(draft[1])
         except ValueError as error:
             self._set_error(self._operation_error, str(error))
             return
         get_secret = self._snapshot_secrets()
+        source_title = self._source_title(source_id)
         self._start_read(
-            "Проверка всего ассортимента из 1С…",
+            f"Проверка ассортимента из «{source_title}»…",
             lambda trace: asyncio.run(
                 preview_catalog(source, profile, get_secret, trace=trace)
             ),
-            lambda products: self._show_wizard_review(draft, products),
+            lambda products: self._show_wizard_review(draft, products, source_id),
         )
 
-    def _show_wizard_review(self, draft: DraftProfile, catalog: CatalogResult) -> None:
+    def _show_wizard_review(
+        self, draft: DraftProfile, catalog: CatalogResult, source_id: str
+    ) -> None:
+        if self._wizard_source != source_id:
+            return
         self._wizard.show_review(draft, catalog)
         self._status.clear()
         QTimer.singleShot(0, self._scroll_to_review)
@@ -2529,6 +3087,9 @@ class SettingsPage(QWidget):
         title, profile = reviewed
         key = self._wizard_profile or f"assortment_{uuid4().hex}"
         try:
+            source_id = profile.get("source")
+            if not isinstance(source_id, str) or source_id not in self._sources:
+                raise ValueError("Выберите источник 1С для ассортимента.")
             if any(
                 key != other
                 and self._profile_title(other).casefold() == title.strip().casefold()
@@ -2543,7 +3104,10 @@ class SettingsPage(QWidget):
             return
         self._cancel_wizard()
         self._checked_profiles.add(key)
-        self._saved("Ассортимент сохранён. Его можно назначить на вкладке «Весы».")
+        self._saved(
+            f"Ассортимент сохранён для источника «{self._source_title(source_id)}». "
+            "Его можно назначить на вкладке «Весы»."
+        )
         self._select_key(self._profile_list, key)
 
     def _request_cancel_wizard(self) -> None:
@@ -2566,6 +3130,7 @@ class SettingsPage(QWidget):
         self._wizard.invalidate()
         self._wizard.hide()
         self._wizard_profile = None
+        self._wizard_source = None
         self._profile_standard.show()
         self._set_error(self._operation_error, "")
         self._status.clear()
@@ -2573,12 +3138,16 @@ class SettingsPage(QWidget):
 
     def _read_metadata(self) -> None:
         self._set_error(self._operation_error, "")
+        source_id = self._selected_source_id()
         try:
-            source = load_source(self._source)
+            if source_id is None or source_id not in self._sources:
+                raise ValueError("Выберите источник 1С.")
+            source = load_source(self._sources[source_id])
         except ValueError as error:
             self._set_error(self._operation_error, str(error))
             return
         entity = self._metadata_entity.text()
+        source_title = self._source_title(source_id)
         get_secret = self._snapshot_secrets()
 
         async def read() -> str:
@@ -2594,13 +3163,17 @@ class SettingsPage(QWidget):
                 raise ValueError("1С не вернула корректные метаданные OData.") from None
 
         self._start_read(
-            "Чтение метаданных 1С…",
+            f"Чтение метаданных «{source_title}»…",
             lambda _trace: asyncio.run(read()),
-            self._show_metadata,
+            lambda text: self._show_metadata(text, source_title),
         )
 
-    def _show_metadata(self, text: str) -> None:
-        self._status.setText("Метаданные прочитаны.")
+    def _show_metadata(self, text: str, source_title: str = "") -> None:
+        self._status.setText(
+            f"Метаданные прочитаны: {source_title}."
+            if source_title
+            else "Метаданные прочитаны."
+        )
         self._metadata_box.setPlainText(text or "Нет опубликованных данных.")
         self._metadata_box.show()
 
@@ -2610,15 +3183,24 @@ class SettingsPage(QWidget):
         if key is None or key not in self._profiles:
             self._set_error(self._operation_error, "Выберите профиль товаров.")
             return
+        source_id = self._profile_source_key(key)
         try:
-            source = load_source(self._source)
+            if source_id not in self._sources:
+                raise ValueError(
+                    f"У ассортимента «{self._profile_title(key)}» не найден "
+                    f"источник 1С «{source_id}»."
+                )
+            source = load_source(self._sources[source_id])
             profile = load_profile(section(self._profiles[key], key))
         except ValueError as error:
             self._set_error(self._operation_error, str(error))
             return
+        source_title = self._source_title(source_id)
         get_secret = self._snapshot_secrets()
 
         def show(catalog: CatalogResult) -> None:
+            if self._profile_source_key(key) != source_id:
+                return
             if catalog.products:
                 self._checked_profiles.add(key)
             self._update_setup_route()
@@ -2627,7 +3209,7 @@ class SettingsPage(QWidget):
         self._checked_profiles.discard(key)
         self._update_setup_route()
         self._start_read(
-            "Чтение товаров и цен из 1С…",
+            f"Чтение товаров из «{source_title}»…",
             lambda trace: asyncio.run(
                 preview_catalog(source, profile, get_secret, trace=trace)
             ),
@@ -2729,42 +3311,64 @@ class SettingsPage(QWidget):
         self.busy_changed.emit(running)
 
     def _persist(self, **changes: dict[str, Any]) -> None:
-        data = {
-            "source": self._source,
+        data: dict[str, Any] = {
+            "sources": self._sources,
             "profiles": self._profiles,
             "scales": self._scales,
             "scale_groups": self._scale_groups,
         }
         data.update(changes)
-        self.storage.save(data, self._pending)
-        if self._source != data["source"]:
-            self._source_checked = False
-            self._connection_result.setText("Сохранённое подключение ещё не проверено.")
-            self._checked_profiles.clear()
-            self._checked_labels.clear()
+        storage_data = deepcopy(data)
+        self.storage.save(storage_data, self._pending)
+        old_sources = self._sources
+        old_profiles = self._profiles
+        old_scales = self._scales
+        new_sources = storage_data["sources"]
+        new_profiles = storage_data["profiles"]
+        new_scales = storage_data["scales"]
+        new_groups = storage_data["scale_groups"]
+
+        changed_sources = {
+            key
+            for key, entry in new_sources.items()
+            if key not in old_sources
+            or self._source_transport_signature(old_sources.get(key))
+            != self._source_transport_signature(entry)
+        }
+        self._source_checked &= set(new_sources)
+        self._source_checked -= changed_sources
+        for key in list(self._source_results):
+            if key not in new_sources:
+                self._source_results.pop(key, None)
+        for key in changed_sources:
+            self._source_results[key] = "Сохранённое подключение ещё не проверено."
+
         self._checked_profiles = {
             key
             for key in self._checked_profiles
-            if key in data["profiles"] and self._profiles[key] == data["profiles"][key]
+            if key in new_profiles
+            and old_profiles.get(key) == new_profiles[key]
+            and self._profile_source_key(key) in new_sources
+            and self._profile_source_key(key) not in changed_sources
         }
         self._checked_scales = {
             key
             for key in self._checked_scales
-            if key in data["scales"] and self._scales[key] == data["scales"][key]
+            if key in new_scales and old_scales.get(key) == new_scales[key]
         }
         self._checked_labels = {
             key
             for key in self._checked_labels & self._checked_scales
-            if isinstance(entry := self._scales[key], dict)
-            and (profile := entry.get("profile")) in data["profiles"]
-            and self._profiles.get(profile) == data["profiles"][profile]
+            if isinstance(entry := new_scales[key], dict)
+            and (profile := entry.get("profile")) in new_profiles
+            and old_profiles.get(profile) == new_profiles[profile]
+            and self._profile_source_key(profile) in new_sources
+            and self._profile_source_key(profile) not in changed_sources
         }
-        self._source, self._profiles, self._scales, self._scale_groups = (
-            data["source"],
-            data["profiles"],
-            data["scales"],
-            data["scale_groups"],
-        )
+        self._sources = new_sources
+        self._profiles = new_profiles
+        self._scales = new_scales
+        self._scale_groups = new_groups
         self._pending.clear()
 
     def _saved(self, message: str) -> None:
@@ -2800,60 +3404,195 @@ class SettingsPage(QWidget):
         if not filename:
             return
         self._set_error(self._operation_error, "")
+        path = Path(filename)
         try:
-            data = read_settings_export(Path(filename))
-            source = section(data.get("source"), "source")
-            profiles = section(data.get("profiles"), "profiles")
-            groups = section(data.get("scale_groups"), "scale_groups")
+            data = read_settings_export(path)
+            canonical = normalize_sources(data)
+            sources = {
+                key: dict(section(value, f"sources.{key}"))
+                for key, value in section(
+                    canonical.get("sources", {}), "sources"
+                ).items()
+            }
+            profiles = {
+                key: dict(section(value, key))
+                for key, value in section(
+                    canonical.get("profiles", {}), "profiles"
+                ).items()
+            }
             scales = {
-                key: section(value, key)
-                for key, value in section(data.get("scales"), "scales").items()
+                key: dict(section(value, key))
+                for key, value in section(canonical.get("scales", {}), "scales").items()
+            }
+            groups = {
+                key: dict(section(value, key))
+                for key, value in section(
+                    canonical.get("scale_groups", {}), "scale_groups"
+                ).items()
             }
         except (OSError, ValueError) as error:
             self._set_error(self._operation_error, describe_error(error))
             return
+        try:
+            raw_export = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError):
+            raw_export = None
+        legacy_import = isinstance(raw_export, dict) and raw_export.get("version") == 1
+
+        def source_title(key: str, entry: Mapping[str, object]) -> str:
+            return self._source_entry_title(key, entry)
+
+        def profile_title(key: str, entry: Mapping[str, object]) -> str:
+            title = entry.get("title")
+            return title.strip() if isinstance(title, str) and title.strip() else key
+
+        def scale_title(key: str, entry: Mapping[str, object]) -> str:
+            name = entry.get("name")
+            return name.strip() if isinstance(name, str) and name.strip() else key
+
+        def scale_address(entry: Mapping[str, object]) -> str:
+            return f"{entry.get('host', '—')}:{entry.get('port', 1111)}"
+
+        def review_message() -> str:
+            lines: list[str] = []
+            if legacy_import:
+                lines.append(
+                    "Файл старого формата (версия 1): его единственный источник "
+                    f"будет сохранён как «{DEFAULT_SOURCE_ID}»."
+                )
+            lines.append("Источники 1С:")
+            for key, entry in sources.items():
+                title = source_title(key, entry)
+                address = str(entry.get("url", "")).strip() or "адрес не указан"
+                old = self._sources.get(key)
+                if not isinstance(old, dict):
+                    lines.append(f"  + новый «{title}» ({key}): {address}")
+                else:
+                    old_address = str(old.get("url", "")).strip() or "адрес не указан"
+                    if old_address != address:
+                        lines.append(
+                            f"  ~ замена «{title}» ({key}): {old_address} → {address}"
+                        )
+                    else:
+                        lines.append(
+                            f"  ~ замена «{title}» ({key}): "
+                            f"{address} (адрес без изменений)"
+                        )
+            for key in self._sources:
+                if key not in sources:
+                    lines.append(
+                        f"  - удаляется источник «{self._source_title(key)}» ({key})"
+                    )
+            lines.append("Ассортимент:")
+            for key, entry in profiles.items():
+                title = profile_title(key, entry)
+                source_id = str(entry.get("source", "")).strip() or DEFAULT_SOURCE_ID
+                old = self._profiles.get(key)
+                if not isinstance(old, dict):
+                    lines.append(f"  + новый «{title}» ({key}) · источник {source_id}")
+                else:
+                    old_source = self._profile_source_key(key)
+                    note = f" · источник {source_id}"
+                    if old_source != source_id:
+                        note += f" (был {old_source})"
+                    lines.append(f"  ~ замена «{title}» ({key}){note}")
+            for key in self._profiles:
+                if key not in profiles:
+                    lines.append(
+                        f"  - удаляется ассортимент "
+                        f"«{self._profile_title(key)}» ({key})"
+                    )
+            lines.append("Весы:")
+            for key, entry in scales.items():
+                title = scale_title(key, entry)
+                address = scale_address(entry)
+                old = self._scales.get(key)
+                if not isinstance(old, dict):
+                    lines.append(f"  + новые «{title}» ({key}): {address}")
+                else:
+                    old_address = scale_address(old)
+                    if old_address != address:
+                        lines.append(
+                            f"  ~ замена «{title}» ({key}): {old_address} → {address}"
+                        )
+                    else:
+                        lines.append(
+                            f"  ~ замена «{title}» ({key}): "
+                            f"{address} (адрес без изменений)"
+                        )
+            if not scales:
+                lines.append("  (нет весов)")
+            for key, entry in self._scales.items():
+                if key not in scales:
+                    name = (
+                        str(entry.get("name", key)).strip() or key
+                        if isinstance(entry, dict)
+                        else key
+                    )
+                    lines.append(f"  - удаляются «{name}» ({key})")
+            if groups:
+                lines.append(
+                    "Группы весов: "
+                    + ", ".join(
+                        f"{group.get('name', key)} ({key})"
+                        for key, group in groups.items()
+                    )
+                    + "."
+                )
+            lines.append(
+                "После подтверждения файл полностью заменит настройки выгрузки. "
+                "Введите учётные данные для этой кассы."
+            )
+            return "\n".join(lines)
+
+        fields: list[tuple[str, bool]] = []
+        for key, entry in sources.items():
+            title = source_title(key, entry)
+            address = str(entry.get("url", "")).strip() or "адрес не указан"
+            fields.append((f"Логин 1С «{title}» ({address})", False))
+            fields.append((f"Пароль 1С «{title}» ({address})", True))
+        for key, entry in scales.items():
+            title = scale_title(key, entry)
+            fields.append((f"Пароль весов «{title}» ({scale_address(entry)})", True))
 
         def apply(values: list[str]) -> None:
             before = self._pending.copy()
             try:
-                username, password, *device_passwords = values
-                source["username_env"] = self._secret_ref(username.strip(), None)
-                source["password_env"] = self._secret_ref(password, None)
-                for (key, scale), value in zip(
-                    scales.items(), device_passwords, strict=True
-                ):
+                expected = 2 * len(sources) + len(scales)
+                if len(values) != expected:
+                    raise ValueError("Недостаточно учётных данных для импорта.")
+                index = 0
+                for entry in sources.values():
+                    username = values[index].strip()
+                    password = values[index + 1]
+                    index += 2
+                    entry["username_env"] = self._secret_ref(username, None)
+                    entry["password_env"] = self._secret_ref(password, None)
+                for key, scale in scales.items():
+                    value = values[index]
+                    index += 1
                     if not (
                         1 <= len(value) <= 4 and value.isascii() and value.isdecimal()
                     ):
                         raise ValueError(
-                            f"Пароль весов «{scale.get('name', key)}» должен содержать "
-                            "от одной до четырёх цифр."
+                            f"Пароль весов «{scale.get('name', key)}» должен "
+                            "содержать от одной до четырёх цифр."
                         )
                     scale["password_env"] = self._secret_ref(value, None)
                 self._persist(
-                    source=source, profiles=profiles, scales=scales, scale_groups=groups
+                    sources=sources,
+                    profiles=profiles,
+                    scales=scales,
+                    scale_groups=groups,
                 )
-            except (OSError, ValueError):
+            except (OSError, ValueError, Timeout):
                 self._pending = before
                 raise
 
         if self._secret_dialog(
             "Проверка импорта",
-            f"Файл проверен. 1С: {source['url']}\n"
-            f"Ассортиментов: {len(profiles)} · весов: {len(scales)} · групп: {len(groups)}.\n"
-            "Сверьте адреса. После подтверждения файл заменит настройки выгрузки. "
-            "Введите учётные данные для этой кассы.",
-            [
-                ("Логин 1С", False),
-                ("Пароль 1С", True),
-                *[
-                    (
-                        f"{scale.get('name', key)} ({scale.get('host', '—')}:{scale.get('port', 1111)})",
-                        True,
-                    )
-                    for key, scale in scales.items()
-                ],
-            ],
+            review_message(),
+            fields,
             "Заменить настройки",
             apply,
         ):
