@@ -223,6 +223,15 @@ def _entry_title(
     return title
 
 
+def _entry_snapshot(entry: JournalEntry) -> str:
+    parts = []
+    if source_title := entry.source_title.strip():
+        parts.append(f"Источник 1С: {source_title}")
+    if assortment_title := entry.assortment_title.strip():
+        parts.append(f"Ассортимент: {assortment_title}")
+    return " · ".join(parts)
+
+
 def _append_entry(
     lines: list[str],
     entry: JournalEntry,
@@ -231,6 +240,9 @@ def _append_entry(
     include_attempt: bool = False,
 ) -> None:
     lines.append("• " + _entry_title(entry, labels, include_attempt=include_attempt))
+    snapshot = _entry_snapshot(entry)
+    if snapshot:
+        lines.append(f"  {snapshot}")
     message = entry.message.strip()
     if message:
         lines.append(f"  {message}")
@@ -398,6 +410,8 @@ class JournalPage(QWidget):
         return "\n".join(
             (
                 entry.name,
+                entry.source_title,
+                entry.assortment_title,
                 entry.message,
                 entry.action,
                 _action_label(entry.action),

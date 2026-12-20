@@ -289,6 +289,8 @@ class JournalEntry:
     diagnostics: str
     attempt: int
     target: str = ""
+    source_title: str = ""
+    assortment_title: str = ""
 
 
 @dataclass(frozen=True)
@@ -333,6 +335,16 @@ class History:
                 database.execute(
                     "ALTER TABLE results ADD COLUMN attempt INTEGER NOT NULL DEFAULT 0"
                 )
+            if "source_title" not in columns:
+                database.execute(
+                    "ALTER TABLE results "
+                    "ADD COLUMN source_title TEXT NOT NULL DEFAULT ''"
+                )
+            if "assortment_title" not in columns:
+                database.execute(
+                    "ALTER TABLE results "
+                    "ADD COLUMN assortment_title TEXT NOT NULL DEFAULT ''"
+                )
             database.execute(
                 "CREATE INDEX IF NOT EXISTS results_run_id ON results(run_id)"
             )
@@ -358,6 +370,8 @@ class History:
         *,
         run_id: str | None = None,
         attempt: int = 0,
+        source_title: str = "",
+        assortment_title: str = "",
     ) -> None:
         completed_at = datetime.now(UTC).isoformat(timespec="seconds")
         status = HistoryStatus.ERROR
@@ -368,7 +382,8 @@ class History:
         with closing(sqlite3.connect(self.path)) as database, database:
             database.execute(
                 "INSERT INTO results (completed_at, target, name, action, ok, message, "
-                "diagnostics, run_id, attempt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "diagnostics, run_id, attempt, source_title, assortment_title) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     completed_at,
                     target,
@@ -379,6 +394,8 @@ class History:
                     outcome.diagnostics,
                     run_id,
                     attempt,
+                    source_title,
+                    assortment_title,
                 ),
             )
             self._trim(database)
@@ -447,7 +464,8 @@ class History:
                         LIMIT ?
                     )
                     SELECT k.run_key, k.last_id, r.completed_at, r.name, r.action,
-                           r.ok, r.message, r.diagnostics, r.attempt, r.target
+                           r.ok, r.message, r.diagnostics, r.attempt, r.target,
+                           r.source_title, r.assortment_title
                     FROM results AS r
                     JOIN run_keys AS k
                       ON CASE

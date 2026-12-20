@@ -436,3 +436,87 @@ def test_scale_groups_reject_invalid_entries(
     )
     with pytest.raises(ValueError, match=message):
         load_settings(config)
+
+
+def test_history_records_snapshot_titles_and_keeps_detailed_tuples(
+    tmp_path: Path,
+) -> None:
+    history = History(tmp_path / "history.sqlite3")
+    history.record(
+        "prepare",
+        Outcome("front", "Прилавок", True, "Подготовлено"),
+        "front",
+        run_id="run",
+        source_title="Основная 1С",
+        assortment_title="Фрукты",
+    )
+    history.record(
+        "sync",
+        Outcome("front", "Прилавок", True, "Записано"),
+        "front",
+        run_id="run",
+        source_title="Основная 1С",
+        assortment_title="Фрукты",
+    )
+
+    run = history.recent_runs()[0]
+    assert [entry.source_title for entry in run.entries] == ["Основная 1С"] * 2
+    assert [entry.assortment_title for entry in run.entries] == ["Фрукты"] * 2
+
+    detailed = history.recent_detailed()
+    assert len(detailed) == 2
+    assert all(len(row) == 6 for row in detailed)
+    assert detailed[0][0:5] == (
+        detailed[0][0],
+        "Прилавок",
+        "sync",
+        HistoryStatus.SUCCESS,
+        "Записано",
+    )
+    assert detailed[0][5] == ""
+    assert len(history.recent()[0]) == 5
+
+
+def test_legacy_history_rows_get_empty_snapshot_titles_after_migration(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "history.sqlite3"
+    with closing(sqlite3.connect(path)) as database, database:
+        database.execute(
+            """
+            CREATE TABLE results (
+                id INTEGER PRIMARY KEY,
+                completed_at TEXT NOT NULL,
+                target TEXT NOT NULL,
+                name TEXT NOT NULL,
+                action TEXT NOT NULL,
+                ok INTEGER NOT NULL,
+                message TEXT NOT NULL
+            )
+            """
+        )
+        database.execute(
+            "INSERT INTO results (completed_at, target, name, action, ok, message) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                "2026-01-01T01:00:00+00:00",
+                "scale-a",
+                "Весы А",
+                "sync",
+                1,
+                "Подтверждено 1, записано 1 (пакетный режим). "
+                "Пропущено товаров: 1.",
+            ),
+        )
+
+    history = History(path)
+    with closing(sqlite3.connect(path)) as database:
+        columns = {row[1] for row in database.execute("PRAGMA table_info(results)")}
+    assert {"source_title", "assortment_title"} <= columns
+
+    run = history.recent_runs()[0]
+    entry = run.entries[0]
+    assert entry.status == HistoryStatus.PARTIAL
+    assert entry.source_title == ""
+    assert entry.assortment_title == ""
+    assert len(history.recent_detailed()[0]) == 6

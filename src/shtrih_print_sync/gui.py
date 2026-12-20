@@ -49,7 +49,13 @@ from PySide6.QtWidgets import (
 
 from .admin import SettingsPage
 from .catalog import CatalogResult
-from .config import Scale, Settings, normalize_sources, parse_settings
+from .config import (
+    DEFAULT_SOURCE_ID,
+    Scale,
+    Settings,
+    normalize_sources,
+    parse_settings,
+)
 from .diagnostics import Trace
 from .help_page import HelpPage
 from .icons import app_icon, glyph_icon, icon_button
@@ -63,6 +69,7 @@ from .jobs import (
     operation_lock,
     prepare_upload,
     run_scales,
+    source_label,
 )
 from .journal import JournalPage
 from .local import History, LocalSettings
@@ -167,6 +174,17 @@ def announce(widget: QWidget, message: str) -> None:
 def profile_title(settings: Settings, key: str) -> str:
     profile = settings.profiles.get(key)
     return (profile.title if profile is not None else None) or key
+
+
+def profile_source_title(settings: Settings, key: str) -> str:
+    profile = settings.profiles.get(key)
+    if profile is None:
+        return "1С"
+    source_id = profile.source_id
+    source = settings.sources.get(source_id)
+    if source is not None:
+        return source_label(source, source_id)
+    return source_id if source_id != DEFAULT_SOURCE_ID else "1С"
 
 
 class ExchangePage(QWidget):
@@ -1242,8 +1260,23 @@ class ExchangePage(QWidget):
             return
         run_id = self.check_run_id if action == "check" else self.upload_run_id
         attempt = self.upload_attempt if action == "sync" else 0
+        snapshot: dict[str, str] = {}
+        if action in ("prepare", "sync") and self.settings is not None:
+            scale = self.settings.scales.get(outcome.key)
+            if scale is not None:
+                snapshot = {
+                    "source_title": profile_source_title(self.settings, scale.profile),
+                    "assortment_title": profile_title(self.settings, scale.profile),
+                }
         try:
-            self.history.record(action, outcome, target, run_id=run_id, attempt=attempt)
+            self.history.record(
+                action,
+                outcome,
+                target,
+                run_id=run_id,
+                attempt=attempt,
+                **snapshot,
+            )
         except sqlite3.Error:
             self.history_failed = True
 
