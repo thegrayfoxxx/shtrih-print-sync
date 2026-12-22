@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -43,10 +44,12 @@ from .config import (
     Scale,
     ScaleTransport,
     Settings,
+    bind_profile,
     load_profile,
     load_source,
-    normalize_sources,
+    normalize_mappings,
     parse_settings,
+    resolve_profile,
     section,
 )
 from .diagnostic_settings import (
@@ -72,6 +75,7 @@ from .jobs import (
     preview_catalog,
 )
 from .local import LocalSettings
+from .mapping_editor import MappingEditorDialog, sample_mapping
 from .odata import UNF_PRICES
 from .profile_discovery import PublishedSchema, discover_schema
 from .profile_wizard import (
@@ -104,6 +108,22 @@ PROFILE_FIELDS = (
     ("prices_value", "Поле цены в наборе цен"),
     ("prices_filter", "Отбор цен OData (необязательно)"),
     ("prices_period", "Поле периода (для выбора последней цены)"),
+)
+PROFILE_MAPPING_TECH_FIELDS = frozenset(
+    {
+        "entity",
+        "plu",
+        "code",
+        "name",
+        "price",
+        "product_key",
+        "code_source",
+        "exchange_rule",
+        "prices_entity",
+        "prices_product_key",
+        "prices_value",
+        "prices_period",
+    }
 )
 SCALE_FIELDS = (
     ("name", "Название на экране кассира"),
@@ -146,6 +166,7 @@ class SettingsPage(QWidget):
         self._timer.timeout.connect(self._poll)
         self._sources: dict[str, Any] = {}
         self._source_results: dict[str, str] = {}
+        self._mappings: dict[str, Any] = {}
         self._profiles: dict[str, Any] = {}
         self._scales: dict[str, Any] = {}
         self._scale_groups: dict[str, Any] = {}
@@ -164,6 +185,10 @@ class SettingsPage(QWidget):
         self._editing_profile: str | None = None
         self._wizard_profile: str | None = None
         self._wizard_source: str | None = None
+        self._wizard_mapping: str | None = None
+        self._mapping_dialog: MappingEditorDialog | None = None
+        self._editing_mapping: str | None = None
+        self._mapping_source: str | None = None
         self._editing_scale: str | None = None
         self._editing_scale_group: str | None = None
         self._auto_install_available = False
@@ -402,6 +427,44 @@ class SettingsPage(QWidget):
         self._connection_result.setObjectName("subtitle")
         layout.addWidget(self._connection_result)
 
+        self._mapping_hint = QLabel(
+            "Соответствия полей 1С принадлежат выбранному источнику и повторно "
+            "используются в ассортименте."
+        )
+        self._mapping_hint.setObjectName("subtitle")
+        self._mapping_hint.setWordWrap(True)
+        layout.addWidget(self._mapping_hint)
+        mapping_row = QHBoxLayout()
+        self._mapping_list = QListWidget()
+        self._mapping_list.setObjectName("mappingList")
+        self._mapping_list.setMinimumHeight(90)
+        self._mapping_list.itemSelectionChanged.connect(self._mapping_selected)
+        mapping_row.addWidget(self._mapping_list, 1)
+        mapping_actions = QVBoxLayout()
+        self._mapping_add = icon_button(
+            "Создать соответствие…", "add", "secondaryButton"
+        )
+        self._mapping_add.setObjectName("mappingAddButton")
+        self._mapping_add.clicked.connect(
+            lambda: self._open_mapping_form(None, source_id=self._selected_source_id())
+        )
+        mapping_actions.addWidget(self._mapping_add)
+        self._mapping_edit = icon_button("Изменить соответствие…", "edit")
+        self._mapping_edit.setObjectName("mappingEditButton")
+        self._mapping_edit.clicked.connect(self._edit_mapping)
+        mapping_actions.addWidget(self._mapping_edit)
+        self._mapping_delete = icon_button(
+            "Удалить соответствие…", "remove", "dangerButton"
+        )
+        self._mapping_delete.setObjectName("mappingDeleteButton")
+        self._mapping_delete.clicked.connect(self._remove_mapping)
+        mapping_actions.addWidget(self._mapping_delete)
+        mapping_actions.addStretch(1)
+        mapping_row.addLayout(mapping_actions)
+        layout.addLayout(mapping_row)
+        self._mapping_error = self._error_label()
+        layout.addWidget(self._mapping_error)
+
         self._source_form = QWidget()
         form = self._form(self._source_form)
         self._source_title_edit = QLineEdit()
@@ -554,10 +617,17 @@ class SettingsPage(QWidget):
         self._profile_source = QComboBox()
         self._profile_source.setObjectName("profileSource")
         self._profile_source.currentIndexChanged.connect(
-            lambda _index: self._mark_form_edited("profile")
+            lambda _index: self._profile_source_changed()
         )
         self._profile_source_label = QLabel("Источник 1С")
         form.addRow(self._profile_source_label, self._profile_source)
+        self._profile_mapping_label = QLabel("Соответствие полей 1С")
+        self._profile_mapping = QComboBox()
+        self._profile_mapping.setObjectName("profileMapping")
+        self._profile_mapping.currentIndexChanged.connect(
+            lambda _index: self._profile_mapping_changed()
+        )
+        form.addRow(self._profile_mapping_label, self._profile_mapping)
         self._profile_source_hint = QLabel(
             "Источник сохранённого ассортимента меняется отдельной командой "
             "«Сменить источник…», чтобы не переносить товары и цены вслепую."
@@ -565,9 +635,22 @@ class SettingsPage(QWidget):
         self._profile_source_hint.setObjectName("subtitle")
         self._profile_source_hint.setWordWrap(True)
         form.addRow(self._profile_source_hint)
+        self._profile_mapping_hint = QLabel(
+            "Технические поля читаются из соответствия 1С и доступны только для "
+            "просмотра. Новое соответствие создаётся на вкладке «1С»."
+        )
+        self._profile_mapping_hint.setObjectName("subtitle")
+        self._profile_mapping_hint.setWordWrap(True)
+        form.addRow(self._profile_mapping_hint)
         self._profile_edits: dict[str, QLineEdit] = {}
         for key, label in PROFILE_FIELDS:
             edit_field = QLineEdit()
+            if key in PROFILE_MAPPING_TECH_FIELDS:
+                edit_field.setReadOnly(True)
+                edit_field.setToolTip(
+                    "Техническое поле соответствия 1С. Изменяется в соответствии "
+                    "на вкладке «1С», а не в ручной форме ассортимента."
+                )
             form.addRow(label, edit_field)
             self._profile_edits[key] = edit_field
         for field in (self._profile_id, *self._profile_edits.values()):
@@ -1568,10 +1651,11 @@ class SettingsPage(QWidget):
         self._update_actions_enabled()
 
     def _canonical_settings(self, data: Mapping[str, object]) -> dict[str, Any]:
-        """Канонический вид в памяти: sources и profile.source, без записи на диск."""
-        normalized = normalize_sources(data)
+        """Канонический вид в памяти: sources, mappings и бизнес-профили."""
+        normalized = normalize_mappings(data)
         return {
             "sources": section(normalized.get("sources", {}), "sources"),
+            "mappings": section(normalized.get("mappings", {}), "mappings"),
             "profiles": section(normalized.get("profiles", {}), "profiles"),
             "scales": section(normalized.get("scales", {}), "scales"),
             "scale_groups": section(normalized.get("scale_groups", {}), "scale_groups"),
@@ -1585,6 +1669,7 @@ class SettingsPage(QWidget):
         except (OSError, ValueError) as error:
             return describe_error(error)
         self._sources = data["sources"]
+        self._mappings = data["mappings"]
         self._profiles = data["profiles"]
         self._scales = data["scales"]
         self._scale_groups = data["scale_groups"]
@@ -1600,15 +1685,24 @@ class SettingsPage(QWidget):
         return None
 
     def _reset_forms(self) -> None:
+        if self._mapping_dialog is not None:
+            dialog = self._mapping_dialog
+            self._mapping_dialog = None
+            dialog.reject()
+            dialog.deleteLater()
+        self._editing_mapping = None
+        self._mapping_source = None
         self._wizard.invalidate()
         self._wizard.hide()
         self._wizard_profile = None
         self._wizard_source = None
+        self._wizard_mapping = None
         self._profile_standard.show()
         self._source_form.hide()
         self._editing_source = None
         self._source_form_pending = None
         self._source_form_checked = False
+        self._set_error(self._mapping_error, "")
         for field in (
             self._source_title_edit,
             self._source_url,
@@ -1685,10 +1779,57 @@ class SettingsPage(QWidget):
             else (DEFAULT_SOURCE_ID)
         )
 
+    def _profile_mapping_key(self, key: str) -> str:
+        profile = self._profiles.get(key)
+        value = profile.get("mapping") if isinstance(profile, dict) else None
+        return value.strip() if isinstance(value, str) and value.strip() else ""
+
+    @staticmethod
+    def _mapping_entry_title(key: str, entry: object) -> str:
+        if isinstance(entry, Mapping):
+            title = entry.get("title")
+            if isinstance(title, str) and title.strip():
+                return title.strip()
+        return key
+
+    def _mapping_title(self, key: str) -> str:
+        return self._mapping_entry_title(key, self._mappings.get(key))
+
+    def _mapping_source_key(self, key: str) -> str:
+        entry = self._mappings.get(key)
+        value = entry.get("source") if isinstance(entry, Mapping) else None
+        return value.strip() if isinstance(value, str) else ""
+
+    def _mapping_ids_for_source(self, source_id: str) -> list[str]:
+        return [
+            key
+            for key, entry in self._mappings.items()
+            if isinstance(entry, Mapping) and entry.get("source") == source_id
+        ]
+
+    @staticmethod
+    def _mapping_summary(key: str, entry: object) -> str:
+        if not isinstance(entry, Mapping):
+            return key
+        parts = [str(entry.get("entity", "")).strip()]
+        if isinstance(entry.get("prices"), Mapping):
+            price = entry["prices"]
+            parts.append(
+                f"{price.get('entity', '')} → {price.get('value', '')}".strip()
+            )
+        elif entry.get("price"):
+            parts.append(f"цена: {entry['price']}")
+        detail = " · ".join(part for part in parts if part and part != "→")
+        return f"{key}: {detail}" if detail else key
+
     def _profile_source_available(self, key: str) -> bool:
         source_id = self._profile_source_key(key)
         entry = self._sources.get(source_id)
-        return isinstance(entry, dict) and bool(str(entry.get("url", "")).strip())
+        if not (isinstance(entry, dict) and str(entry.get("url", "")).strip()):
+            return False
+        mapping_id = self._profile_mapping_key(key)
+        mapping = self._mappings.get(mapping_id)
+        return isinstance(mapping, Mapping) and mapping.get("source") == source_id
 
     def _source_usage(self, source_id: str) -> list[str]:
         return [
@@ -1696,6 +1837,38 @@ class SettingsPage(QWidget):
             for key in self._profiles
             if self._profile_source_key(key) == source_id
         ]
+
+    def _mapping_source_usage_titles(self, source_id: str) -> list[str]:
+        return [
+            self._mapping_title(key) for key in self._mapping_ids_for_source(source_id)
+        ]
+
+    def _mapping_usage(self, mapping_id: str) -> tuple[list[str], list[str]]:
+        profile_keys = [
+            key
+            for key in self._profiles
+            if self._profile_mapping_key(key) == mapping_id
+        ]
+        profile_titles = [self._profile_title(key) for key in profile_keys]
+        scale_keys = [
+            key
+            for key, entry in self._scales.items()
+            if isinstance(entry, dict) and entry.get("profile") in profile_keys
+        ]
+        scale_titles = [
+            str(section(self._scales[key], key).get("name", key)).strip() or key
+            for key in scale_keys
+        ]
+        return profile_titles, scale_titles
+
+    def _mapping_usage_text(self, mapping_id: str) -> str:
+        profiles, scales = self._mapping_usage(mapping_id)
+        parts: list[str] = []
+        if profiles:
+            parts.append(f"ассортимент: {', '.join(profiles)}")
+        if scales:
+            parts.append(f"весы: {', '.join(scales)}")
+        return "; ".join(parts)
 
     def _refresh_sources(self, preferred: str | None = None) -> None:
         current = preferred if preferred is not None else self._selected_source_id()
@@ -1741,7 +1914,306 @@ class SettingsPage(QWidget):
                     "Проверить сохранённое подключение можно на этой странице.",
                 )
             )
+        self._refresh_mappings()
         self._update_actions_enabled()
+
+    def _selected_mapping_id(self) -> str | None:
+        key = self._selected_key(self._mapping_list)
+        if key is None or key not in self._mappings:
+            return None
+        source_id = self._selected_source_id()
+        if source_id is None or self._mapping_source_key(key) != source_id:
+            return None
+        return key
+
+    def _mapping_selected(self) -> None:
+        mapping_id = self._selected_mapping_id()
+        source_id = self._selected_source_id()
+        if source_id is None:
+            hint = (
+                "Выберите источник 1С, чтобы увидеть его соответствия полей."
+                if self._sources
+                else "Сначала добавьте и сохраните источник 1С."
+            )
+        elif mapping_id is not None:
+            hint = (
+                f"Выбрано соответствие «{self._mapping_title(mapping_id)}» "
+                f"({mapping_id})."
+            )
+        elif self._mapping_ids_for_source(source_id):
+            hint = (
+                f"Выберите сохранённое соответствие источника "
+                f"«{self._source_title(source_id)}»."
+            )
+        else:
+            hint = (
+                f"У источника «{self._source_title(source_id)}» ещё нет "
+                "соответствий полей. Создайте соответствие, чтобы использовать "
+                "его в ассортименте."
+            )
+        self._mapping_hint.setText(hint)
+        self._update_actions_enabled()
+
+    def _refresh_mappings(self, preferred: str | None = None) -> None:
+        source_id = self._selected_source_id()
+        ids = self._mapping_ids_for_source(source_id) if source_id is not None else []
+        current = (
+            preferred
+            if preferred is not None
+            else self._selected_key(self._mapping_list)
+        )
+        if current not in ids:
+            current = None
+        blocked = self._mapping_list.blockSignals(True)
+        try:
+            self._mapping_list.clear()
+            for key in ids:
+                entry = self._mappings.get(key)
+                item = QListWidgetItem(self._mapping_title(key))
+                item.setData(Qt.ItemDataRole.UserRole, key)
+                item.setToolTip(
+                    self._mapping_summary(key, entry)
+                    if isinstance(entry, Mapping)
+                    else key
+                )
+                self._mapping_list.addItem(item)
+        finally:
+            self._mapping_list.blockSignals(blocked)
+        if current is not None:
+            self._select_key(self._mapping_list, current)
+        self._mapping_selected()
+
+    def _open_mapping_form(
+        self, key: str | None = None, *, source_id: str | None = None
+    ) -> None:
+        if self._mapping_dialog is not None:
+            self._mapping_dialog.raise_()
+            self._mapping_dialog.activateWindow()
+            return
+        if self._form_open():
+            self._set_error(
+                self._mapping_error, "Сначала сохраните или закройте открытую форму."
+            )
+            return
+        existing: dict[str, object] | None = None
+        if key is not None:
+            entry = self._mappings.get(key)
+            if not isinstance(entry, Mapping):
+                self._set_error(
+                    self._mapping_error, "Выберите сохранённое соответствие полей 1С."
+                )
+                return
+            existing = dict(entry)
+            source_id = self._mapping_source_key(key)
+        else:
+            source_id = source_id or self._selected_source_id()
+        if source_id is None or source_id not in self._sources:
+            self._set_error(self._mapping_error, "Выберите источник 1С.")
+            return
+        try:
+            source = load_source(self._sources[source_id])
+        except ValueError as error:
+            self._set_error(self._mapping_error, str(error))
+            return
+        source_title = self._source_title(source_id)
+        get_secret = self._snapshot_secrets()
+
+        async def read() -> PublishedSchema:
+            async with open_source(source, get_secret) as infobase:
+                return await discover_schema(infobase)
+
+        self._start_read(
+            f"Чтение полей источника «{source_title}»…",
+            lambda _trace: asyncio.run(read()),
+            lambda schema: self._show_mapping_form(schema, key, source_id, existing),
+            error_label=self._mapping_error,
+        )
+
+    def _show_mapping_form(
+        self,
+        schema: PublishedSchema,
+        key: str | None,
+        source_id: str,
+        existing: dict[str, object] | None,
+    ) -> None:
+        if self._mapping_dialog is not None:
+            return
+        dialog = MappingEditorDialog(
+            schema, source_id, self._source_title(source_id), existing, self
+        )
+        self._mapping_dialog = dialog
+        self._editing_mapping = key
+        self._mapping_source = source_id
+        dialog.sample_requested.connect(
+            lambda: self._check_mapping_sample(dialog, source_id)
+        )
+        dialog.accepted.connect(lambda: self._save_mapping(dialog, source_id))
+        dialog.rejected.connect(lambda: self._close_mapping_form(dialog))
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+        self._update_actions_enabled()
+
+    def _close_mapping_form(self, dialog: MappingEditorDialog) -> None:
+        if self._mapping_dialog is not dialog:
+            return
+        self._mapping_dialog = None
+        self._editing_mapping = None
+        self._mapping_source = None
+        dialog.deleteLater()
+        self._update_actions_enabled()
+
+    def _check_mapping_sample(
+        self, dialog: MappingEditorDialog, source_id: str
+    ) -> None:
+        try:
+            proposal = dialog.proposal()
+            source = load_source(self._sources[source_id])
+            get_secret = self._snapshot_secrets()
+        except (KeyError, ValueError) as error:
+            dialog.show_sample_error(error)
+            return
+
+        async def read() -> Any:
+            async with open_source(source, get_secret) as infobase:
+                return await sample_mapping(infobase, proposal)
+
+        def still_current() -> bool:
+            if self._mapping_dialog is not dialog:
+                return False
+            try:
+                return dialog.proposal() == proposal
+            except ValueError:
+                return False
+
+        def show(result: Any) -> None:
+            if self._mapping_dialog is not dialog:
+                return
+            if not still_current():
+                dialog.clear_sample()
+                return
+            self._status.clear()
+            dialog.show_sample_result(result)
+
+        def failed() -> None:
+            if self._mapping_dialog is not dialog:
+                return
+            message = self._mapping_error.text()
+            if not still_current():
+                dialog.clear_sample()
+                return
+            dialog.show_sample_error(message)
+
+        self._start_read(
+            f"Проверка полей источника «{self._source_title(source_id)}»…",
+            lambda _trace: asyncio.run(read()),
+            show,
+            error_label=self._mapping_error,
+            on_failure=failed,
+        )
+
+    def _save_mapping(self, dialog: MappingEditorDialog, source_id: str) -> None:
+        key = self._editing_mapping
+        try:
+            mapping = dialog.proposal()
+        except ValueError as error:
+            self._set_error(dialog.error, str(error))
+            dialog.show()
+            return
+        if key is not None and isinstance(old := self._mappings.get(key), Mapping):
+            usage = self._mapping_usage_text(key)
+            old_prices = old.get("prices")
+            new_prices = mapping.get("prices")
+            old_entity = old.get("entity")
+            new_entity = mapping.get("entity")
+            old_price_entity = (
+                old_prices.get("entity") if isinstance(old_prices, Mapping) else None
+            )
+            new_price_entity = (
+                new_prices.get("entity") if isinstance(new_prices, Mapping) else None
+            )
+            if usage and (
+                old_entity != new_entity or old_price_entity != new_price_entity
+            ):
+                self._set_error(
+                    dialog.error,
+                    "Нельзя сменить справочник товаров или регистр цен у "
+                    f"используемого соответствия «{self._mapping_title(key)}»: "
+                    f"оно используется ({usage}). Создайте новое соответствие "
+                    "и перепривяжите зависимый ассортимент.",
+                )
+                dialog.show()
+                return
+            if usage and dict(old) != mapping:
+                yes, no = QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No
+                if (
+                    QMessageBox.question(
+                        self,
+                        "Изменить общее соответствие",
+                        f"Соответствие «{self._mapping_title(key)}» используется "
+                        f"({usage}). Изменение технических полей сразу затронет "
+                        "зависимые ассортименты и весы. Сохранить изменения?",
+                        yes | no,
+                        no,
+                    )
+                    != yes
+                ):
+                    dialog.show()
+                    return
+        mapping_id = key or f"mapping_{uuid4().hex}"
+        try:
+            self._persist(mappings={**self._mappings, mapping_id: mapping})
+        except (OSError, ValueError) as error:
+            self._set_error(dialog.error, describe_error(error))
+            dialog.show()
+            return
+        self._mapping_dialog = None
+        self._editing_mapping = None
+        self._mapping_source = None
+        dialog.deleteLater()
+        self._set_error(self._mapping_error, "")
+        self._saved("Соответствие полей сохранено.")
+        self._select_key(self._mapping_list, mapping_id)
+        self._mapping_selected()
+
+    def _edit_mapping(self) -> None:
+        key = self._selected_mapping_id()
+        if key is not None:
+            self._open_mapping_form(key)
+
+    def _remove_mapping(self) -> None:
+        if self._form_open():
+            self._set_error(
+                self._mapping_error, "Сначала сохраните или закройте открытую форму."
+            )
+            return
+        key = self._selected_mapping_id()
+        if key is None:
+            return
+        usage = self._mapping_usage_text(key)
+        if usage:
+            self._set_error(
+                self._mapping_error,
+                f"Соответствие «{self._mapping_title(key)}» используется ({usage}). "
+                "Сначала перепривяжите зависимый ассортимент, затем удалите "
+                "соответствие.",
+            )
+            return
+        if not self._confirm_removal(
+            f"Удалить соответствие «{self._mapping_title(key)}» из программы?"
+        ):
+            return
+        try:
+            self._persist(
+                mappings={
+                    name: entry for name, entry in self._mappings.items() if name != key
+                }
+            )
+        except (OSError, ValueError) as error:
+            self._set_error(self._mapping_error, describe_error(error))
+            return
+        self._set_error(self._mapping_error, "")
+        self._saved("Соответствие полей удалено.")
 
     def _edit_source(self) -> None:
         key = self._selected_source_id()
@@ -1950,18 +2422,24 @@ class SettingsPage(QWidget):
         try:
             candidate = self._source_candidate(target)
             load_source(candidate)
-            if (
-                target is not None
-                and self._material_url_change(target, candidate)
-                and (used := self._source_usage(target))
-            ):
-                raise ValueError(
-                    f"Источник «{self._source_title(target)}» используется "
-                    f"ассортиментом: {', '.join(used)}. Смена адреса публикации "
-                    "перенесла бы товары, ПЛУ и правила в другую базу 1С. "
-                    "Создайте новый источник и заново соберите или привяжите "
-                    "к нему ассортимент."
-                )
+            if target is not None and self._material_url_change(target, candidate):
+                used = self._source_usage(target)
+                mappings_used = self._mapping_source_usage_titles(target)
+                if used or mappings_used:
+                    parts = []
+                    if used:
+                        parts.append(f"ассортиментом: {', '.join(used)}")
+                    if mappings_used:
+                        parts.append(
+                            f"соответствиями полей: {', '.join(mappings_used)}"
+                        )
+                    raise ValueError(
+                        f"Источник «{self._source_title(target)}» используется "
+                        f"{'; '.join(parts)}. Смена адреса публикации перенесла "
+                        "бы товары, ПЛУ и правила в другую базу 1С. Создайте "
+                        "новый источник и заново соберите или привяжите к нему "
+                        "ассортимент."
+                    )
             key = target or f"source_{uuid4().hex}"
             self._persist(sources={**self._sources, key: candidate})
         except (OSError, ValueError) as error:
@@ -1993,11 +2471,18 @@ class SettingsPage(QWidget):
         key = self._selected_source_id()
         if key is None:
             return
-        if used := self._source_usage(key):
+        used = self._source_usage(key)
+        mappings_used = self._mapping_source_usage_titles(key)
+        if used or mappings_used:
+            parts = []
+            if used:
+                parts.append(f"ассортиментом: {', '.join(used)}")
+            if mappings_used:
+                parts.append(f"соответствиями полей: {', '.join(mappings_used)}")
             self._set_error(
                 self._source_error,
-                f"Источник «{self._source_title(key)}» используется ассортиментом: "
-                f"{', '.join(used)}. Сначала перенесите эти ассортименты на другой "
+                f"Источник «{self._source_title(key)}» используется "
+                f"{'; '.join(parts)}. Сначала перенесите их на другой "
                 "источник, затем удалите источник.",
             )
             return
@@ -2021,11 +2506,91 @@ class SettingsPage(QWidget):
         self._refresh_sources(remaining)
         self._saved("Источник 1С удалён.")
 
+    def _fill_profile_mappings(self, source_id: object, current: object = "") -> None:
+        source_id = source_id if isinstance(source_id, str) else ""
+        mapping_ids = (
+            self._mapping_ids_for_source(source_id)
+            if source_id in self._sources
+            else []
+        )
+        selected = current if isinstance(current, str) else ""
+        if selected not in mapping_ids:
+            selected = mapping_ids[0] if len(mapping_ids) == 1 else ""
+        blocked = self._profile_mapping.blockSignals(True)
+        try:
+            self._profile_mapping.clear()
+            self._profile_mapping.addItem("Выберите соответствие 1С", "")
+            for mapping_id in mapping_ids:
+                self._profile_mapping.addItem(
+                    self._mapping_title(mapping_id), mapping_id
+                )
+            index = self._profile_mapping.findData(selected)
+            self._profile_mapping.setCurrentIndex(index if index >= 0 else 0)
+        finally:
+            self._profile_mapping.blockSignals(blocked)
+
+    def _populate_profile_mapping_preview(
+        self, source_id: object, mapping_id: object
+    ) -> None:
+        mapping = (
+            self._mappings.get(mapping_id) if isinstance(mapping_id, str) else None
+        )
+        if not (
+            isinstance(source_id, str)
+            and isinstance(mapping, Mapping)
+            and mapping.get("source") == source_id
+        ):
+            for field in PROFILE_MAPPING_TECH_FIELDS:
+                edit = self._profile_edits.get(field)
+                if edit is not None:
+                    blocked = edit.blockSignals(True)
+                    edit.clear()
+                    edit.blockSignals(blocked)
+            self._profile_price_policies.show_units(False)
+            return
+        try:
+            resolved = resolve_profile(
+                {"source": source_id, "mapping": mapping_id}, self._mappings
+            )
+        except ValueError:
+            resolved = {}
+        prices = resolved.get("prices")
+        if not isinstance(prices, Mapping):
+            prices = {}
+        for field in PROFILE_MAPPING_TECH_FIELDS:
+            edit = self._profile_edits.get(field)
+            if edit is None:
+                continue
+            value = (
+                prices.get(field.removeprefix("prices_"))
+                if field.startswith("prices_")
+                else resolved.get(field)
+            )
+            blocked = edit.blockSignals(True)
+            edit.setText("" if value is None else str(value))
+            edit.blockSignals(blocked)
+        self._profile_price_policies.show_units(prices.get("entity") == UNF_PRICES)
+
+    def _profile_source_changed(self) -> None:
+        self._mark_form_edited("profile")
+        source_id = self._profile_source.currentData()
+        self._fill_profile_mappings(source_id, "")
+        self._populate_profile_mapping_preview(
+            source_id, self._profile_mapping.currentData()
+        )
+
+    def _profile_mapping_changed(self) -> None:
+        self._mark_form_edited("profile")
+        self._populate_profile_mapping_preview(
+            self._profile_source.currentData(),
+            self._profile_mapping.currentData(),
+        )
+
     def _open_profile_form(self, key: str | None) -> None:
         if not self._profile_form.isHidden():
             if key == self._editing_profile:
                 target = (
-                    self._profile_id if key is None else self._profile_edits["entity"]
+                    self._profile_id if key is None else self._profile_edits["filter"]
                 )
                 target.setFocus()
             else:
@@ -2039,16 +2604,18 @@ class SettingsPage(QWidget):
                 self._profile_error, "Сначала сохраните или закройте открытую форму."
             )
             return
+        display: dict[str, object] = {}
         try:
-            values = (
-                dict(section(self._profiles.get(key, {}), "Профиль")) if key else {}
-            )
-            if "prices" in values:
-                prices = section(values["prices"], "prices")
-                values.update(
-                    {f"prices_{name}": value for name, value in prices.items()}
-                )
-            self._profile_price_policies.load(values)
+            if key is not None:
+                business = dict(section(self._profiles.get(key, {}), "Профиль"))
+                resolved = resolve_profile(business, self._mappings)
+                display = dict(resolved)
+                prices = display.get("prices")
+                if isinstance(prices, dict):
+                    display.update(
+                        {f"prices_{name}": value for name, value in prices.items()}
+                    )
+            self._profile_price_policies.load(display)
         except ValueError as error:
             self._set_error(self._profile_error, str(error))
             return
@@ -2057,28 +2624,39 @@ class SettingsPage(QWidget):
         self._profile_id_label.setVisible(is_new)
         self._profile_id.setVisible(is_new)
         self._profile_id.clear()
-        self._profile_source.blockSignals(True)
+        current_source = (
+            self._profile_source_key(key)
+            if key is not None
+            else (next(iter(self._sources)) if len(self._sources) == 1 else "")
+        )
+        blocked = self._profile_source.blockSignals(True)
         try:
             self._profile_source.clear()
             self._profile_source.addItem("Выберите источник 1С", "")
             for source_id in self._sources:
                 self._profile_source.addItem(self._source_summary(source_id), source_id)
-            current_source = self._profile_source_key(key) if key is not None else ""
-            if is_new and len(self._sources) == 1:
-                current_source = next(iter(self._sources))
             index = self._profile_source.findData(current_source)
             self._profile_source.setCurrentIndex(index if index >= 0 else 0)
         finally:
-            self._profile_source.blockSignals(False)
+            self._profile_source.blockSignals(blocked)
+        current_mapping = self._profile_mapping_key(key) if key is not None else ""
+        self._fill_profile_mappings(self._profile_source.currentData(), current_mapping)
         self._profile_source.setEnabled(is_new)
+        self._profile_mapping.setEnabled(is_new)
         self._profile_source_hint.setVisible(not is_new)
         for field, edit in self._profile_edits.items():
-            edit.setText(str(values.get(field, "")))
+            blocked = edit.blockSignals(True)
+            edit.setText(str(display.get(field, "")))
+            edit.blockSignals(blocked)
+        self._populate_profile_mapping_preview(
+            self._profile_source.currentData(),
+            self._profile_mapping.currentData(),
+        )
         self._edited_forms.discard("profile")
         self._set_error(self._profile_error, "")
         self._profile_form.show()
         self._update_actions_enabled()
-        target = self._profile_id if is_new else self._profile_edits["entity"]
+        target = self._profile_id if is_new else self._profile_edits["filter"]
         target.setFocus()
 
     def _cancel_profile(self) -> None:
@@ -2093,22 +2671,51 @@ class SettingsPage(QWidget):
         raw = {field: edit.text() for field, edit in self._profile_edits.items()}
         try:
             name = key or self._new_id(self._profile_id.text(), self._profiles)
-            source_id = self._profile_source.currentData()
+            if key is not None:
+                source_id = self._profile_source_key(key)
+                mapping_id = self._profile_mapping_key(key)
+                candidate = deepcopy(
+                    dict(section(self._profiles.get(name, {}), "Ассортимент"))
+                )
+            else:
+                source_id = self._profile_source.currentData()
+                mapping_id = self._profile_mapping.currentData()
+                candidate = {"source": source_id}
             if not isinstance(source_id, str) or source_id not in self._sources:
                 raise ValueError("Выберите источник 1С для ассортимента.")
-            candidate = dict(section(self._profiles.get(name, {}), "Ассортимент"))
+            mapping = (
+                self._mappings.get(mapping_id) if isinstance(mapping_id, str) else None
+            )
+            if not isinstance(mapping, Mapping):
+                raise ValueError("Выберите соответствие полей 1С для ассортимента.")
+            if mapping.get("source") != source_id:
+                raise ValueError(
+                    "Соответствие полей 1С относится к другому источнику. "
+                    "Выберите соответствие выбранного источника."
+                )
             candidate["source"] = source_id
-            prices = dict(section(candidate.pop("prices", {}), "Цены"))
-            for field, value in raw.items():
-                target = prices if field.startswith("prices_") else candidate
-                field = field.removeprefix("prices_")
-                if value.strip():
-                    target[field] = value.strip()
+            candidate["mapping"] = mapping_id
+            for field in ("filter", "long_names"):
+                value = raw.get(field, "").strip()
+                if value:
+                    candidate[field] = value
                 else:
-                    target.pop(field, None)
+                    candidate.pop(field, None)
+            prices = candidate.get("prices")
+            prices = dict(prices) if isinstance(prices, dict) else {}
+            price_filter = raw.get("prices_filter", "").strip()
+            if price_filter:
+                prices["filter"] = price_filter
+            else:
+                prices.pop("filter", None)
             if prices:
                 candidate["prices"] = prices
-            self._profile_price_policies.save_to(candidate)
+            else:
+                candidate.pop("prices", None)
+            resolved = resolve_profile(candidate, self._mappings)
+            self._profile_price_policies.save_to(resolved)
+            candidate = bind_profile(resolved, mapping_id)
+            resolve_profile(candidate, self._mappings)
             self._persist(profiles={**self._profiles, name: candidate})
         except (OSError, ValueError) as error:
             self._set_error(self._profile_error, describe_error(error))
@@ -2441,6 +3048,7 @@ class SettingsPage(QWidget):
             return parse_settings(
                 {
                     "sources": self._sources,
+                    "mappings": self._mappings,
                     "profiles": self._profiles,
                     "scales": {key: {**entry, "enabled": True}},
                 }
@@ -2612,6 +3220,7 @@ class SettingsPage(QWidget):
             and self._profile_form.isHidden()
             and self._scale_form.isHidden()
             and self._wizard.isHidden()
+            and self._mapping_dialog is None
         )
 
     def _update_actions_enabled(self) -> None:
@@ -2619,6 +3228,7 @@ class SettingsPage(QWidget):
         enabled = self._unlocked and not self._running and not form_open
         has_source = bool(self._sources)
         selected_source = self._selected_source_id() is not None
+        selected_mapping = self._selected_mapping_id() is not None
         has_profile = self._selected_key(self._profile_list) is not None
         profile_source_ready = has_profile and self._profile_source_available(
             self._selected_key(self._profile_list) or ""
@@ -2652,6 +3262,18 @@ class SettingsPage(QWidget):
         self._source_delete.setEnabled(enabled and selected_source)
         self._source_list.setEnabled(
             self._unlocked and not self._running and self._source_form.isHidden()
+        )
+        self._mapping_list.setEnabled(
+            self._unlocked and not self._running and self._source_form.isHidden()
+        )
+        self._mapping_add.setEnabled(
+            enabled and selected_source and self._source_form.isHidden()
+        )
+        self._mapping_edit.setEnabled(
+            enabled and selected_mapping and self._source_form.isHidden()
+        )
+        self._mapping_delete.setEnabled(
+            enabled and selected_mapping and self._source_form.isHidden()
         )
         self._profile_wizard_button.setVisible(self._profile_form.isHidden())
         self._scale_add.setVisible(self._scale_form.isHidden())
@@ -2883,23 +3505,39 @@ class SettingsPage(QWidget):
 
     @staticmethod
     def _retarget_existing(existing: Mapping[str, object]) -> dict[str, object]:
-        """Сбросить привязки к старой базе перед сменой источника."""
-        result = deepcopy(dict(existing))
-        result.pop("selected_products", None)
-        result.pop("exchange_rule", None)
-        result.pop("product_key", None)
-        result.pop("code_source", None)
-        prices = result.get("prices")
-        if isinstance(prices, dict):
-            prices = dict(prices)
-            prices.pop("filter", None)
-            prices.pop("period", None)
-            prices.pop("product_key", None)
-            if prices:
-                result["prices"] = prices
-            else:
-                result.pop("prices", None)
+        """Оставить только не зависящие от источника предпочтения."""
+        result = {
+            key: deepcopy(existing[key])
+            for key in ("missing_price", "upload_zero_price", "long_names")
+            if key in existing
+        }
+        prices = existing.get("prices")
+        if isinstance(prices, Mapping):
+            retained = {
+                key: deepcopy(prices[key])
+                for key in ("missing_kg_price", "wrong_unit_price")
+                if key in prices
+            }
+            if retained:
+                result["prices"] = retained
         return result
+
+    def _choose_mapping(
+        self, source_id: str, title: str, current: str | None = None
+    ) -> str | None:
+        ids = self._mapping_ids_for_source(source_id)
+        if not ids:
+            return None
+        if len(ids) == 1:
+            return ids[0]
+        labels = [self._mapping_title(key) for key in ids]
+        if len(set(labels)) != len(labels):
+            labels = [f"{self._mapping_title(key)} ({key})" for key in ids]
+        index = ids.index(current) if current in ids else 0
+        choice, accepted = QInputDialog.getItem(
+            self, title, "Соответствие полей 1С", labels, index, False
+        )
+        return ids[labels.index(choice)] if accepted and choice in labels else None
 
     def _start_wizard(
         self,
@@ -2926,8 +3564,6 @@ class SettingsPage(QWidget):
                 source_id = self._profile_source_key(key)
             elif retarget and source_id == self._profile_source_key(key):
                 return
-            if retarget:
-                existing = self._retarget_existing(existing)
         elif source_id is None:
             source_id = self._choose_source("Источник 1С для нового ассортимента", None)
             if source_id is None:
@@ -2938,8 +3574,48 @@ class SettingsPage(QWidget):
                 "Источник 1С не найден. Выберите другой источник для ассортимента.",
             )
             return
+        mapping_ids = self._mapping_ids_for_source(source_id)
+        mapping_id: str | None
+        if key is not None and not retarget:
+            mapping_id = self._profile_mapping_key(key)
+            if mapping_id not in mapping_ids:
+                mapping_id = self._choose_mapping(
+                    source_id,
+                    "Соответствие полей 1С для ассортимента",
+                    mapping_id,
+                )
+        else:
+            mapping_id = self._choose_mapping(
+                source_id, "Соответствие полей 1С для ассортимента"
+            )
+        if not mapping_ids:
+            self._tabs.setCurrentIndex(self._source_tab)
+            self._status.setText(
+                f"Для источника «{self._source_title(source_id)}» сначала создайте "
+                "соответствие полей 1С."
+            )
+            self._open_mapping_form(None, source_id=source_id)
+            return
+        if mapping_id is None:
+            return
         try:
             source = load_source(self._sources[source_id])
+            if key is not None and not retarget:
+                flat = resolve_profile(existing or {}, self._mappings)
+            else:
+                flat = resolve_profile(
+                    {"source": source_id, "mapping": mapping_id}, self._mappings
+                )
+                if retarget and existing is not None:
+                    preferences = self._retarget_existing(existing)
+                    old_prices = preferences.pop("prices", None)
+                    flat.update(preferences)
+                    if isinstance(old_prices, Mapping):
+                        prices = flat.get("prices")
+                        prices = dict(prices) if isinstance(prices, Mapping) else {}
+                        prices.update(old_prices)
+                        flat["prices"] = prices
+            flat["mapping_title"] = self._mapping_title(mapping_id)
         except ValueError as error:
             self._set_error(self._operation_error, str(error))
             return
@@ -2950,6 +3626,7 @@ class SettingsPage(QWidget):
             if retarget
             else ""
         )
+        self._wizard_mapping = mapping_id
 
         async def read() -> PublishedSchema:
             async with open_source(source, get_secret) as infobase:
@@ -2958,7 +3635,7 @@ class SettingsPage(QWidget):
         self._start_read(
             f"Чтение полей источника «{source_title}»…",
             lambda _trace: asyncio.run(read()),
-            lambda schema: self._show_wizard(schema, key, source_id, existing, notice),
+            lambda schema: self._show_wizard(schema, key, source_id, flat, notice),
         )
 
     def _show_wizard(
@@ -2986,14 +3663,17 @@ class SettingsPage(QWidget):
                 source_id=source_id,
                 source_title=self._source_title(source_id),
                 can_change_source=can_change_source,
+                fixed_mapping=True,
             )
         else:
             self._wizard.begin(
                 schema,
                 name,
+                existing=existing,
                 source_id=source_id,
                 source_title=self._source_title(source_id),
                 can_change_source=can_change_source,
+                fixed_mapping=True,
             )
         self._profile_standard.hide()
         self._wizard.show()
@@ -3090,15 +3770,25 @@ class SettingsPage(QWidget):
             source_id = profile.get("source")
             if not isinstance(source_id, str) or source_id not in self._sources:
                 raise ValueError("Выберите источник 1С для ассортимента.")
+            mapping_id = self._wizard_mapping
+            mapping = (
+                self._mappings.get(mapping_id) if isinstance(mapping_id, str) else None
+            )
+            if not isinstance(mapping_id, str) or not isinstance(mapping, Mapping):
+                raise ValueError("Выберите соответствие полей 1С для ассортимента.")
+            if mapping.get("source") != source_id:
+                raise ValueError("Соответствие полей 1С относится к другому источнику.")
             if any(
                 key != other
                 and self._profile_title(other).casefold() == title.strip().casefold()
                 for other in self._profiles
             ):
                 raise ValueError("Ассортимент с таким названием уже есть.")
-            self._persist(
-                profiles={**self._profiles, key: {**profile, "title": title.strip()}}
-            )
+            candidate = bind_profile(profile, mapping_id)
+            candidate["source"] = source_id
+            candidate["title"] = title.strip()
+            candidate.pop("mapping_title", None)
+            self._persist(profiles={**self._profiles, key: candidate})
         except (OSError, ValueError) as error:
             self._set_error(self._operation_error, str(error))
             return
@@ -3131,6 +3821,7 @@ class SettingsPage(QWidget):
         self._wizard.hide()
         self._wizard_profile = None
         self._wizard_source = None
+        self._wizard_mapping = None
         self._profile_standard.show()
         self._set_error(self._operation_error, "")
         self._status.clear()
@@ -3191,7 +3882,8 @@ class SettingsPage(QWidget):
                     f"источник 1С «{source_id}»."
                 )
             source = load_source(self._sources[source_id])
-            profile = load_profile(section(self._profiles[key], key))
+            raw_profile = section(self._profiles[key], key)
+            profile = load_profile(resolve_profile(raw_profile, self._mappings))
         except ValueError as error:
             self._set_error(self._operation_error, str(error))
             return
@@ -3313,6 +4005,7 @@ class SettingsPage(QWidget):
     def _persist(self, **changes: dict[str, Any]) -> None:
         data: dict[str, Any] = {
             "sources": self._sources,
+            "mappings": self._mappings,
             "profiles": self._profiles,
             "scales": self._scales,
             "scale_groups": self._scale_groups,
@@ -3321,9 +4014,11 @@ class SettingsPage(QWidget):
         storage_data = deepcopy(data)
         self.storage.save(storage_data, self._pending)
         old_sources = self._sources
+        old_mappings = self._mappings
         old_profiles = self._profiles
         old_scales = self._scales
         new_sources = storage_data["sources"]
+        new_mappings = storage_data["mappings"]
         new_profiles = storage_data["profiles"]
         new_scales = storage_data["scales"]
         new_groups = storage_data["scale_groups"]
@@ -3335,6 +4030,11 @@ class SettingsPage(QWidget):
             or self._source_transport_signature(old_sources.get(key))
             != self._source_transport_signature(entry)
         }
+        changed_mappings = {
+            key
+            for key, entry in new_mappings.items()
+            if key not in old_mappings or old_mappings[key] != entry
+        }
         self._source_checked &= set(new_sources)
         self._source_checked -= changed_sources
         for key in list(self._source_results):
@@ -3343,13 +4043,29 @@ class SettingsPage(QWidget):
         for key in changed_sources:
             self._source_results[key] = "Сохранённое подключение ещё не проверено."
 
+        def profile_ready(key: str) -> bool:
+            entry = new_profiles.get(key)
+            if not isinstance(entry, Mapping) or old_profiles.get(key) != entry:
+                return False
+            source_id = entry.get("source")
+            source_id = (
+                source_id.strip()
+                if isinstance(source_id, str) and source_id.strip()
+                else DEFAULT_SOURCE_ID
+            )
+            if source_id not in new_sources or source_id in changed_sources:
+                return False
+            mapping_id = entry.get("mapping")
+            if not isinstance(mapping_id, str) or not mapping_id.strip():
+                return False
+            mapping_id = mapping_id.strip()
+            if mapping_id in changed_mappings:
+                return False
+            mapping = new_mappings.get(mapping_id)
+            return isinstance(mapping, Mapping) and mapping.get("source") == source_id
+
         self._checked_profiles = {
-            key
-            for key in self._checked_profiles
-            if key in new_profiles
-            and old_profiles.get(key) == new_profiles[key]
-            and self._profile_source_key(key) in new_sources
-            and self._profile_source_key(key) not in changed_sources
+            key for key in self._checked_profiles if profile_ready(key)
         }
         self._checked_scales = {
             key
@@ -3360,12 +4076,11 @@ class SettingsPage(QWidget):
             key
             for key in self._checked_labels & self._checked_scales
             if isinstance(entry := new_scales[key], dict)
-            and (profile := entry.get("profile")) in new_profiles
-            and old_profiles.get(profile) == new_profiles[profile]
-            and self._profile_source_key(profile) in new_sources
-            and self._profile_source_key(profile) not in changed_sources
+            and isinstance(profile := entry.get("profile"), str)
+            and profile_ready(profile)
         }
         self._sources = new_sources
+        self._mappings = new_mappings
         self._profiles = new_profiles
         self._scales = new_scales
         self._scale_groups = new_groups
@@ -3407,11 +4122,17 @@ class SettingsPage(QWidget):
         path = Path(filename)
         try:
             data = read_settings_export(path)
-            canonical = normalize_sources(data)
+            canonical = normalize_mappings(data)
             sources = {
                 key: dict(section(value, f"sources.{key}"))
                 for key, value in section(
                     canonical.get("sources", {}), "sources"
+                ).items()
+            }
+            mappings = {
+                key: dict(section(value, f"mappings.{key}"))
+                for key, value in section(
+                    canonical.get("mappings", {}), "mappings"
                 ).items()
             }
             profiles = {
@@ -3581,6 +4302,7 @@ class SettingsPage(QWidget):
                     scale["password_env"] = self._secret_ref(value, None)
                 self._persist(
                     sources=sources,
+                    mappings=mappings,
                     profiles=profiles,
                     scales=scales,
                     scale_groups=groups,

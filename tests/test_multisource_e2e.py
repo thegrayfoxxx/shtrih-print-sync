@@ -152,23 +152,31 @@ url = "{warehouse.url}"
 username_env = "WAREHOUSE_ODATA_USER"
 password_env = "WAREHOUSE_ODATA_PASSWORD"
 
-[profiles.shop_fruits]
+[mappings.shop_goods]
 source = "shop"
 entity = "Catalog_Goods"
-filter = "DeletionMark eq false"
 plu = "PLU"
 code = "Code"
 name = "Description"
 price = "Price"
 
-[profiles.warehouse_vegetables]
+[mappings.warehouse_goods]
 source = "warehouse"
 entity = "Catalog_Goods"
-filter = "DeletionMark eq false"
 plu = "PLU"
 code = "Code"
 name = "Description"
 price = "Price"
+
+[profiles.shop_fruits]
+source = "shop"
+mapping = "shop_goods"
+filter = "DeletionMark eq false"
+
+[profiles.warehouse_vegetables]
+source = "warehouse"
+mapping = "warehouse_goods"
+filter = "DeletionMark eq false"
 
 [scales.counter]
 name = "Прилавок"
@@ -238,7 +246,9 @@ def test_sources_isolate_profiles_and_continue_after_one_source_fails(
         assert settings.sources["warehouse"].username_env == "WAREHOUSE_ODATA_USER"
         assert settings.sources["warehouse"].password_env == "WAREHOUSE_ODATA_PASSWORD"
         assert settings.profiles["shop_fruits"].source_id == "shop"
+        assert settings.profiles["shop_fruits"].mapping_id == "shop_goods"
         assert settings.profiles["warehouse_vegetables"].source_id == "warehouse"
+        assert settings.profiles["warehouse_vegetables"].mapping_id == "warehouse_goods"
         assert settings.scales["counter"].profile == "shop_fruits"
         assert settings.scales["backroom"].profile == "warehouse_vegetables"
 

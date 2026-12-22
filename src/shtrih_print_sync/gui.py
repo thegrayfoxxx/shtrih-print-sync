@@ -49,13 +49,7 @@ from PySide6.QtWidgets import (
 
 from .admin import SettingsPage
 from .catalog import CatalogResult
-from .config import (
-    DEFAULT_SOURCE_ID,
-    Scale,
-    Settings,
-    normalize_sources,
-    parse_settings,
-)
+from .config import Scale, Settings, normalize_mappings, parse_settings
 from .diagnostics import Trace
 from .help_page import HelpPage
 from .icons import app_icon, glyph_icon, icon_button
@@ -68,8 +62,9 @@ from .jobs import (
     describe_error,
     operation_lock,
     prepare_upload,
+    profile_source_title,
+    profile_title,
     run_scales,
-    source_label,
 )
 from .journal import JournalPage
 from .local import History, LocalSettings
@@ -169,22 +164,6 @@ def journal_target(key: str, scale: Scale) -> str:
 def announce(widget: QWidget, message: str) -> None:
     if QAccessible.isActive():
         QAccessible.updateAccessibility(QAccessibleAnnouncementEvent(widget, message))
-
-
-def profile_title(settings: Settings, key: str) -> str:
-    profile = settings.profiles.get(key)
-    return (profile.title if profile is not None else None) or key
-
-
-def profile_source_title(settings: Settings, key: str) -> str:
-    profile = settings.profiles.get(key)
-    if profile is None:
-        return "1С"
-    source_id = profile.source_id
-    source = settings.sources.get(source_id)
-    if source is not None:
-        return source_label(source, source_id)
-    return source_id if source_id != DEFAULT_SOURCE_ID else "1С"
 
 
 class ExchangePage(QWidget):
@@ -376,7 +355,9 @@ class ExchangePage(QWidget):
             self.settings = None
             if not self.storage.path.exists():
                 self.setup_section = "source"
-                self.status.setText("Начните с подключения к 1С.")
+                self.status.setText(
+                    "Начните с подключения к 1С, затем настройте сопоставление полей."
+                )
             else:
                 try:
                     self.settings = parse_settings(self.storage.read())
@@ -436,13 +417,19 @@ class ExchangePage(QWidget):
 
     def _setup_section(self) -> str | None:
         try:
-            data = self.storage.read()
-            normalized = normalize_sources(data)
+            normalized = normalize_mappings(self.storage.read())
         except (OSError, ValueError):
             return "source"
         sources = normalized.get("sources")
-        if not isinstance(sources, dict) or not any(
-            isinstance(entry, dict) and entry for entry in sources.values()
+        if not isinstance(sources, dict):
+            return "source"
+        configured_sources = {
+            key for key, entry in sources.items() if isinstance(entry, dict) and entry
+        }
+        mappings = normalized.get("mappings")
+        if not isinstance(mappings, dict) or not any(
+            isinstance(entry, dict) and entry.get("source") in configured_sources
+            for entry in mappings.values()
         ):
             return "source"
         profiles = normalized.get("profiles")
@@ -462,6 +449,15 @@ class ExchangePage(QWidget):
                 f"Включено устройств: {len(self.rows)}. "
                 "Отметьте весы и нажмите «Выгрузить на выбранные весы»."
             )
+        elif self.setup_section == "source":
+            if self.settings is not None and self.settings.sources:
+                self.status.setText(
+                    "Подключение сохранено. Настройте сопоставление полей для 1С."
+                )
+            else:
+                self.status.setText(
+                    "Начните с подключения к 1С, затем настройте сопоставление полей."
+                )
         elif self.setup_section == "profiles":
             self.status.setText(
                 "Подключение сохранено. Создайте ассортимент для весов."

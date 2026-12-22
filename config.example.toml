@@ -1,8 +1,9 @@
 # Все имена наборов и полей ниже условные. Подставьте имена из $metadata.
-# Каждый источник 1С задаётся отдельным разделом [sources.<id>], а профиль
-# указывает свой источник полем source.
-# Прежний одиночный раздел [source] тоже принимается, но его нельзя
-# указывать одновременно с [sources.*].
+# Источники 1С задаются разделами [sources.<id>], технические поля 1С —
+# в [mappings.<id>], а ассортименты — в [profiles.<id>] со ссылками source
+# и mapping. Прежний плоский TOML с разделом [source] или техническими
+# полями прямо в [profiles.<id>] тоже принимается при загрузке.
+# Одиночный раздел [source] нельзя указывать одновременно с [sources.*].
 [sources.retail]
 title = "Основная 1С"
 url = "https://example.com/base"
@@ -12,8 +13,8 @@ password_env = "SHTRIH_ODATA_RETAIL_PASSWORD"
 # timezone = "Europe/Moscow" # укажите часовой пояс публикации 1С
 
 # Второй источник необязателен. Чтобы подключить ещё одну публикацию,
-# раскомментируйте раздел и создайте отдельный профиль с полем
-# source = "warehouse".
+# раскомментируйте раздел и создайте отдельное сопоставление с
+# source = "warehouse" и ассортимент для него.
 # [sources.warehouse]
 # title = "Складская 1С"
 # url = "https://example.org/base"
@@ -21,24 +22,40 @@ password_env = "SHTRIH_ODATA_RETAIL_PASSWORD"
 # password_env = "SHTRIH_ODATA_WAREHOUSE_PASSWORD"
 # timezone = "Europe/Moscow" # укажите часовой пояс публикации 1С
 
-[profiles.retail]
+# Технические поля 1С для товаров, ПЛУ, кода, названия и цены.
+# Сопоставление принадлежит одному источнику и может использоваться
+# несколькими ассортиментами этого источника.
+[mappings.weight_goods]
 source = "retail"
+title = "Поля весовых товаров" # необязательное название сопоставления
 entity = "Catalog_Товары"
-filter = "Весовой eq true and DeletionMark eq false"
 plu = "ПЛУ"
 code = "КодДляЭтикетки"
 name = "Description"
 price = "ЦенаЗаКг"
-# missing_price = "zero"  # stop — остановить, skip — пропустить, zero — записать 0,00.
-
-# Если цена публикуется отдельно, удалите price и укажите product_key
-# в [profiles.retail] и блок [profiles.retail.prices]. Например:
+# Если цена публикуется отдельным набором, удалите price выше,
+# раскомментируйте product_key и технический блок цен ниже.
 # product_key = "Ref_Key"
 #
-# [profiles.retail.prices]
+# [mappings.weight_goods.prices]
 # entity = "InformationRegister_АктуальныеЦены"
 # product_key = "Номенклатура_Key"
 # value = "Цена"
+# period = "Period" # необязательно: последняя цена по дате
+
+# Бизнес-настройки ассортимента: источник, сопоставление, отбор и правила.
+# В [profiles.<id>] не указывают технические поля из [mappings.<id>].
+[profiles.retail]
+source = "retail"
+mapping = "weight_goods"
+title = "Весовые товары" # необязательное название ассортимента
+filter = "Весовой eq true and DeletionMark eq false"
+# long_names = "shorten" # сокращать названия длиннее 56 символов
+# missing_price = "zero"  # stop — остановить, skip — пропустить, zero — записать 0,00.
+#
+# Для отдельного набора цен отбор и правила задаются здесь, в ассортименте,
+# а не в [mappings.weight_goods.prices]:
+# [profiles.retail.prices]
 # filter = "ВидЦены_Key eq guid'00000000-0000-0000-0000-000000000001'"
 # wrong_unit_price = "skip" # только для регистра цен УНФ; иначе ошибка.
 

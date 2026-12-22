@@ -8,6 +8,7 @@ from shtrih_print_sync.config import (
     load_source,
     normalize_sources,
     parse_settings,
+    section,
 )
 
 
@@ -17,6 +18,11 @@ def source_table(name: str) -> dict[str, object]:
         "username_env": f"{name}_user",
         "password_env": f"{name}_password",
     }
+
+
+def profile_source(normalized: dict[str, object], profile_id: str) -> object:
+    profiles = section(normalized["profiles"], "profiles")
+    return section(profiles[profile_id], profile_id)["source"]
 
 
 def profile_table(**extra: object) -> dict[str, object]:
@@ -43,7 +49,7 @@ def test_legacy_source_maps_to_stable_default_id() -> None:
 
     assert data == original
     assert normalized["sources"] == {DEFAULT_SOURCE_ID: source_table("main")}
-    assert normalized["profiles"]["retail"]["source"] == DEFAULT_SOURCE_ID
+    assert profile_source(normalized, "retail") == DEFAULT_SOURCE_ID
     assert "source" not in normalized
     parsed = parse_settings(data)
     assert parsed.sources == {DEFAULT_SOURCE_ID: load_source(source_table("main"))}
@@ -65,8 +71,8 @@ def test_canonical_multiple_sources_require_explicit_profile_bindings() -> None:
     }
 
     normalized = normalize_sources(data)
-    assert normalized["profiles"]["retail"]["source"] == "south"
-    assert normalized["profiles"]["wholesale"]["source"] == "north"
+    assert profile_source(normalized, "retail") == "south"
+    assert profile_source(normalized, "wholesale") == "north"
     parsed = parse_settings(data)
     assert list(parsed.sources) == ["north", "south"]
     assert parsed.profiles["retail"].source_id == "south"
@@ -82,7 +88,7 @@ def test_canonical_single_source_is_inferred_unambiguously() -> None:
         "scales": {},
     }
     normalized = normalize_sources(data)
-    assert normalized["profiles"]["retail"]["source"] == "main"
+    assert profile_source(normalized, "retail") == "main"
     assert parse_settings(data).profiles["retail"].source_id == "main"
 
 

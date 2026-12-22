@@ -60,15 +60,27 @@ def test_partial_message_block_reports_acknowledged_line_count():
 
 
 class FakeScale:
-    def __init__(self, records=(), *, capacity=100, decimal_places=2, failure=None):
+    def __init__(
+        self,
+        records=(),
+        *,
+        capacity=100,
+        decimal_places=2,
+        failure=None,
+        write_status=CatalogEntryStatus.VERIFIED,
+    ):
         self.records = {record.number: record for record in records}
         self.capacity = capacity
         self.decimal_places = decimal_places
         self.failure = failure
+        self.write_status = write_status
         self.plu_reads = Counter()
         self.lookups = Counter()
         self.writes = []
         self.events = []
+        self.message_capacity = 100
+        self.message_line_count = 4
+        self.messages = {}
 
     def set_fast_load(self, enabled):
         self.events.append(("fast_load", enabled))
@@ -92,10 +104,10 @@ class FakeScale:
                 return record.number
         raise DeviceError("find_plu_by_item_code", 156)
 
-    def upload_catalog_blocks(self, records):
+    def upload_catalog_blocks(self, records, **_options):
         return self._upload("blocks", records)
 
-    def upload_catalog(self, records):
+    def upload_catalog(self, records, **_options):
         return self._upload("single", records)
 
     def _upload(self, method, records):
@@ -111,10 +123,37 @@ class FakeScale:
                 )
                 break
             self.records[record.number] = record
-            entries.append(
-                CatalogEntryResult(record.number, CatalogEntryStatus.VERIFIED)
-            )
+            entries.append(CatalogEntryResult(record.number, self.write_status))
         return SimpleNamespace(entries=tuple(entries))
+
+    def read_message_capacity(self):
+        return self.message_capacity
+
+    def read_message_line_count(self):
+        return self.message_line_count
+
+    def read_message_line(self, plu, number):
+        return MessageLine(
+            message_number=plu,
+            line_number=number,
+            text=self.messages.get((plu, number), ""),
+        )
+
+    def write_message_line(self, line):
+        self.messages[(line.message_number, line.line_number)] = line.text
+
+    def upload_messages(self, lines, *, verify=True):
+        for line in lines:
+            self.write_message_line(line)
+        status = (
+            CatalogEntryStatus.VERIFIED if verify else CatalogEntryStatus.ACKNOWLEDGED
+        )
+        return MessageUploadResult(
+            tuple(
+                MessageLineResult(line.message_number, line.line_number, status)
+                for line in lines
+            )
+        )
 
 
 def test_write_plan_lists_conflicts_and_changes_without_writing(tmp_path, monkeypatch):
@@ -163,6 +202,134 @@ def test_write_plan_lists_conflicts_and_changes_without_writing(tmp_path, monkey
     assert "119,00 → 0,00 ₽/кг" in plan
     assert "обычная этикетка не печатается" in plan
     assert fake.records == saved and fake.events == []
+
+
+def test_write_plan_includes_source_assortment_and_price_kind_context(
+    tmp_path, monkeypatch
+):
+    source = Source(
+        "https://main.example",
+        "main",
+        "MAIN_USER",
+        "MAIN_PASSWORD",
+        title="Основная 1С",
+    )
+    profile = replace(
+        PROFILE,
+        title="Розничный ассортимент",
+        price_kind_title="Розничная",
+    )
+    device = replace(DEVICE, profile="retail")
+    fake = FakeScale()
+    monkeypatch.setattr(scale_module, "open_scale", lambda *_: nullcontext(fake))
+    monkeypatch.setattr(jobs, "operation_lock", lambda _name: nullcontext())
+
+    async def prepare(settings, keys, get_secret, *, trace):
+        return {"retail": CatalogResult([Product(1, 100, "Яблоки", 12900)], [])}
+
+    monkeypatch.setattr(jobs, "prepare_upload", prepare)
+    (result,) = jobs.plan_scales(
+        Settings({"default": source}, {"retail": profile}, {"scale": device}),
+        ["scale"],
+        lambda _env: "1234",
+        diagnostics_directory=tmp_path,
+    )
+
+    assert result.ok
+    assert result.source_title == "Основная 1С"
+    assert result.assortment_title == "Розничный ассортимент"
+    assert result.price_kind_title == "Розничная"
+    plan = jobs.format_write_plan(result)
+    assert (
+        "Источник 1С: Основная 1С · Ассортимент: Розничный ассортимент · "
+        "Вид цены: Розничная"
+    ) in plan
+    assert "main.example" not in plan
+    assert "MAIN_PASSWORD" not in plan
+
+
+def test_write_plan_preparation_failure_keeps_source_and_assortment_context(
+    tmp_path, monkeypatch
+):
+    source = Source(
+        "https://main.example",
+        "main",
+        "MAIN_USER",
+        "MAIN_PASSWORD",
+        title="Основная 1С",
+    )
+    profile = replace(PROFILE, title="Розничный ассортимент")
+    device = replace(DEVICE, profile="retail")
+    monkeypatch.setattr(jobs, "operation_lock", lambda _name: nullcontext())
+
+    async def prepare(settings, keys, get_secret, *, trace):
+        return {"retail": "Основная 1С: Нет связи с 1С."}
+
+    monkeypatch.setattr(jobs, "prepare_upload", prepare)
+    (result,) = jobs.plan_scales(
+        Settings({"default": source}, {"retail": profile}, {"scale": device}),
+        ["scale"],
+        lambda _env: "1234",
+        diagnostics_directory=tmp_path,
+    )
+
+    assert not result.ok
+    assert result.source_title == "Основная 1С"
+    assert result.assortment_title == "Розничный ассортимент"
+    assert result.price_kind_title == ""
+    plan = jobs.format_write_plan(result)
+    assert "Источник 1С: Основная 1С · Ассортимент: Розничный ассортимент" in plan
+    assert "Вид цены:" not in plan
+    assert "План не построен: 1С: Основная 1С: Нет связи с 1С." in plan
+
+
+def test_format_write_plan_omits_uuid_price_kind_from_direct_outcome():
+    outcome = jobs.ScalePlanOutcome(
+        "scale",
+        "Весы",
+        source_title="Основная 1С",
+        assortment_title="Розница",
+        price_kind_title="00000000-0000-0000-0000-000000000003",
+    )
+    plan = jobs.format_write_plan(outcome)
+
+    assert "Источник 1С: Основная 1С · Ассортимент: Розница" in plan
+    assert "Вид цены:" not in plan
+    assert "00000000-0000-0000-0000-000000000003" not in plan
+
+
+def test_plan_source_title_uses_source_id_or_default_without_endpoint():
+    source = Source(
+        "https://secret.example",
+        "publication",
+        "SECRET_USER",
+        "SECRET_PASSWORD",
+    )
+    profile = replace(PROFILE, source_id="branch")
+    branch_settings = Settings({"branch": source}, {"retail": profile}, {})
+    default_settings = Settings({"default": source}, {"retail": PROFILE}, {})
+
+    assert jobs.profile_source_title(branch_settings, "retail") == "branch"
+    assert jobs.profile_source_title(default_settings, "retail") == "1С"
+
+
+@pytest.mark.parametrize(
+    ("price_kind_title", "expected"),
+    [
+        (None, ""),
+        ("", ""),
+        ("   ", ""),
+        ("00000000-0000-0000-0000-000000000003", ""),
+        ("{00000000-0000-0000-0000-000000000003}", ""),
+        (" Розничная ", "Розничная"),
+    ],
+)
+def test_plan_price_kind_title_omits_missing_and_uuid_values(
+    price_kind_title, expected
+):
+    profile = replace(PROFILE, price_kind_title=price_kind_title)
+    settings = Settings({"default": SOURCE}, {"retail": profile}, {})
+    assert jobs.profile_price_kind_title(settings, "retail") == expected
 
 
 def test_write_plan_timeout_is_not_returned_as_a_complete_plan(monkeypatch):
@@ -310,6 +477,87 @@ def test_upload_preserves_fields_and_only_writes_changes(
     assert fake.writes == []
     assert fake.events == []
     assert fake.plu_reads == Counter({1: 2, 2: 2})
+
+
+def test_plu_readback_disabled_reports_device_acceptance_not_verification(
+    tmp_path, monkeypatch
+):
+    existing = ExtendedPlu(
+        number=1, item_code=100, name="Старое название", price_minor=8000
+    )
+    fake = FakeScale([existing], write_status=CatalogEntryStatus.ACKNOWLEDGED)
+    device = replace(
+        DEVICE,
+        batch_upload=True,
+        fast_load=True,
+        verify_plu=False,
+    )
+
+    outcome = _run_scales(
+        tmp_path,
+        monkeypatch,
+        fake,
+        device,
+        [Product(1, 100, "Новое название", 12900)],
+    )
+
+    assert outcome.ok
+    assert "Принято 1, записано 1" in outcome.message
+    assert "Подтверждено" not in outcome.message
+    assert "Контрольное чтение ПЛУ отключено." in outcome.message
+    assert fake.records[1].price_minor == 12900
+
+
+def test_message_readback_disabled_reports_device_acceptance_not_verification(
+    tmp_path, monkeypatch
+):
+    existing = ExtendedPlu(number=1, item_code=100, name="Товар", price_minor=12900)
+    fake = FakeScale([existing])
+    device = replace(
+        DEVICE,
+        upload_descriptions=True,
+        verify_messages=False,
+    )
+
+    outcome = _run_scales(
+        tmp_path,
+        monkeypatch,
+        fake,
+        device,
+        [Product(1, 100, "Товар", 12900, description="Состав")],
+    )
+
+    assert outcome.ok
+    assert "Принято 1, записано 1" in outcome.message
+    assert "Подтверждено" not in outcome.message
+    assert "Контрольное чтение описаний отключено." in outcome.message
+    assert fake.messages[(1, 1)] == "Состав"
+
+
+def test_message_readback_flag_without_descriptions_keeps_verified_outcome(
+    tmp_path, monkeypatch
+):
+    existing = ExtendedPlu(
+        number=1, item_code=100, name="Старое название", price_minor=8000
+    )
+    fake = FakeScale([existing])
+    device = replace(
+        DEVICE,
+        upload_descriptions=False,
+        verify_messages=False,
+    )
+
+    outcome = _run_scales(
+        tmp_path,
+        monkeypatch,
+        fake,
+        device,
+        [Product(1, 100, "Новое название", 12900)],
+    )
+
+    assert outcome.ok
+    assert "Подтверждено 1, записано 1" in outcome.message
+    assert "Подтверждено 1, записано 1 (последовательный режим)." == outcome.message
 
 
 @pytest.mark.parametrize("batch_upload", [False, True])

@@ -38,6 +38,8 @@ from shtrih_print_sync.jobs import (
     SecretReader,
 )
 from shtrih_print_sync.local import History, HistoryStatus, LocalSettings, write_json
+from shtrih_print_sync.profile_discovery import Fields, NamedReference, PublishedSchema
+from shtrih_print_sync.profile_wizard import ProfileWizard
 from shtrih_print_sync.scale import WritePlanEntry
 from shtrih_print_sync.update_package import UpdateProgress
 from shtrih_print_sync.updates import (
@@ -605,6 +607,136 @@ def test_scale_group_only_selects_enabled_devices_until_upload_is_pressed(
         page.executor.shutdown(wait=True)
 
 
+def test_profile_wizard_fixed_mapping_preserves_mapping_and_business_edits(
+    qt: QApplication,
+) -> None:
+    goods = "Catalog_Номенклатура"
+    register = "InformationRegister_ЦеныНоменклатуры"
+    retail = "00000000-0000-0000-0000-000000000001"
+    product = "00000000-0000-0000-0000-000000000002"
+    catalog_fields: Fields = {
+        "Ref_Key": "Edm.Guid",
+        "Description": "Edm.String",
+        "IsWeighted": "Edm.Boolean",
+        "PLU": "Edm.Int32",
+        "Code": "Edm.Int32",
+    }
+    register_fields: Fields = {
+        "Номенклатура_Key": "Edm.Guid",
+        "Цена": "Edm.Decimal",
+        "ВидЦены_Key": "Edm.Guid",
+        "Period": "Edm.DateTime",
+    }
+    schema = PublishedSchema(
+        {goods: catalog_fields},
+        {register: register_fields},
+        (NamedReference(retail, "Розничная"),),
+    )
+    kind_filter = f"ВидЦены_Key eq guid'{retail}'"
+    existing: dict[str, object] = {
+        "source": "shop",
+        "mapping": "retail_mapping",
+        "mapping_title": "Основные поля",
+        "entity": goods,
+        "filter": "IsWeighted eq true",
+        "plu": "PLU",
+        "code": "Code",
+        "name": "Description",
+        "long_names": "shorten",
+        "product_key": "Ref_Key",
+        "prices": {
+            "entity": register,
+            "product_key": "Номенклатура_Key",
+            "value": "Цена",
+            "period": "Period",
+            "filter": kind_filter,
+        },
+        "price_kind_title": "Устаревшая",
+        "selected_products": [product],
+    }
+    wizard = ProfileWizard()
+    wizard.show()
+    try:
+        wizard.begin(
+            schema,
+            "Фрукты",
+            existing=existing,
+            source_id="shop",
+            source_title="Магазин",
+            can_change_source=True,
+            fixed_mapping=True,
+        )
+        assert not wizard.source_change.isVisible()
+        context = wizard.mapping_context.text()
+        assert "Магазин" in context and "Основные поля" in context
+        assert register in context and "Цена" in context
+        for control in (
+            wizard.catalog,
+            wizard.use_sku,
+            wizard.goods_mapping,
+            wizard.goods["plu"],
+            wizard.goods["code"],
+            wizard.goods["name"],
+            wizard.price_mode,
+            wizard.inline_price,
+            wizard.register,
+            wizard.latest_price,
+            wizard.price_mapping,
+            wizard.external["price_value"],
+            wizard.exchange_rule,
+        ):
+            assert not control.isVisible()
+        assert wizard.goods["weight"].isVisible()
+        assert wizard.price_kind.isVisible()
+        assert wizard.custom_prices.isEnabled()
+        wizard.custom_goods.setText("IsWeighted eq true and Description ne ''")
+        wizard.custom_prices.setText("Цена gt 0")
+        wizard.price_kind.setCurrentIndex(0)
+        wizard.shorten_names.setChecked(False)
+        _, draft = wizard.proposal()
+        assert draft["source"] == "shop"
+        assert draft["mapping"] == "retail_mapping"
+        assert draft["entity"] == goods
+        assert draft["name"] == "Description"
+        assert draft["plu"] == "PLU"
+        assert draft["code"] == "Code"
+        assert draft["product_key"] == "Ref_Key"
+        assert draft["filter"] == "IsWeighted eq true and Description ne ''"
+        assert draft["selected_products"] == [product]
+        assert "long_names" not in draft and "price_kind_title" not in draft
+        assert "mapping_title" not in draft
+        assert draft["prices"] == {
+            "entity": register,
+            "product_key": "Номенклатура_Key",
+            "value": "Цена",
+            "period": "Period",
+            "filter": "Цена gt 0",
+        }
+        wizard.price_kind.setCurrentIndex(wizard.price_kind.findData(retail))
+        wizard.custom_prices.clear()
+        _, priced = wizard.proposal()
+        priced_prices = priced["prices"]
+        assert isinstance(priced_prices, dict)
+        assert priced_prices["filter"] == kind_filter
+        assert priced["price_kind_title"] == "Розничная"
+
+        broken = dict(existing, entity="Catalog_Отсутствует")
+        wizard.begin(
+            schema,
+            "Фрукты",
+            existing=broken,
+            source_id="shop",
+            fixed_mapping=True,
+        )
+        assert wizard.fixed_warning.isVisible()
+        assert "не найден справочник" in wizard.fixed_warning.text()
+        with pytest.raises(ValueError, match="не найден справочник"):
+            wizard.proposal()
+    finally:
+        wizard.close()
+        wizard.deleteLater()
+
+
 def test_unf_wizard_previews_selected_price_before_saving(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qt: QApplication
 ) -> None:
@@ -747,10 +879,39 @@ def test_unf_wizard_previews_selected_price_before_saving(
             assert raw_source["url"] == f"http://127.0.0.1:{server.server_port}/demo"
             assert raw_source["timezone"] == "Europe/Moscow"
             assert raw_settings["profiles"] == {}
+            assert raw_settings.get("mappings", {}) == {}
             assert (
                 parse_settings(raw_settings).sources[source_id].timezone
                 == "Europe/Moscow"
             )
+            assert window.exchange.setup_section == "source"
+            page._mapping_add.click()
+            wait_for(
+                lambda: page._mapping_dialog is not None and not window.settings_busy
+            )
+            mapping_dialog = page._mapping_dialog
+            assert mapping_dialog is not None
+            mapping_dialog.title_edit.setText("Основные поля")
+            mapping_dialog.price_mode.setCurrentIndex(1)
+            mapping_dialog.save_button.click()
+            wait_for(lambda: page._mapping_dialog is None and not window.settings_busy)
+            raw_settings = storage.read()
+            raw_mappings = section(raw_settings.get("mappings"), "mappings")
+            [(mapping_id, expected_mapping)] = raw_mappings.items()
+            mapping_raw = section(expected_mapping, f"mappings.{mapping_id}")
+            assert mapping_raw["source"] == source_id
+            assert mapping_raw["title"] == "Основные поля"
+            assert mapping_raw["entity"] == goods
+            assert mapping_raw["plu"] == "ПЛУ"
+            assert mapping_raw["code"] == "КодДляЭтикетки"
+            assert mapping_raw["name"] == "Description"
+            assert mapping_raw["product_key"] == "Ref_Key"
+            assert mapping_raw["prices"] == {
+                "entity": register,
+                "product_key": "Номенклатура_Key",
+                "value": "Цена",
+            }
+            assert raw_settings["profiles"] == {}
             assert window.exchange.setup_section == "profiles"
             page.open_section("profiles")
             monkeypatch.setattr(page, "_choose_source", lambda *_: source_id)
@@ -818,13 +979,18 @@ def test_unf_wizard_previews_selected_price_before_saving(
             [(key, saved_raw_value)] = raw_profiles.items()
             saved_raw = section(saved_raw_value, f"profiles.{key}")
             assert saved_raw["source"] == source_id
+            assert saved_raw["mapping"] == mapping_id
+            raw_mappings = section(raw_settings.get("mappings"), "mappings")
+            assert raw_mappings == {mapping_id: expected_mapping}
             [(saved_key, saved)] = parse_settings(raw_settings).profiles.items()
             assert saved_key == key
             assert saved.source_id == source_id
+            assert saved.mapping_id == mapping_id
             assert window.exchange.setup_section == "scales"
             assert saved.title == "retail_new"
             assert saved.missing_price is MissingPrice.ZERO
             assert saved.selected_products == (product,)
+            assert saved.price_kind_title == "Розничная"
             assert (
                 saved.prices is not None
                 and saved.prices.filter == expected_price_filter
@@ -837,6 +1003,7 @@ def test_unf_wizard_previews_selected_price_before_saving(
             assert policies.wrong_unit.currentData() == "skip"
             title, edited = wizard.proposal()
             assert title == "retail_new"
+            assert edited["mapping"] == mapping_id
             assert edited["selected_products"] == [product]
             wizard.profile_name.setText("Фрукты для кассы")
             with monkeypatch.context() as dialog:
@@ -850,9 +1017,9 @@ def test_unf_wizard_previews_selected_price_before_saving(
             wait_for(lambda: not window.settings_busy)
             wizard.agreed.setChecked(True)
             wizard.confirm.click()
-            assert (
-                parse_settings(storage.read()).profiles[key].title == "Фрукты для кассы"
-            )
+            edited_saved = parse_settings(storage.read()).profiles[key]
+            assert edited_saved.title == "Фрукты для кассы"
+            assert edited_saved.mapping_id == mapping_id
             assert "Ассортимент: Проверено" in page._setup_route.text()
             page._profile_copy.click()
             profiles = parse_settings(storage.read()).profiles
@@ -860,8 +1027,13 @@ def test_unf_wizard_previews_selected_price_before_saving(
             assert profiles[copy_id] == replace(
                 profiles[key], title="Фрукты для кассы — копия"
             )
+            assert profiles[copy_id].mapping_id == mapping_id
+            assert section(storage.read().get("mappings"), "mappings") == {
+                mapping_id: expected_mapping
+            }
             assert "Ассортимент: Сохранено" in page._setup_route.text()
             page._open_profile_form(copy_id)
+            assert page._profile_mapping.currentData() == mapping_id
             manual_policies = page._profile_price_policies
             assert manual_policies.missing.currentData() == "zero"
             assert manual_policies.wrong_unit.currentData() == "skip"
@@ -871,7 +1043,23 @@ def test_unf_wizard_previews_selected_price_before_saving(
             page._save_profile()
             manual = parse_settings(storage.read()).profiles[copy_id]
             assert manual.missing_price is MissingPrice.STOP
+            assert manual.mapping_id == mapping_id
             assert manual.prices is not None and manual.prices.skip_wrong_unit
+            page.open_section("source")
+            page._select_key(page._mapping_list, mapping_id)
+            assert page._mapping_delete.isEnabled()
+            with monkeypatch.context() as dialog:
+                dialog.setattr(
+                    QMessageBox,
+                    "question",
+                    lambda *args: QMessageBox.StandardButton.Yes,
+                )
+                page._mapping_delete.click()
+            assert "использу" in page._mapping_error.text()
+            assert "Фрукты для кассы" in page._mapping_error.text()
+            assert section(storage.read().get("mappings"), "mappings") == {
+                mapping_id: expected_mapping
+            }
             assert "test-secret" not in storage.path.read_text(encoding="utf-8")
             assert [
                 widget for widget in qt.topLevelWidgets() if widget.isVisible()
@@ -947,6 +1135,13 @@ def test_admin_manages_scale_groups_without_removing_member_scales(
 
 
 def _canonical_two_source_config() -> dict[str, object]:
+    fields = {
+        "entity": "Catalog_Goods",
+        "plu": "PLU",
+        "code": "Code",
+        "name": "Description",
+        "price": "Price",
+    }
     return {
         "sources": {
             "shop": {
@@ -963,26 +1158,26 @@ def _canonical_two_source_config() -> dict[str, object]:
                 "password_env": "warehouse_password",
             },
         },
+        "mappings": {
+            "shop_mapping": {"source": "shop", "title": "Поля магазина", **fields},
+            "warehouse_mapping": {
+                "source": "warehouse",
+                "title": "Поля склада",
+                **fields,
+            },
+        },
         "profiles": {
             "retail": {
                 "source": "shop",
+                "mapping": "shop_mapping",
                 "title": "Прилавок",
-                "entity": "Catalog_Goods",
                 "filter": "IsWeighted eq true",
-                "plu": "PLU",
-                "code": "Code",
-                "name": "Description",
-                "price": "Price",
             },
             "stock": {
                 "source": "warehouse",
+                "mapping": "warehouse_mapping",
                 "title": "Складской",
-                "entity": "Catalog_Goods",
                 "filter": "IsWeighted eq true",
-                "plu": "PLU",
-                "code": "Code",
-                "name": "Description",
-                "price": "Price",
             },
         },
         "scales": {
@@ -1162,9 +1357,13 @@ def test_admin_transfer_applies_only_after_credentials_and_confirmation(
         page._export_button.click()
         payload = exchange_file.read_text(encoding="utf-8")
         exported = json.loads(payload)
-        assert exported["version"] == 2
+        assert exported["version"] == 3
         assert "source" not in exported and set(exported["sources"]) == {"default"}
-        assert exported["profiles"]["retail"]["source"] == "default"
+        assert "mappings" in exported
+        exported_profile = exported["profiles"]["retail"]
+        assert exported_profile["source"] == "default"
+        assert exported_profile["mapping"] in exported["mappings"]
+        assert exported["mappings"][exported_profile["mapping"]]["source"] == "default"
         assert "original-password" not in payload and "original-user" not in payload
         assert "username_env" not in payload and "password_env" not in payload
 
@@ -1190,11 +1389,16 @@ def test_admin_transfer_applies_only_after_credentials_and_confirmation(
         [(source_id, raw_source_value)] = raw_sources.items()
         raw_source = section(raw_source_value, f"sources.{source_id}")
         raw_profiles = section(raw.get("profiles"), "profiles")
-        assert (
-            section(raw_profiles.get("retail"), "profiles.retail")["source"]
-            == source_id
-        )
+        raw_profile = section(raw_profiles.get("retail"), "profiles.retail")
+        assert raw_profile["source"] == source_id
+        raw_mappings = section(raw.get("mappings"), "mappings")
+        mapping_id = raw_profile["mapping"]
+        assert isinstance(mapping_id, str) and mapping_id in raw_mappings
+        assert section(raw_mappings[mapping_id], f"mappings.{mapping_id}")[
+            "source"
+        ] == (source_id)
         settings = parse_settings(raw)
+        assert settings.profiles["retail"].mapping_id == mapping_id
         source = settings.sources[source_id]
         assert source.username_env == raw_source["username_env"]
         assert source.password_env == raw_source["password_env"]
@@ -1231,7 +1435,7 @@ def test_admin_multi_source_import_requires_all_credentials_and_cancel_keeps_con
     for scale in exported["scales"].values():
         scale.pop("password_env")
     export_file = tmp_path / "two-sources.json"
-    write_json(export_file, {"version": 2, **exported})
+    write_json(export_file, {"version": 3, **exported})
 
     window = OperatorWindow(storage, None)
     window.show()
@@ -1362,11 +1566,24 @@ def test_admin_multi_source_import_requires_all_credentials_and_cancel_keeps_con
             "settings_export_scale_password",
         }
         raw_profiles = section(raw.get("profiles"), "profiles")
+        retail_raw = section(raw_profiles.get("retail"), "profiles.retail")
+        stock_raw = section(raw_profiles.get("stock"), "profiles.stock")
+        assert retail_raw["source"] == "shop"
+        assert stock_raw["source"] == "warehouse"
+        raw_mappings = section(raw.get("mappings"), "mappings")
+        retail_mapping = retail_raw["mapping"]
+        stock_mapping = stock_raw["mapping"]
+        assert isinstance(retail_mapping, str) and retail_mapping in raw_mappings
+        assert isinstance(stock_mapping, str) and stock_mapping in raw_mappings
         assert (
-            section(raw_profiles.get("retail"), "profiles.retail")["source"] == "shop"
+            section(raw_mappings[retail_mapping], f"mappings.{retail_mapping}")[
+                "source"
+            ]
+            == "shop"
         )
-        assert section(raw_profiles.get("stock"), "profiles.stock")["source"] == (
-            "warehouse"
+        assert (
+            section(raw_mappings[stock_mapping], f"mappings.{stock_mapping}")["source"]
+            == "warehouse"
         )
         assert storage.get_secret(shop_user_env) == "shop-user"
         assert storage.get_secret(shop_password_env) == "shop-pass"
@@ -1377,7 +1594,9 @@ def test_admin_multi_source_import_requires_all_credentials_and_cancel_keeps_con
         assert parsed.sources["shop"].title == "Магазин"
         assert parsed.sources["warehouse"].title == "Склад"
         assert parsed.profiles["retail"].source_id == "shop"
+        assert parsed.profiles["retail"].mapping_id == retail_mapping
         assert parsed.profiles["stock"].source_id == "warehouse"
+        assert parsed.profiles["stock"].mapping_id == stock_mapping
         assert storage.check_admin_password("test-password")
         assert page._tabs.currentIndex() == page._source_tab
         assert page._source_list.count() == 2
@@ -1471,19 +1690,28 @@ def test_admin_recovery_requires_login_with_new_password(
 
 def _diagnostics_settings_data() -> dict[str, object]:
     return {
-        "source": {
-            "url": "https://example.com/a/sbm/demo",
-            "username_env": "user",
-            "password_env": "password",
+        "sources": {
+            "default": {
+                "url": "https://example.com/a/sbm/demo",
+                "username_env": "user",
+                "password_env": "password",
+            },
         },
-        "profiles": {
-            "retail": {
+        "mappings": {
+            "retail_mapping": {
+                "source": "default",
                 "entity": "Catalog_Goods",
-                "filter": "IsWeighted eq true",
                 "plu": "PLU",
                 "code": "Code",
                 "name": "Description",
                 "price": "Price",
+            },
+        },
+        "profiles": {
+            "retail": {
+                "source": "default",
+                "mapping": "retail_mapping",
+                "filter": "IsWeighted eq true",
             },
         },
         "scales": {

@@ -61,6 +61,9 @@ class ScalePlanOutcome:
     entries: tuple[WritePlanEntry, ...] = ()
     skipped: tuple[str, ...] = ()
     error: str = ""
+    source_title: str = ""
+    assortment_title: str = ""
+    price_kind_title: str = ""
 
     @property
     def ok(self) -> bool:
@@ -109,6 +112,43 @@ def source_error_message(
     source: Source, error: Exception, *, source_id: str = DEFAULT_SOURCE_ID
 ) -> str:
     return f"{source_label(source, source_id)}: {describe_error(error)}"
+
+
+def profile_title(settings: Settings, profile_key: str) -> str:
+    profile = settings.profiles.get(profile_key)
+    title = profile.title if profile is not None else None
+    if isinstance(title, str) and (title := title.strip()):
+        return title
+    return profile_key
+
+
+def profile_source_title(settings: Settings, profile_key: str) -> str:
+    profile = settings.profiles.get(profile_key)
+    if profile is None:
+        return "1С"
+    source_id = profile.source_id
+    source = settings.sources.get(source_id)
+    if source is not None:
+        return source_label(source, source_id)
+    return source_id if source_id != DEFAULT_SOURCE_ID else "1С"
+
+
+def _display_price_kind_title(value: str) -> str:
+    title = value.strip()
+    if not title:
+        return ""
+    try:
+        UUID(title)
+    except ValueError:
+        return title
+    return ""
+
+
+def profile_price_kind_title(settings: Settings, profile_key: str) -> str:
+    profile = settings.profiles.get(profile_key)
+    if profile is None or not isinstance(profile.price_kind_title, str):
+        return ""
+    return _display_price_kind_title(profile.price_kind_title)
 
 
 def source_for_profile(
@@ -272,10 +312,20 @@ def plan_scales(
             )
         for key in keys:
             scale = settings.scales[key]
+            source_title = profile_source_title(settings, scale.profile)
+            assortment_title = profile_title(settings, scale.profile)
+            price_kind_title = profile_price_kind_title(settings, scale.profile)
             catalog = catalogs[scale.profile]
             if isinstance(catalog, str):
                 outcomes.append(
-                    ScalePlanOutcome(key, scale.name, error=f"1С: {catalog}")
+                    ScalePlanOutcome(
+                        key,
+                        scale.name,
+                        error=f"1С: {catalog}",
+                        source_title=source_title,
+                        assortment_title=assortment_title,
+                        price_kind_title=price_kind_title,
+                    )
                 )
                 continue
             with Trace(
@@ -293,11 +343,22 @@ def plan_scales(
                     )
                 except (OSError, ValueError, ScaleError) as error:
                     result = ScalePlanOutcome(
-                        key, scale.name, error=describe_error(error)
+                        key,
+                        scale.name,
+                        error=describe_error(error),
+                        source_title=source_title,
+                        assortment_title=assortment_title,
+                        price_kind_title=price_kind_title,
                     )
                 else:
                     result = ScalePlanOutcome(
-                        key, scale.name, entries, tuple(catalog.skipped)
+                        key,
+                        scale.name,
+                        entries,
+                        tuple(catalog.skipped),
+                        source_title=source_title,
+                        assortment_title=assortment_title,
+                        price_kind_title=price_kind_title,
                     )
             outcomes.append(result)
     return outcomes
@@ -305,8 +366,26 @@ def plan_scales(
 
 def format_write_plan(outcome: ScalePlanOutcome) -> str:
     heading = f"{outcome.name} — план записи без изменения весов"
+    price_kind_title = _display_price_kind_title(outcome.price_kind_title)
+    context = " · ".join(
+        part
+        for part in (
+            f"Источник 1С: {outcome.source_title.strip()}"
+            if outcome.source_title.strip()
+            else "",
+            f"Ассортимент: {outcome.assortment_title.strip()}"
+            if outcome.assortment_title.strip()
+            else "",
+            f"Вид цены: {price_kind_title}" if price_kind_title else "",
+        )
+        if part
+    )
     if outcome.error:
-        return f"{heading}\nПлан не построен: {outcome.error}"
+        lines = [heading]
+        if context:
+            lines.append(context)
+        lines.append(f"План не построен: {outcome.error}")
+        return "\n".join(lines)
 
     titles = {
         "new": "Новые",
@@ -333,7 +412,10 @@ def format_write_plan(outcome: ScalePlanOutcome) -> str:
     totals = " · ".join(
         f"{title}: {len(sections[status])}" for status, title in titles.items()
     )
-    lines = [heading, totals + f" · Пропущено в 1С: {len(outcome.skipped)}"]
+    lines = [heading]
+    if context:
+        lines.append(context)
+    lines.append(totals + f" · Пропущено в 1С: {len(outcome.skipped)}")
     if any(entry.product.price_kopecks == 0 for entry in outcome.entries):
         lines.append("При нулевой стоимости товара обычная этикетка не печатается.")
     if sections["conflict"]:
@@ -469,8 +551,12 @@ def run_scales(
                                     trace=trace,
                                     on_progress=partial(report_scale, key, index),
                                 )
+                            verified_writes = scale.verify_plu and (
+                                not scale.upload_descriptions or scale.verify_messages
+                            )
+                            label = "Подтверждено" if verified_writes else "Принято"
                             message = (
-                                f"Подтверждено {result.confirmed}, записано {result.written} "
+                                f"{label} {result.confirmed}, записано {result.written} "
                                 f"({mode} режим)."
                             )
                             if not scale.verify_plu:

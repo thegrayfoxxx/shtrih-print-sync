@@ -1,15 +1,18 @@
 """Перенос настроек между кассами без паролей и служебных данных.
 
-Файл экспорта — обычный JSON с полем ``version``. Текущий формат (версия 2)
-хранит несколько источников 1С в разделе ``sources`` и явно связывает каждый
-профиль с источником полем ``profile.source``. При импорте по-прежнему
-принимается формат версии 1 с одним разделом ``source``: он преобразуется в
-источник с идентификатором ``default``.
+Файл экспорта — обычный JSON с полем ``version``. Текущий формат (версия 3)
+хранит источники 1С в разделе ``sources``, технические соответствия полей 1С в
+разделе ``mappings`` и бизнес-ассортименты в ``profiles``. Каждый профиль явно
+ссылается на источник (``profile.source``) и соответствие
+(``profile.mapping``), причём источник профиля совпадает с источником
+соответствия. При импорте принимаются форматы версий 1 и 2: одиночный
+``source`` версии 1 становится источником ``default``, а старые профили с
+техническими полями переносятся в ``mappings`` штатной миграцией конфигурации.
 
 В файле нет значений учётных данных и ссылок на Credential Manager: поля
 ``username_env`` и ``password_env`` в него не записываются.
 :func:`read_settings_export` перед проверкой подставляет фиксированные заглушки
-из этого модуля и возвращает их в словаре в каноническом формате версии 2.
+из этого модуля и возвращает их в словаре в каноническом формате версии 3.
 Одинаковая заглушка для нескольких источников допустима только как временная
 ссылка для :func:`config.parse_settings`: интерфейс настроек должен заменить
 каждую заглушку каждого источника на новую уникальную ссылку и запросить
@@ -28,12 +31,14 @@ from urllib.parse import urlsplit
 
 from .config import (  # noqa: F401 - DEFAULT_SOURCE_ID реэкспортируется
     DEFAULT_SOURCE_ID,
+    normalize_mappings,
     normalize_sources,
     parse_settings,
     write_json,
 )
 
-EXPORT_VERSION = 2
+EXPORT_VERSION = 3
+PREVIOUS_EXPORT_VERSION = 2
 LEGACY_EXPORT_VERSION = 1
 
 # Фиксированные ссылки-заглушки. Они допустимы для parse_settings и никогда
@@ -89,29 +94,37 @@ SOURCE_SCHEMA: Schema = {
     "url": (_string, "строкой"),
     "timezone": (_string, "строкой"),
 }
-PROFILE_SCHEMA: Schema = {
+MAPPING_SCHEMA: Schema = {
     "source": (_string, "строкой"),
+    "title": (_string, "строкой"),
     "entity": (_string, "строкой"),
-    "filter": (_string, "строкой"),
     "plu": (_string, "строкой"),
     "code": (_string, "строкой"),
     "name": (_string, "строкой"),
-    "long_names": (_string, "строкой"),
     "price": (_string, "строкой"),
-    "upload_zero_price": (_boolean, "true или false"),
-    "missing_price": (_string, "строкой"),
     "product_key": (_string, "строкой"),
     "code_source": (_string, "строкой"),
     "exchange_rule": (_string, "строкой"),
-    "selected_products": (_string_list, "списком строк"),
-    "title": (_string, "строкой"),
 }
-PROFILE_PRICES_SCHEMA: Schema = {
+MAPPING_PRICES_SCHEMA: Schema = {
     "entity": (_string, "строкой"),
     "product_key": (_string, "строкой"),
     "value": (_string, "строкой"),
-    "filter": (_string, "строкой"),
     "period": (_string, "строкой"),
+}
+PROFILE_SCHEMA: Schema = {
+    "source": (_string, "строкой"),
+    "mapping": (_string, "строкой"),
+    "filter": (_string, "строкой"),
+    "title": (_string, "строкой"),
+    "long_names": (_string, "строкой"),
+    "selected_products": (_string_list, "списком строк"),
+    "upload_zero_price": (_boolean, "true или false"),
+    "missing_price": (_string, "строкой"),
+    "price_kind_title": (_string, "строкой"),
+}
+PROFILE_PRICES_SCHEMA: Schema = {
+    "filter": (_string, "строкой"),
     "missing_kg_price": (_string, "строкой"),
     "wrong_unit_price": (_string, "строкой"),
 }
@@ -137,6 +150,23 @@ SCALE_GROUP_SCHEMA: Schema = {
     "name": (_string, "строкой"),
     "members": (_string_list, "списком строк"),
 }
+
+MAPPING_TECHNICAL_PROFILE_FIELDS = frozenset(
+    {
+        "entity",
+        "plu",
+        "code",
+        "name",
+        "price",
+        "product_key",
+        "code_source",
+        "exchange_rule",
+    }
+)
+MAPPING_TECHNICAL_PRICE_FIELDS = frozenset({"entity", "product_key", "value", "period"})
+PROFILE_BUSINESS_PRICE_FIELDS = frozenset(
+    {"filter", "missing_kg_price", "wrong_unit_price"}
+)
 
 
 def _mapping(value: object, label: str) -> dict[str, object]:
@@ -189,11 +219,22 @@ def _sanitized_source(value: object, key: str) -> dict[str, object]:
     return result
 
 
+def _sanitized_mapping(value: object, key: str) -> dict[str, object]:
+    mapping = _mapping(value, f"mappings.{key}")
+    result = _allowed(mapping, MAPPING_SCHEMA, f"mappings.{key}")
+    if "prices" in mapping:
+        prices = _mapping(mapping["prices"], f"mappings.{key}.prices")
+        result["prices"] = _allowed(
+            prices, MAPPING_PRICES_SCHEMA, f"mappings.{key}.prices"
+        )
+    return result
+
+
 def _sanitized_profile(value: object, key: str) -> dict[str, object]:
     profile = _mapping(value, key)
     result = _allowed(profile, PROFILE_SCHEMA, f"profiles.{key}")
     if "prices" in profile:
-        prices = _mapping(profile["prices"], f"{key}.prices")
+        prices = _mapping(profile["prices"], f"profiles.{key}.prices")
         result["prices"] = _allowed(
             prices, PROFILE_PRICES_SCHEMA, f"profiles.{key}.prices"
         )
@@ -209,6 +250,12 @@ def _sanitized_group(value: object, key: str) -> dict[str, object]:
     return _allowed(group, SCALE_GROUP_SCHEMA, f"scale_groups.{key}")
 
 
+def _non_blank(value: object, label: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"Файл настроек: {label}.")
+    return value.strip()
+
+
 def _require_explicit_profile_sources(data: Mapping[str, object]) -> None:
     """Запретить неявную привязку профиля к единственному источнику в v2."""
     profiles = data.get("profiles", {})
@@ -219,20 +266,145 @@ def _require_explicit_profile_sources(data: Mapping[str, object]) -> None:
             raise ValueError(f"Файл настроек: для профиля «{key}» не указан источник.")
 
 
+def _validate_v3_shape(data: Mapping[str, object]) -> None:
+    """Проверить ссылки и запретить смешение технических полей в v3."""
+    if "sources" not in data:
+        raise ValueError("Файл настроек: отсутствует раздел «sources».")
+    if "mappings" not in data:
+        raise ValueError("Файл настроек: отсутствует раздел «mappings».")
+    raw_sources = data.get("sources")
+    mappings = data.get("mappings")
+    profiles = data.get("profiles", {})
+    if not isinstance(raw_sources, Mapping):
+        raise ValueError("Файл настроек: раздел «sources» должен быть объектом.")
+    if not isinstance(mappings, Mapping):
+        raise ValueError("Файл настроек: раздел «mappings» должен быть объектом.")
+    if not isinstance(profiles, Mapping):
+        raise ValueError("Файл настроек: раздел «profiles» должен быть объектом.")
+
+    mapping_sources: dict[str, str] = {}
+    for key, value in mappings.items():
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError(
+                "Файл настроек: идентификатор соответствия должен быть непустой строкой."
+            )
+        if not isinstance(value, Mapping):
+            raise ValueError(
+                f"Файл настроек: раздел «mappings.{key}» должен быть объектом."
+            )
+        if "source" not in value:
+            raise ValueError(
+                f"Файл настроек: для соответствия «{key}» не указан источник."
+            )
+        source = _non_blank(
+            value.get("source"), f"в соответствии «{key}» указан неверный источник"
+        )
+        if source not in raw_sources:
+            raise ValueError(
+                f"Файл настроек: соответствие «{key}» ссылается на неизвестный "
+                f"источник «{source}»."
+            )
+        prices = value.get("prices")
+        if isinstance(prices, Mapping) and any(
+            field in prices for field in PROFILE_BUSINESS_PRICE_FIELDS
+        ):
+            raise ValueError(
+                f"Файл настроек: в технических ценах соответствия «{key}» "
+                "найдены поля ассортимента."
+            )
+        mapping_sources[key] = source
+
+    for key, value in profiles.items():
+        if not isinstance(value, Mapping):
+            raise ValueError(f"Файл настроек: раздел «{key}» должен быть объектом.")
+        if "source" not in value:
+            raise ValueError(f"Файл настроек: для профиля «{key}» не указан источник.")
+        if "mapping" not in value:
+            raise ValueError(
+                f"Файл настроек: для профиля «{key}» не указано соответствие."
+            )
+        source = _non_blank(
+            value.get("source"), f"в профиле «{key}» указан неверный источник"
+        )
+        mapping_id = _non_blank(
+            value.get("mapping"), f"в профиле «{key}» указано неверное соответствие"
+        )
+        if any(field in value for field in MAPPING_TECHNICAL_PROFILE_FIELDS):
+            raise ValueError(
+                f"Файл настроек: профиль «{key}» смешивает бизнес-поля и "
+                "технические поля соответствия."
+            )
+        prices = value.get("prices")
+        if isinstance(prices, Mapping) and any(
+            field in prices for field in MAPPING_TECHNICAL_PRICE_FIELDS
+        ):
+            raise ValueError(
+                f"Файл настроек: в ценах профиля «{key}» найдены технические "
+                "поля соответствия."
+            )
+        if source not in raw_sources:
+            raise ValueError(
+                f"Файл настроек: профиль «{key}» ссылается на неизвестный "
+                f"источник «{source}»."
+            )
+        if mapping_id not in mapping_sources:
+            raise ValueError(
+                f"Файл настроек: профиль «{key}» ссылается на неизвестное "
+                f"соответствие «{mapping_id}»."
+            )
+        if mapping_sources[mapping_id] != source:
+            raise ValueError(
+                f"Файл настроек: профиль «{key}» относится к источнику "
+                f"«{source}», а соответствие «{mapping_id}» — к источнику "
+                f"«{mapping_sources[mapping_id]}»."
+            )
+
+
+def _without_legacy_mapping_fields(
+    data: Mapping[str, object],
+) -> dict[str, object]:
+    """Не дать старым v1/v2 подсунуть новые ссылки на соответствия."""
+    legacy = dict(data)
+    legacy.pop("mappings", None)
+    profiles = legacy.get("profiles")
+    if isinstance(profiles, Mapping):
+        cleaned: dict[str, object] = {}
+        for key, value in profiles.items():
+            if isinstance(value, Mapping):
+                profile = dict(value)
+                profile.pop("mapping", None)
+                cleaned[key] = profile
+            else:
+                cleaned[key] = value
+        legacy["profiles"] = cleaned
+    return legacy
+
+
 def _normalize(data: Mapping[str, object], version: int | None) -> dict[str, object]:
-    """Проверить форму версии и вернуть канонические настройки с явными связями."""
+    """Проверить форму версии, мигрировать старые данные и вернуть канонический корень."""
     if version == LEGACY_EXPORT_VERSION:
         if "source" not in data:
             raise ValueError("Файл настроек: отсутствует раздел «source».")
-    elif version == EXPORT_VERSION:
+        legacy = _without_legacy_mapping_fields(data)
+        return normalize_mappings(normalize_sources(legacy))
+    if version == PREVIOUS_EXPORT_VERSION:
         if "sources" not in data:
             raise ValueError("Файл настроек: отсутствует раздел «sources».")
         _require_explicit_profile_sources(data)
-    elif "sources" in data:
-        # Экспорт нового формата тоже требует явной связи профиля с источником,
-        # даже если источник один.
+        legacy = _without_legacy_mapping_fields(data)
+        return normalize_mappings(normalize_sources(legacy))
+    if version == EXPORT_VERSION:
+        _validate_v3_shape(data)
+        return normalize_mappings(normalize_sources(data))
+    # Экспорт текущего формата проверяет v3-ссылки явно, чтобы не дать
+    # normalize_mappings молча мигрировать смешанные или висячие ссылки.
+    if "mappings" in data:
+        _validate_v3_shape(data)
+        return normalize_mappings(normalize_sources(data))
+    # Экспорт по-прежнему принимает старые входные настройки.
+    if "sources" in data:
         _require_explicit_profile_sources(data)
-    return normalize_sources(data)
+    return normalize_mappings(normalize_sources(data))
 
 
 def _sanitized_settings(
@@ -241,6 +413,13 @@ def _sanitized_settings(
     normalized = _normalize(data, version)
     raw_sources = _mapping(normalized.get("sources"), "sources")
     sources = {key: _sanitized_source(value, key) for key, value in raw_sources.items()}
+    if not sources:
+        raise ValueError("Файл настроек: раздел «sources» не должен быть пустым.")
+
+    raw_mappings = _mapping(normalized.get("mappings"), "mappings")
+    mappings = {
+        key: _sanitized_mapping(value, key) for key, value in raw_mappings.items()
+    }
 
     raw_profiles = _mapping(normalized.get("profiles"), "profiles")
     profiles = {
@@ -251,6 +430,7 @@ def _sanitized_settings(
     groups = _mapping(normalized.get("scale_groups", {}), "scale_groups")
     return {
         "sources": sources,
+        "mappings": mappings,
         "profiles": profiles,
         "scales": {key: _sanitized_scale(value, key) for key, value in scales.items()},
         "scale_groups": {
@@ -280,11 +460,11 @@ def _with_placeholder_refs(settings: Mapping[str, object]) -> dict[str, object]:
 
 
 def export_settings(data: Mapping[str, object], path: Path) -> None:
-    """Проверить настройки и атомарно записать экспорт версии 2 без секретов."""
+    """Проверить настройки и атомарно записать экспорт версии 3 без секретов."""
     if not isinstance(data, Mapping):
         raise ValueError("Настройки должны быть объектом.")
-    # Сначала проверяем канонический v2 контракт: normalize_sources сам
-    # подставил бы единственный источник профилю без поля source.
+    # Сначала проверяем канонический v3 контракт и ссылки: normalize-функции
+    # не должны молча принимать смешанные поля или чинить висячие ссылки.
     settings = _sanitized_settings(data)
     # Секреты не читаются: parse_settings проверяет только ссылки на них.
     parse_settings(data)
@@ -295,16 +475,17 @@ def export_settings(data: Mapping[str, object], path: Path) -> None:
 
 
 def read_settings_export(path: Path) -> dict[str, object]:
-    """Прочитать, проверить и вернуть настройки в каноническом формате версии 2.
+    """Прочитать, проверить и вернуть настройки в каноническом формате версии 3.
 
     Результат не содержит версии и служебных полей. Это готовый словарь для
     интерфейса настроек: в нём есть ``sources`` с заглушками
-    ``SOURCE_USERNAME_REF`` и ``SOURCE_PASSWORD_REF`` у каждого источника, а
-    также ``scales`` с ``SCALE_PASSWORD_REF``. Перед атомарным сохранением
-    замените каждую заглушку каждого источника и весов на реальную уникальную
-    ссылку и запросите соответствующие секреты. Файлы версии 1 с одним
-    разделом ``source`` преобразуются в источник ``default``. Локальные
-    настройки функция не изменяет.
+    ``SOURCE_USERNAME_REF`` и ``SOURCE_PASSWORD_REF`` у каждого источника,
+    ``mappings`` с техническими соответствиями и ``profiles`` с явными
+    ссылками ``source`` и ``mapping``, а также ``scales`` с
+    ``SCALE_PASSWORD_REF``. Перед атомарным сохранением замените каждую
+    заглушку каждого источника и весов на реальную уникальную ссылку и
+    запросите соответствующие секреты. Файлы версий 1 и 2 мигрируются в
+    канонический формат версии 3. Локальные настройки функция не изменяет.
     """
     try:
         text = path.read_text(encoding="utf-8")
@@ -321,6 +502,7 @@ def read_settings_export(path: Path) -> dict[str, object]:
     version = raw.get("version")
     if type(version) is not int or version not in {
         LEGACY_EXPORT_VERSION,
+        PREVIOUS_EXPORT_VERSION,
         EXPORT_VERSION,
     }:
         raise ValueError("Файл настроек: неподдерживаемая версия экспорта.")

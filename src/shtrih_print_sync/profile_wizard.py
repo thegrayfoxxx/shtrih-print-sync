@@ -1,6 +1,7 @@
 """Встроенный мастер сопоставления полей товаров из 1С."""
 
 from collections.abc import Iterable
+from copy import deepcopy
 from uuid import UUID
 
 from PySide6.QtCore import QSignalBlocker, Qt, QTimer, Signal
@@ -65,9 +66,22 @@ _OWN_PROFILE_FIELDS = frozenset(
         "exchange_rule",
         "long_names",
         "selected_products",
+        "price_kind_title",
+        "mapping_title",
     }
 )
 _OWN_PRICE_FIELDS = frozenset({"entity", "product_key", "value", "filter", "period"})
+_TECHNICAL_PROFILE_FIELDS = (
+    "entity",
+    "plu",
+    "code",
+    "name",
+    "price",
+    "product_key",
+    "code_source",
+    "exchange_rule",
+)
+_TECHNICAL_PRICE_FIELDS = ("entity", "product_key", "value", "period")
 
 
 class PricePolicyFields(QWidget):
@@ -259,6 +273,8 @@ class ProfileWizard(QWidget):
         self._products_loaded = False
         self.reviewed: DraftProfile | None = None
         self._initial_inputs: tuple[object, ...] = ()
+        self.fixed_mapping = False
+        self._fixed_source_conflict = False
         self.source_id = ""
         self.source_title = ""
         stages = QVBoxLayout(self)
@@ -282,6 +298,17 @@ class ProfileWizard(QWidget):
         source_panel.hide()
         self.source_panel = source_panel
         stages.addWidget(source_panel)
+        self.mapping_context = QLabel()
+        self.mapping_context.setObjectName("wizardMappingContext")
+        self.mapping_context.setTextFormat(Qt.TextFormat.PlainText)
+        self.mapping_context.setWordWrap(True)
+        self.mapping_context.hide()
+        stages.addWidget(self.mapping_context)
+        self.fixed_warning = QLabel()
+        self.fixed_warning.setObjectName("inlineError")
+        self.fixed_warning.setWordWrap(True)
+        self.fixed_warning.hide()
+        stages.addWidget(self.fixed_warning)
         self.mapping = QWidget()
         stages.addWidget(self.mapping)
         layout = QVBoxLayout(self.mapping)
@@ -297,7 +324,13 @@ class ProfileWizard(QWidget):
         self.goods: dict[str, QComboBox] = {}
         form.addRow("Название ассортимента", self.profile_name)
         layout.addLayout(form)
+        self.fixed_filters = QWidget()
+        self.fixed_filters_layout = QVBoxLayout(self.fixed_filters)
+        self.fixed_filters_layout.setContentsMargins(0, 0, 0, 0)
+        self.fixed_filters.hide()
+        layout.addWidget(self.fixed_filters)
         technical = QWidget()
+        self.technical = technical
         technical_layout = QVBoxLayout(technical)
         technical_layout.setContentsMargins(0, 0, 0, 0)
         technical_form = self._form()
@@ -312,9 +345,16 @@ class ProfileWizard(QWidget):
         self.goods_mapping.setCheckable(True)
         technical_layout.addWidget(self.goods_mapping)
         goods = QWidget()
-        goods_form = self._form(goods)
+        self.goods_widget = goods
+        goods_layout = QVBoxLayout(goods)
+        self.goods_layout = goods_layout
+        goods_layout.setContentsMargins(0, 0, 0, 0)
+        self.weight_panel = QWidget()
+        weight_form = self._form(self.weight_panel)
+        self.goods["weight"] = QComboBox()
+        weight_form.addRow("Признак весового товара", self.goods["weight"])
+        goods_form = self._form()
         for key, title in (
-            ("weight", "Признак весового товара"),
             ("plu", "Номер на весах (ПЛУ)"),
             ("code", "Код товара для этикетки"),
             ("name", "Название товара"),
@@ -322,6 +362,8 @@ class ProfileWizard(QWidget):
             combo = QComboBox()
             self.goods[key] = combo
             goods_form.addRow(title, combo)
+        goods_layout.addWidget(self.weight_panel)
+        goods_layout.addLayout(goods_form)
         self.goods_mapping.toggled.connect(goods.setVisible)
         goods.hide()
         technical_layout.addWidget(goods)
@@ -358,11 +400,12 @@ class ProfileWizard(QWidget):
 
         price_section = QGroupBox("Цена за кг")
         price_layout = QVBoxLayout(price_section)
-        price_source = self._form()
+        self.price_mode_panel = QWidget()
+        price_source = self._form(self.price_mode_panel)
         self.price_mode = QComboBox()
         self.price_mode.addItems(["Цена в карточке товара", "Отдельный набор цен"])
         price_source.addRow("Источник цены", self.price_mode)
-        price_layout.addLayout(price_source)
+        price_layout.addWidget(self.price_mode_panel)
 
         self.inline = QWidget()
         self.inline_price = QComboBox()
@@ -370,17 +413,17 @@ class ProfileWizard(QWidget):
         price_layout.addWidget(self.inline)
 
         self.separate = QWidget()
-        external = self._form(self.separate)
+        self.separate_form = self._form(self.separate)
         self.register = QComboBox()
         self.price_kind = QComboBox()
         self.external: dict[str, QComboBox] = {}
-        external.addRow("Набор цен", self.register)
-        external.addRow("Вид цены", self.price_kind)
+        self.separate_form.addRow("Набор цен", self.register)
+        self.separate_form.addRow("Вид цены", self.price_kind)
         self.kind_hint = QLabel()
         self.kind_hint.setWordWrap(True)
-        external.addRow(self.kind_hint)
+        self.separate_form.addRow(self.kind_hint)
         self.latest_price = QCheckBox("Брать последнюю цену на текущую дату")
-        external.addRow(self.latest_price)
+        self.separate_form.addRow(self.latest_price)
         self.price_technical = QWidget()
         price_settings = QVBoxLayout(self.price_technical)
         price_settings.setContentsMargins(0, 0, 0, 0)
@@ -419,6 +462,7 @@ class ProfileWizard(QWidget):
         advanced_layout.setContentsMargins(0, 0, 0, 0)
         advanced_layout.addWidget(technical)
         advanced = self._form()
+        self.advanced_form = advanced
         advanced_layout.addLayout(advanced)
         self.custom_goods = QLineEdit()
         self.custom_goods.setPlaceholderText("Вместо автоматического отбора")
@@ -552,6 +596,7 @@ class ProfileWizard(QWidget):
         )
         return (
             self.source_id,
+            self.fixed_mapping,
             *(field.text() for field in fields),
             *(option.currentIndex() for option in options),
             *(switch.isChecked() for switch in switches),
@@ -571,22 +616,66 @@ class ProfileWizard(QWidget):
         source_id: str = "",
         source_title: str = "",
         can_change_source: bool = False,
+        fixed_mapping: bool = False,
     ) -> None:
         self._schema = schema
         self._existing = dict(existing) if existing else {}
-        self.source_id = source_id if isinstance(source_id, str) else ""
+        self.fixed_mapping = fixed_mapping is True
+        existing_source = self._text(self._existing.get("source"))
+        source_arg = source_id if isinstance(source_id, str) else ""
+        self._fixed_source_conflict = bool(
+            self.fixed_mapping
+            and existing_source
+            and source_arg
+            and source_arg != existing_source
+        )
+        self.source_id = (
+            existing_source if self.fixed_mapping and existing_source else source_arg
+        )
         self.source_title = (
             source_title.strip() if isinstance(source_title, str) else ""
         )
+        fixed_error = self._fixed_problem() if self.fixed_mapping else ""
         label = self.source_title or self.source_id
         self.source_label.setText(
             f"Источник 1С: {label}" if label else "Источник 1С не выбран."
         )
-        self.source_change.setVisible(can_change_source and bool(self.source_id))
+        self.source_change.setVisible(
+            can_change_source and bool(self.source_id) and not self.fixed_mapping
+        )
         self.source_panel.show()
+        self.mapping_context.setVisible(self.fixed_mapping)
+        self.mapping_context.setText(
+            self._fixed_context() if self.fixed_mapping else ""
+        )
+        self.fixed_warning.setText(fixed_error)
+        self.fixed_warning.setVisible(self.fixed_mapping and bool(fixed_error))
+        if self.fixed_mapping:
+            self.fixed_filters_layout.addWidget(self.weight_panel)
+            self.fixed_filters.show()
+            self.goods_widget.hide()
+            self.technical.hide()
+            self.sku_hint.hide()
+            self.price_mode_panel.hide()
+            self.inline.hide()
+            self.price_technical.hide()
+            self.separate_form.setRowVisible(self.register, False)
+            self.separate_form.setRowVisible(self.latest_price, False)
+            self.latest_price.hide()
+        else:
+            self.goods_layout.addWidget(self.weight_panel)
+            self.fixed_filters.hide()
+            self.technical.show()
+            self.goods_widget.setVisible(self.goods_mapping.isChecked())
+            self.price_mode_panel.show()
+            self.price_technical.show()
+            self.separate_form.setRowVisible(self.register, True)
+            self.separate_form.setRowVisible(self.latest_price, True)
         legacy = bool(self._existing.get("exchange_rule"))
-        self.exchange_rule.setVisible(legacy)
-        self.exchange_rule_label.setVisible(legacy)
+        show_legacy = legacy and not self.fixed_mapping
+        self.advanced_form.setRowVisible(self.exchange_rule, show_legacy)
+        self.exchange_rule.setVisible(show_legacy)
+        self.exchange_rule_label.setVisible(show_legacy)
         self._products = []
         self._selected_products = set()
         self._products_loaded = False
@@ -611,8 +700,12 @@ class ProfileWizard(QWidget):
                 for key in sorted(schema.catalogs)
             ),
             entity
-            or unambiguous(CATALOG_NAMES, schema.catalogs)
-            or (next(iter(schema.catalogs)) if len(schema.catalogs) == 1 else ""),
+            if self.fixed_mapping
+            else (
+                entity
+                or unambiguous(CATALOG_NAMES, schema.catalogs)
+                or (next(iter(schema.catalogs)) if len(schema.catalogs) == 1 else "")
+            ),
         )
         set_options(
             self.register,
@@ -621,15 +714,19 @@ class ProfileWizard(QWidget):
                 for key in sorted(schema.registers)
             ),
             register
-            or (
-                UNF_PRICES
-                if UNF_SKU in schema.registers and UNF_PRICES in schema.registers
-                else unambiguous(PRICE_REGISTER_NAMES, schema.registers)
+            if self.fixed_mapping
+            else (
+                register
+                or (
+                    UNF_PRICES
+                    if UNF_SKU in schema.registers and UNF_PRICES in schema.registers
+                    else unambiguous(PRICE_REGISTER_NAMES, schema.registers)
+                )
             ),
         )
         self._catalog_changed()
         self._register_changed()
-        if self._existing:
+        if self._existing or self.fixed_mapping:
             self._apply_existing()
         else:
             self.price_mode.setCurrentIndex(
@@ -639,8 +736,12 @@ class ProfileWizard(QWidget):
                 )
             )
             self._mode_changed()
+        if self.fixed_mapping:
+            self.goods_widget.hide()
+        else:
+            self.goods_widget.setVisible(self.goods_mapping.isChecked())
         self.invalidate()
-        if (
+        if not self.fixed_mapping and (
             not selected(self.catalog)
             or self.goods_mapping.isChecked()
             or (self.price_mode.currentIndex() == 1 and self.price_mapping.isChecked())
@@ -649,6 +750,233 @@ class ProfileWizard(QWidget):
         if self._selected_products:
             QTimer.singleShot(0, lambda: self.products_requested.emit())
         self._initial_inputs = self._draft_inputs()
+
+    def _has_external_prices(self) -> bool:
+        prices = self._existing_prices()
+        return any(key in prices for key in ("entity", "product_key", "value"))
+
+    def _fixed_problem(self) -> str:
+        if self._fixed_source_conflict:
+            return (
+                "Соответствие полей 1С относится к другому источнику. "
+                "Откройте ассортимент через его соответствие или измените источник."
+            )
+        return self._fixed_validation_error()
+
+    @staticmethod
+    def _missing_field(where: str, label: str, name: object) -> str:
+        return (
+            f"Соответствие полей 1С: {where} недоступно поле «{name}» "
+            f"({label}). Дополните публикацию OData или измените соответствие."
+        )
+
+    def _fixed_validation_error(self) -> str:
+        existing = self._existing
+        schema = self._schema
+        entity = existing.get("entity")
+        if not isinstance(entity, str) or not entity.strip():
+            return (
+                "Соответствие полей 1С: не указан справочник товаров. "
+                "Выберите другое соответствие полей."
+            )
+        fields = schema.catalogs.get(entity)
+        if fields is None:
+            return (
+                f"Соответствие полей 1С: в метаданных 1С не найден справочник "
+                f"товаров «{entity}». Дополните публикацию OData или измените "
+                "соответствие."
+            )
+        name = existing.get("name")
+        if (
+            not isinstance(name, str)
+            or not name.strip()
+            or fields.get(name) not in TEXT
+        ):
+            return self._missing_field(
+                f"в справочнике «{entity}»", "название товара", name
+            )
+        has_rule = "exchange_rule" in existing
+        has_sku = "code_source" in existing
+        rule = existing.get("exchange_rule")
+        sku = existing.get("code_source")
+        product_key = existing.get("product_key")
+        if has_rule and has_sku:
+            return (
+                "Соответствие полей 1С: одновременно указаны правило обмена и "
+                "SKU. Исправьте соответствие полей."
+            )
+        if has_rule:
+            if not isinstance(rule, str) or not rule.strip():
+                return (
+                    "Соответствие полей 1С: не указано правило обмена УНФ. "
+                    "Измените соответствие полей."
+                )
+            try:
+                UUID(rule)
+            except ValueError:
+                return (
+                    "Соответствие полей 1С: правило обмена УНФ должно быть "
+                    "идентификатором UUID. Исправьте соответствие полей."
+                )
+            if (
+                not isinstance(product_key, str)
+                or not product_key.strip()
+                or fields.get(product_key) not in LINK
+            ):
+                return self._missing_field(
+                    f"в справочнике «{entity}»",
+                    "ключ товара для правила обмена",
+                    product_key,
+                )
+        elif has_sku:
+            if sku != "unf_sku":
+                return (
+                    "Соответствие полей 1С: поддерживается только источник "
+                    "кодов SKU УНФ. Исправьте соответствие полей."
+                )
+            if (
+                not isinstance(product_key, str)
+                or not product_key.strip()
+                or fields.get(product_key) not in LINK
+            ):
+                return self._missing_field(
+                    f"в справочнике «{entity}»", "ключ товара для SKU", product_key
+                )
+            sku_fields = schema.registers.get(UNF_SKU)
+            if (
+                sku_fields is None
+                or sku_fields.get("SKU") not in NUMBER
+                or any(
+                    sku_fields.get(field) not in LINK
+                    for field in (
+                        "Номенклатура_Key",
+                        "Характеристика_Key",
+                        "Партия_Key",
+                    )
+                )
+            ):
+                return (
+                    "Соответствие полей 1С: в метаданных 1С недоступны поля "
+                    "регистра SKU УНФ. Дополните публикацию OData или измените "
+                    "соответствие."
+                )
+        else:
+            for role, label in (("plu", "номер ПЛУ"), ("code", "код этикетки")):
+                value = existing.get(role)
+                if (
+                    not isinstance(value, str)
+                    or not value.strip()
+                    or value not in fields
+                    or fields.get(value) not in NUMBER_OR_TEXT
+                ):
+                    return self._missing_field(
+                        f"в справочнике «{entity}»", label, value
+                    )
+        prices = self._existing_prices()
+        price = existing.get("price")
+        if self._has_external_prices():
+            if price is not None:
+                return (
+                    "Соответствие полей 1С: одновременно указаны цена в товаре и "
+                    "отдельный набор цен. Исправьте соответствие полей."
+                )
+            register = prices.get("entity")
+            register_fields = (
+                schema.registers.get(register) if isinstance(register, str) else None
+            )
+            if not isinstance(register, str) or register_fields is None:
+                return (
+                    f"Соответствие полей 1С: в метаданных 1С не найден набор цен "
+                    f"«{register}». Дополните публикацию OData или измените "
+                    "соответствие."
+                )
+            for key, label, types in (
+                ("product_key", "ссылка на товар", LINK),
+                ("value", "поле цены", NUMBER_OR_TEXT),
+            ):
+                value = prices.get(key)
+                if (
+                    not isinstance(value, str)
+                    or not value.strip()
+                    or value not in register_fields
+                    or register_fields.get(value) not in types
+                ):
+                    return self._missing_field(
+                        f"в наборе цен «{register}»", label, value
+                    )
+            period = prices.get("period")
+            if period is not None and (
+                not isinstance(period, str)
+                or not period.strip()
+                or period not in register_fields
+                or register_fields.get(period)
+                not in {"Edm.DateTime", "Edm.DateTimeOffset"}
+            ):
+                return self._missing_field(
+                    f"в наборе цен «{register}»", "дата цены", period
+                )
+            if (
+                not isinstance(product_key, str)
+                or not product_key.strip()
+                or product_key not in fields
+                or fields.get(product_key) not in LINK
+            ):
+                return self._missing_field(
+                    f"в справочнике «{entity}»",
+                    "ключ товара для связи с ценами",
+                    product_key,
+                )
+        else:
+            if not isinstance(price, str) or not price.strip():
+                return (
+                    "Соответствие полей 1С: не указан источник цены за кг. "
+                    "Измените соответствие полей."
+                )
+            if price not in fields or fields.get(price) not in NUMBER_OR_TEXT:
+                return self._missing_field(
+                    f"в справочнике «{entity}»", "цена за кг", price
+                )
+        return ""
+
+    def _fixed_context(self) -> str:
+        existing = self._existing
+        source = self.source_title or self.source_id
+        lines = [f"Источник 1С: {source}" if source else "Источник 1С не выбран."]
+        mapping = self._text(existing.get("mapping_title")) or self._text(
+            existing.get("mapping")
+        )
+        lines.append(
+            f"Соответствие полей: {mapping}"
+            if mapping
+            else "Соответствие полей 1С закреплено за ассортиментом."
+        )
+        entity = self._text(existing.get("entity"))
+        if entity:
+            lines.append(f"Справочник товаров: {entity}")
+        if existing.get("exchange_rule"):
+            lines.append(
+                f"ПЛУ: правило обмена УНФ; ключ товара: "
+                f"{self._text(existing.get('product_key'))}"
+            )
+        elif existing.get("code_source") == "unf_sku":
+            lines.append("ПЛУ и код этикетки: SKU УНФ")
+        elif existing.get("plu") or existing.get("code"):
+            lines.append(
+                f"ПЛУ: {self._text(existing.get('plu'))} · "
+                f"Код этикетки: {self._text(existing.get('code'))} · "
+                f"Название: {self._text(existing.get('name'))}"
+            )
+        prices = self._existing_prices()
+        if self._has_external_prices():
+            period = self._text(prices.get("period"))
+            period_text = f" · последняя по {period}" if period else ""
+            lines.append(
+                f"Цена за кг: {self._text(prices.get('entity'))} → "
+                f"{self._text(prices.get('value'))}{period_text}"
+            )
+        elif existing.get("price"):
+            lines.append(f"Цена за кг: поле товара {self._text(existing.get('price'))}")
+        return "\n".join(lines)
 
     def _apply_existing(self) -> None:
         existing = self._existing
@@ -660,13 +988,30 @@ class ProfileWizard(QWidget):
         else:
             for role in ("plu", "code"):
                 self._choose(self.goods[role], existing.get(role))
-        self.custom_goods.setText(self._text(existing.get("filter")))
+        saved_filter = self._text(existing.get("filter"))
+        marker = ""
+        if self.fixed_mapping and saved_filter:
+            fields = self._schema.catalogs.get(self._text(existing.get("entity")), {})
+            for index in range(1, self.goods["weight"].count()):
+                candidate = self._text(self.goods["weight"].itemData(index))
+                try:
+                    standard = weight_filter(fields, candidate, "")
+                except ValueError:
+                    continue
+                if standard == saved_filter:
+                    marker = candidate
+                    break
+        if marker:
+            self._choose(self.goods["weight"], marker)
+            self.custom_goods.clear()
+        else:
+            self.custom_goods.setText(saved_filter)
         self.shorten_names.setChecked(existing.get("long_names") == "shorten")
         rule = self._text(existing.get("exchange_rule"))
         if rule:
             self.exchange_rule.setText(rule)
         prices = self._existing_prices()
-        if prices:
+        if self._has_external_prices() if self.fixed_mapping else prices:
             self.price_mode.setCurrentIndex(1)
             self._choose(self.register, prices.get("entity"))
             self._register_changed()
@@ -786,8 +1131,9 @@ class ProfileWizard(QWidget):
         )
         self.price_kind.setEnabled(bool(kinds))
         supports_period = fields.get("Period") in {"Edm.DateTime", "Edm.DateTimeOffset"}
-        self.latest_price.setVisible(supports_period)
-        self.latest_price.setChecked(supports_period and unf)
+        if not self.fixed_mapping:
+            self.latest_price.setVisible(supports_period)
+            self.latest_price.setChecked(supports_period and unf)
         if kinds:
             self.kind_hint.setText("Выберите нужный вид цены, например розничный.")
         elif kind_fields:
@@ -809,7 +1155,7 @@ class ProfileWizard(QWidget):
             if rule
             else "ПЛУ и код этикетки берутся из SKU УНФ."
         )
-        self.sku_hint.setVisible(use_sku or rule)
+        self.sku_hint.setVisible(not self.fixed_mapping and (use_sku or rule))
         self.external["product_key"].setEnabled(not use_sku)
         for role in ("plu", "code"):
             self.goods[role].setEnabled(not use_sku and not rule)
@@ -835,10 +1181,20 @@ class ProfileWizard(QWidget):
 
     def _mode_changed(self) -> None:
         external = self.price_mode.currentIndex() == 1
-        self.inline.setVisible(not external)
-        self.separate.setVisible(external)
-        self.price_technical.setVisible(external)
-        self.custom_prices.setEnabled(external)
+        if self.fixed_mapping:
+            self.price_mode_panel.hide()
+            self.inline.hide()
+            self.separate.setVisible(external)
+            self.price_technical.hide()
+            self.custom_prices.setEnabled(external)
+            self.advanced_form.setRowVisible(self.custom_prices, external)
+        else:
+            self.price_mode_panel.show()
+            self.inline.setVisible(not external)
+            self.separate.setVisible(external)
+            self.price_technical.setVisible(external)
+            self.custom_prices.setEnabled(external)
+            self.advanced_form.setRowVisible(self.custom_prices, True)
         self.price_policies.show_units(
             external and selected(self.register) == UNF_PRICES
         )
@@ -951,12 +1307,19 @@ class ProfileWizard(QWidget):
             self._update_product_count()
 
     def product_query(self) -> tuple[str, str, str]:
-        entity = selected(self.catalog)
-        if not entity:
-            raise ValueError("Выберите справочник товаров.")
-        name = selected(self.goods["name"])
-        if not name:
-            raise ValueError("Выберите поле с названием товара.")
+        if self.fixed_mapping:
+            problem = self._fixed_problem()
+            if problem:
+                raise ValueError(problem)
+            entity = self._text(self._existing.get("entity"))
+            name = self._text(self._existing.get("name"))
+        else:
+            entity = selected(self.catalog)
+            if not entity:
+                raise ValueError("Выберите справочник товаров.")
+            name = selected(self.goods["name"])
+            if not name:
+                raise ValueError("Выберите поле с названием товара.")
         product_filter = weight_filter(
             self._schema.catalogs.get(entity, {}),
             selected(self.goods["weight"]),
@@ -964,51 +1327,85 @@ class ProfileWizard(QWidget):
         )
         return entity, name, product_filter
 
+    def _selected_price_kind_title(self) -> str:
+        if self.price_mode.currentIndex() != 1:
+            return ""
+        kind = selected(self.price_kind)
+        title = self.price_kind.currentText().strip()
+        if not kind or not title:
+            return ""
+        try:
+            UUID(title)
+        except ValueError:
+            return title
+        return ""
+
     def proposal(self, require_selection: bool = True) -> DraftProfile:
         if not self.source_id:
             raise ValueError("Выберите источник 1С для ассортимента.")
+        if self.fixed_mapping:
+            problem = self._fixed_problem()
+            if problem:
+                raise ValueError(problem)
         entity, name, product_filter = self.product_query()
         candidate: dict[str, object] = {
-            key: value
+            key: deepcopy(value)
             for key, value in self._existing.items()
             if key not in _OWN_PROFILE_FIELDS
         }
         candidate["source"] = self.source_id
-        candidate.update(entity=entity, filter=product_filter, name=name)
-        rule = self.exchange_rule.text().strip()
-        if rule:
-            try:
-                rule = str(UUID(rule))
-            except ValueError:
-                raise ValueError(
-                    "Правило обмена УНФ: укажите идентификатор (UUID)."
-                ) from None
-            product_key = self._text(self._existing.get("product_key")) or "Ref_Key"
-            candidate.update(exchange_rule=rule, product_key=product_key)
-        elif self.use_sku.isChecked():
-            candidate.update(code_source="unf_sku", product_key="Ref_Key")
+        if self.fixed_mapping:
+            for field in _TECHNICAL_PROFILE_FIELDS:
+                if field in self._existing:
+                    candidate[field] = deepcopy(self._existing[field])
+            candidate["filter"] = product_filter
         else:
-            product_fields = {
-                role: selected(self.goods[role]) for role in ("plu", "code")
-            }
-            if not all(product_fields.values()):
-                raise ValueError("Выберите поля для ПЛУ и кода этикетки.")
-            candidate.update(product_fields)
+            candidate.update(entity=entity, filter=product_filter, name=name)
+            rule = self.exchange_rule.text().strip()
+            if rule:
+                try:
+                    rule = str(UUID(rule))
+                except ValueError:
+                    raise ValueError(
+                        "Правило обмена УНФ: укажите идентификатор (UUID)."
+                    ) from None
+                product_key = self._text(self._existing.get("product_key")) or "Ref_Key"
+                candidate.update(exchange_rule=rule, product_key=product_key)
+            elif self.use_sku.isChecked():
+                candidate.update(code_source="unf_sku", product_key="Ref_Key")
+            else:
+                product_fields = {
+                    role: selected(self.goods[role]) for role in ("plu", "code")
+                }
+                if not all(product_fields.values()):
+                    raise ValueError("Выберите поля для ПЛУ и кода этикетки.")
+                candidate.update(product_fields)
         if self.shorten_names.isChecked():
             candidate["long_names"] = "shorten"
         if self.price_mode.currentIndex() == 0:
-            price = selected(self.inline_price)
-            if not price:
-                raise ValueError("Выберите в карточке поле с актуальной ценой за кг.")
-            candidate["price"] = price
+            if not self.fixed_mapping:
+                price = selected(self.inline_price)
+                if not price:
+                    raise ValueError(
+                        "Выберите в карточке поле с актуальной ценой за кг."
+                    )
+                candidate["price"] = price
         else:
-            if rule:
-                product_key = self._text(self._existing.get("product_key")) or "Ref_Key"
-            elif self.use_sku.isChecked():
-                product_key = "Ref_Key"
+            if self.fixed_mapping:
+                candidate["prices"] = self._fixed_prices()
             else:
-                product_key = None
-            candidate.update(self._separate_prices(product_key))
+                if rule:
+                    product_key = (
+                        self._text(self._existing.get("product_key")) or "Ref_Key"
+                    )
+                elif self.use_sku.isChecked():
+                    product_key = "Ref_Key"
+                else:
+                    product_key = None
+                candidate.update(self._separate_prices(product_key))
+            kind_title = self._selected_price_kind_title()
+            if kind_title:
+                candidate["price_kind_title"] = kind_title
         self.price_policies.save_to(candidate)
         if self._specific() and require_selection:
             if not self._selected_products:
@@ -1017,6 +1414,42 @@ class ProfileWizard(QWidget):
                 )
             candidate["selected_products"] = sorted(self._selected_products)
         return self.profile_name.text().strip(), candidate
+
+    def _fixed_prices(self) -> dict[str, object]:
+        source = self._existing_prices()
+        prices = {
+            key: deepcopy(value)
+            for key, value in source.items()
+            if key not in _OWN_PRICE_FIELDS
+        }
+        for field in _TECHNICAL_PRICE_FIELDS:
+            if field in source:
+                prices[field] = deepcopy(source[field])
+        register = self._text(source.get("entity"))
+        fields = self._schema.registers.get(register, {})
+        kind_fields = [
+            field
+            for field in ROLE_FIELDS["price_kind"]
+            if fields.get(field) == "Edm.Guid"
+        ]
+        custom = self.custom_prices.text().strip()
+        kind = selected(self.price_kind)
+        if kind and not kind_fields:
+            raise ValueError(
+                "В наборе цен недоступен вид цены. Измените соответствие полей."
+            )
+        if kind_fields and not (kind or custom):
+            raise ValueError(
+                "Выберите вид цены или добавьте отбор цен в расширенных настройках."
+            )
+        if kind:
+            predicate = f"{kind_fields[0]} eq guid'{kind}'"
+            prices["filter"] = f"{predicate} and ({custom})" if custom else predicate
+        elif custom:
+            prices["filter"] = custom
+        else:
+            prices.pop("filter", None)
+        return prices
 
     def _separate_prices(self, product_key: str | None = None) -> dict[str, object]:
         register = selected(self.register)
