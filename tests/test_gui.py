@@ -1,6 +1,6 @@
 import json
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import nullcontext
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -41,6 +41,12 @@ from shtrih_print_sync.local import History, HistoryStatus, LocalSettings, write
 from shtrih_print_sync.profile_discovery import Fields, NamedReference, PublishedSchema
 from shtrih_print_sync.profile_wizard import ProfileWizard
 from shtrih_print_sync.scale import WritePlanEntry
+from shtrih_print_sync.settings_map import (
+    ScaleMapAction,
+    ScaleMapCheckStatus,
+    ScaleMapChoice,
+    ScaleMapEntry,
+)
 from shtrih_print_sync.update_package import UpdateProgress
 from shtrih_print_sync.updates import (
     LATEST_RELEASE_URL,
@@ -1311,6 +1317,140 @@ def test_admin_two_sources_show_labels_and_preview_uses_profile_source(
             "shop-login",
             "shop-secret",
         )
+    finally:
+        wait_for(lambda: not window.settings_busy)
+        window.discard_and_close()
+
+
+def test_admin_scale_map_routes_saved_bindings_without_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qt: QApplication
+) -> None:
+    secrets: dict[str, str] = {}
+    monkeypatch.setattr(
+        "shtrih_print_sync.local.WinVaultKeyring", lambda: _vault(secrets)
+    )
+    storage = LocalSettings(tmp_path)
+    storage.set_admin_password("test-password")
+    write_json(storage.path, _canonical_two_source_config())
+    before = storage.path.read_bytes()
+    map_calls: list[tuple[tuple[ScaleMapEntry, ...], object]] = []
+
+    def show_map(
+        entries: Iterable[ScaleMapEntry], parent: object = None
+    ) -> ScaleMapChoice:
+        current = tuple(entries)
+        map_calls.append((current, parent))
+        entry = next(item for item in current if item.id == "front")
+        action = ScaleMapAction.SOURCE if len(map_calls) == 1 else ScaleMapAction.PLAN
+        return ScaleMapChoice(action, entry)
+
+    def forbidden(*args: object, **kwargs: object) -> None:
+        raise AssertionError("Маршрут карты не должен обращаться к внешним данным.")
+
+    for name in ("check_scale", "plan_scales", "preview_catalog"):
+        monkeypatch.setattr(f"shtrih_print_sync.admin.{name}", forbidden)
+    monkeypatch.setattr("shtrih_print_sync.admin.show_scale_map", show_map)
+    window = OperatorWindow(storage, None)
+    window.show()
+    try:
+        window.nav_buttons[2].click()
+        page = window.settings
+        page._auth_password.setText("test-password")
+        page._auth_button.click()
+        page.open_section("scales")
+        page._select_key(page._source_list, "warehouse")
+        assert page._selected_source_id() == "warehouse"
+        page._map_button.click()
+        assert page._tabs.currentIndex() == page._source_tab
+        assert page._selected_source_id() == "shop"
+        assert page._source_label.text() == (
+            "Выбран: Магазин — https://shop.example.com/base"
+        )
+        planned: list[str | None] = []
+        monkeypatch.setattr(
+            page,
+            "_run_write_plan",
+            lambda: planned.append(page._selected_key(page._scale_list)),
+        )
+        page._map_button.click()
+        assert page._tabs.currentIndex() == page._scales_tab
+        assert page._selected_key(page._scale_list) == "front"
+        assert planned == ["front"]
+        assert len(map_calls) == 2
+        entries, parent = map_calls[0]
+        assert parent is page
+        assert map_calls[1][0] == entries
+        (entry,) = entries
+        assert (
+            entry.id,
+            entry.scale,
+            entry.source,
+            entry.assortment,
+            entry.mapping_title,
+        ) == ("front", "front", "Магазин", "Прилавок", "Поля магазина")
+        assert entry.enabled
+        saved = parse_settings(storage.read())
+        assert saved.scales["front"].profile == "retail"
+        assert saved.profiles["retail"].source_id == "shop"
+        assert saved.profiles["retail"].mapping_id == "shop_mapping"
+        assert storage.path.read_bytes() == before
+    finally:
+        wait_for(lambda: not window.settings_busy)
+        window.discard_and_close()
+
+
+def test_admin_scale_map_marks_mapping_check_stale_after_saved_field_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qt: QApplication
+) -> None:
+    secrets = {
+        f"shtrih-print-sync:{key}": "test-secret"
+        for key in (
+            "shop_user",
+            "shop_password",
+            "warehouse_user",
+            "warehouse_password",
+            "front",
+        )
+    }
+    monkeypatch.setattr(
+        "shtrih_print_sync.local.WinVaultKeyring", lambda: _vault(secrets)
+    )
+    storage = LocalSettings(tmp_path)
+    storage.set_admin_password("test-password")
+    write_json(storage.path, _canonical_two_source_config())
+    window = OperatorWindow(storage, None)
+    window.show()
+    try:
+        window.nav_buttons[2].click()
+        page = window.settings
+        page._auth_password.setText("test-password")
+        page._auth_button.click()
+        page._record_check("mapping_sample", "shop_mapping", ScaleMapCheckStatus.PASSED)
+
+        def mapping_check():
+            return next(
+                check
+                for check in page._scale_map_checks()["front"]
+                if check.title == "Сопоставление полей"
+            )
+
+        passed = mapping_check()
+        assert passed.status is ScaleMapCheckStatus.PASSED
+        assert passed.timestamp
+        changed = {
+            **section(page._mappings["shop_mapping"], "mappings.shop_mapping"),
+            "title": "Поля магазина (изменены)",
+        }
+        page._persist(mappings={**page._mappings, "shop_mapping": changed})
+        saved = section(
+            section(storage.read().get("mappings"), "mappings")["shop_mapping"],
+            "mappings.shop_mapping",
+        )
+        assert saved["title"] == "Поля магазина (изменены)"
+        stale = mapping_check()
+        assert stale.status is ScaleMapCheckStatus.STALE
+        assert stale.state == "Устарело"
+        assert stale.timestamp == passed.timestamp
     finally:
         wait_for(lambda: not window.settings_busy)
         window.discard_and_close()

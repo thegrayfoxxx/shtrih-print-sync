@@ -287,11 +287,14 @@ class ProfileWizard(QWidget):
         self.source_label.setTextFormat(Qt.TextFormat.PlainText)
         self.source_label.setWordWrap(True)
         source_layout.addWidget(self.source_label, 1)
-        self.source_change = icon_button("Сменить источник…", "source")
+        self.source_change = icon_button(
+            "Сменить источник или сопоставление…", "source"
+        )
         self.source_change.setObjectName("wizardSourceChangeButton")
         self.source_change.setToolTip(
-            "Загрузить поля другого источника 1С. Выбранные товары и отборы "
-            "цен будут сброшены, результат потребуется проверить заново."
+            "Загрузить поля другого источника 1С или сопоставления полей. "
+            "Выбранные товары и отборы цен будут сброшены, результат "
+            "потребуется проверить заново."
         )
         self.source_change.clicked.connect(self.source_change_requested.emit)
         source_layout.addWidget(self.source_change)
