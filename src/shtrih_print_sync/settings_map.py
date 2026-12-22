@@ -14,8 +14,10 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QDialog,
+    QGridLayout,
     QHBoxLayout,
     QHeaderView,
+    QSizePolicy,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
@@ -336,9 +338,12 @@ class ScaleMapDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(10)
-        layout.addWidget(label(HINT, "subtitle"))
+        hint = label(HINT, "subtitle")
+        self._allow_narrow_wrap(hint)
+        layout.addWidget(hint)
 
         self.empty = label(EMPTY_TEXT, "subtitle")
+        self._allow_narrow_wrap(self.empty)
         layout.addWidget(self.empty)
 
         self.table = table(["Весы", "1С", "Ассортимент", "Состояние"], 3)
@@ -358,9 +363,10 @@ class ScaleMapDialog(QDialog):
 
         self.details = label(NO_SELECTION_TEXT, "detail")
         self.details.setAccessibleName("Привязка выбранных весов")
+        self._allow_narrow_wrap(self.details)
         layout.addWidget(self.details)
 
-        routes = QHBoxLayout()
+        routes = QGridLayout()
         routes.setSpacing(6)
         self.open_source_button = icon_button("Открыть 1С", "source", "secondaryButton")
         self.open_source_button.setToolTip("Открыть настройки выбранного источника 1С.")
@@ -381,13 +387,10 @@ class ScaleMapDialog(QDialog):
         self.open_scale_button.clicked.connect(
             lambda: self.choose(ScaleMapAction.SCALE)
         )
-        for button in (
-            self.open_source_button,
-            self.open_assortment_button,
-            self.open_scale_button,
-        ):
-            routes.addWidget(button)
-        routes.addStretch(1)
+        routes.addWidget(self.open_source_button, 0, 0)
+        routes.addWidget(self.open_assortment_button, 0, 1)
+        routes.addWidget(self.open_scale_button, 1, 0)
+        routes.setColumnStretch(2, 1)
         layout.addLayout(routes)
 
         actions = QHBoxLayout()
@@ -402,6 +405,12 @@ class ScaleMapDialog(QDialog):
         self.close_button.clicked.connect(self.reject)
         actions.addWidget(self.close_button)
         layout.addLayout(actions)
+
+    @staticmethod
+    def _allow_narrow_wrap(widget: QWidget) -> None:
+        policy = widget.sizePolicy()
+        policy.setHorizontalPolicy(QSizePolicy.Policy.Ignored)
+        widget.setSizePolicy(policy)
 
     def _populate(self) -> None:
         self.table.setRowCount(0)
