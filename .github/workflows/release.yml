@@ -59,6 +59,21 @@ jobs:
           uv run --locked ty check
           uv run --locked pytest
 
+      - name: Check map dialogs at Windows scale factors
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($scale in '1.25', '1.5') {
+            $env:QT_SCALE_FACTOR = $scale
+            Write-Host "Running map dialog checks at QT_SCALE_FACTOR=$scale."
+            uv run --locked pytest tests/test_settings_map.py tests/test_mapping_editor.py
+            if ($LASTEXITCODE -ne 0) {
+              throw "Map dialog checks failed at QT_SCALE_FACTOR=$scale (exit $LASTEXITCODE)."
+            }
+          }
+
       - name: Build portable executable
         shell: pwsh
         run: |
