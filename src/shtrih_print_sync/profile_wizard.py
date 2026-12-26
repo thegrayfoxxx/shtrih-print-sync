@@ -261,6 +261,7 @@ class ProfileWizard(QWidget):
     preview_requested = Signal()
     products_requested = Signal()
     source_change_requested = Signal()
+    open_source_requested = Signal()
     profile_confirmed = Signal()
     cancelled = Signal()
 
@@ -287,6 +288,15 @@ class ProfileWizard(QWidget):
         self.source_label.setTextFormat(Qt.TextFormat.PlainText)
         self.source_label.setWordWrap(True)
         source_layout.addWidget(self.source_label, 1)
+        self.open_source = icon_button("Открыть в 1С", "source", "secondaryButton")
+        self.open_source.setObjectName("wizardOpenSourceButton")
+        self.open_source.setToolTip(
+            "Открыть вкладку «1С» и выбрать источник и сопоставление полей "
+            "этого ассортимента."
+        )
+        self.open_source.clicked.connect(self.open_source_requested.emit)
+        self.open_source.hide()
+        source_layout.addWidget(self.open_source)
         self.source_change = icon_button(
             "Сменить источник или сопоставление…", "source"
         )
@@ -646,10 +656,12 @@ class ProfileWizard(QWidget):
         self.source_change.setVisible(
             can_change_source and bool(self.source_id) and not self.fixed_mapping
         )
+        self.open_source.setVisible(self.fixed_mapping and bool(self.source_id))
+        self.open_source.setEnabled(self.fixed_mapping and bool(self.source_id))
         self.source_panel.show()
         self.mapping_context.setVisible(self.fixed_mapping)
         self.mapping_context.setText(
-            self._fixed_context() if self.fixed_mapping else ""
+            self._mapping_identity_text() if self.fixed_mapping else ""
         )
         self.fixed_warning.setText(fixed_error)
         self.fixed_warning.setVisible(self.fixed_mapping and bool(fixed_error))
@@ -941,45 +953,16 @@ class ProfileWizard(QWidget):
                 )
         return ""
 
-    def _fixed_context(self) -> str:
+    def _mapping_identity_text(self) -> str:
         existing = self._existing
-        source = self.source_title or self.source_id
-        lines = [f"Источник 1С: {source}" if source else "Источник 1С не выбран."]
         mapping = self._text(existing.get("mapping_title")) or self._text(
             existing.get("mapping")
         )
-        lines.append(
-            f"Соответствие полей: {mapping}"
+        return (
+            f"Сопоставление полей: {mapping}"
             if mapping
-            else "Соответствие полей 1С закреплено за ассортиментом."
+            else "Сопоставление полей закреплено за ассортиментом."
         )
-        entity = self._text(existing.get("entity"))
-        if entity:
-            lines.append(f"Справочник товаров: {entity}")
-        if existing.get("exchange_rule"):
-            lines.append(
-                f"ПЛУ: правило обмена УНФ; ключ товара: "
-                f"{self._text(existing.get('product_key'))}"
-            )
-        elif existing.get("code_source") == "unf_sku":
-            lines.append("ПЛУ и код этикетки: SKU УНФ")
-        elif existing.get("plu") or existing.get("code"):
-            lines.append(
-                f"ПЛУ: {self._text(existing.get('plu'))} · "
-                f"Код этикетки: {self._text(existing.get('code'))} · "
-                f"Название: {self._text(existing.get('name'))}"
-            )
-        prices = self._existing_prices()
-        if self._has_external_prices():
-            period = self._text(prices.get("period"))
-            period_text = f" · последняя по {period}" if period else ""
-            lines.append(
-                f"Цена за кг: {self._text(prices.get('entity'))} → "
-                f"{self._text(prices.get('value'))}{period_text}"
-            )
-        elif existing.get("price"):
-            lines.append(f"Цена за кг: поле товара {self._text(existing.get('price'))}")
-        return "\n".join(lines)
 
     def _apply_existing(self) -> None:
         existing = self._existing

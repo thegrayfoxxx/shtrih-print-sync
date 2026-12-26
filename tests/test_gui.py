@@ -673,9 +673,9 @@ def test_profile_wizard_fixed_mapping_preserves_mapping_and_business_edits(
             fixed_mapping=True,
         )
         assert not wizard.source_change.isVisible()
-        context = wizard.mapping_context.text()
-        assert "Магазин" in context and "Основные поля" in context
-        assert register in context and "Цена" in context
+        assert "Магазин" in wizard.source_label.text()
+        assert wizard.mapping_context.text() == "Сопоставление полей: Основные поля"
+        assert wizard.open_source.isVisible()
         for control in (
             wizard.catalog,
             wizard.use_sku,
@@ -1297,6 +1297,25 @@ def test_admin_two_sources_show_labels_and_preview_uses_profile_source(
         page.open_section("profiles")
         page._select_key(page._source_list, "shop")
         page._select_key(page._profile_list, "stock")
+        page._profile_open_source.click()
+        assert page._tabs.currentIndex() == page._source_tab
+        assert page._selected_source_id() == "warehouse"
+        assert page._selected_mapping_id() == "warehouse_mapping"
+        assert storage.read() == raw
+
+        page.open_section("profiles")
+        page._open_profile_form("stock")
+        filter_edit = page._profile_edits["filter"]
+        draft = "IsWeighted eq true and DeletionMark eq false"
+        filter_edit.setText(draft)
+        page._profile_open_source_form.click()
+        assert page._tabs.currentIndex() == page._source_tab
+        assert page._selected_mapping_id() == "warehouse_mapping"
+        page._tabs.setCurrentIndex(page._profiles_tab)
+        assert filter_edit.isVisible() and filter_edit.text() == draft
+        assert storage.read() == raw
+        page._cancel_profile()
+
         page._preview_button.click()
         wait_for(lambda: not window.settings_busy)
         assert preview_calls[-1] == (

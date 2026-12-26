@@ -42,6 +42,7 @@ from .config import (
     DEFAULT_SOURCE_ID,
     DEFAULT_UDP_READ_RETRIES,
     MAX_UDP_READ_RETRIES,
+    Profile,
     Scale,
     ScaleTransport,
     Settings,
@@ -101,37 +102,9 @@ from .update_preferences import (
 )
 
 PROFILE_FIELDS = (
-    ("entity", "Набор весовых товаров"),
     ("filter", "Отбор товаров OData"),
-    ("plu", "Поле номера ПЛУ"),
-    ("code", "Поле кода для этикетки"),
-    ("name", "Поле наименования"),
     ("long_names", "Длинные названия (shorten — разрешить сокращение)"),
-    ("price", "Поле цены за кг (если в товаре)"),
-    ("product_key", "Ключ товара (для отдельных регистров)"),
-    ("code_source", "Коды из регистра SKU (unf_sku)"),
-    ("exchange_rule", "Ключ правила УНФ (старые профили)"),
-    ("prices_entity", "Отдельный набор актуальных цен"),
-    ("prices_product_key", "Ключ товара в наборе цен"),
-    ("prices_value", "Поле цены в наборе цен"),
     ("prices_filter", "Отбор цен OData (необязательно)"),
-    ("prices_period", "Поле периода (для выбора последней цены)"),
-)
-PROFILE_MAPPING_TECH_FIELDS = frozenset(
-    {
-        "entity",
-        "plu",
-        "code",
-        "name",
-        "price",
-        "product_key",
-        "code_source",
-        "exchange_rule",
-        "prices_entity",
-        "prices_product_key",
-        "prices_value",
-        "prices_period",
-    }
 )
 SCALE_FIELDS = (
     ("name", "Название на экране кассира"),
@@ -580,6 +553,7 @@ class SettingsPage(QWidget):
         self._wizard.preview_requested.connect(self._review_wizard)
         self._wizard.products_requested.connect(self._read_product_choices)
         self._wizard.source_change_requested.connect(self._change_wizard_source)
+        self._wizard.open_source_requested.connect(self._open_wizard_source)
         self._wizard.profile_confirmed.connect(self._confirm_wizard)
         self._wizard.cancelled.connect(self._request_cancel_wizard)
         outer.addWidget(self._wizard)
@@ -605,6 +579,14 @@ class SettingsPage(QWidget):
         )
         self._profile_source_change.clicked.connect(self._change_profile_source)
         side.addWidget(self._profile_source_change)
+        self._profile_open_source = icon_button("Открыть в 1С", "source")
+        self._profile_open_source.setObjectName("profileOpenSourceButton")
+        self._profile_open_source.setToolTip(
+            "Открыть вкладку «1С» и выбрать источник и сопоставление полей "
+            "выбранного ассортимента."
+        )
+        self._profile_open_source.clicked.connect(self._open_selected_profile_source)
+        side.addWidget(self._profile_open_source)
         self._profile_copy = icon_button("Копировать ассортимент", "copy")
         self._profile_copy.clicked.connect(self._copy_profile)
         side.addWidget(self._profile_copy)
@@ -658,31 +640,29 @@ class SettingsPage(QWidget):
         self._profile_source_hint.setWordWrap(True)
         form.addRow(self._profile_source_hint)
         self._profile_mapping_hint = QLabel(
-            "Технические поля читаются из сопоставления 1С и доступны только для "
-            "просмотра. Новое сопоставление создаётся на вкладке «1С»."
+            "Технические поля 1С задаются в сопоставлении полей на вкладке «1С»."
         )
         self._profile_mapping_hint.setObjectName("subtitle")
         self._profile_mapping_hint.setWordWrap(True)
         form.addRow(self._profile_mapping_hint)
+        self._profile_open_source_form = icon_button(
+            "Открыть в 1С", "source", "secondaryButton"
+        )
+        self._profile_open_source_form.setObjectName("profileFormOpenSourceButton")
+        self._profile_open_source_form.setToolTip(
+            "Открыть вкладку «1С» и выбрать источник и сопоставление полей "
+            "этого ассортимента."
+        )
+        self._profile_open_source_form.clicked.connect(self._open_form_profile_source)
+        form.addRow(self._profile_open_source_form)
         self._profile_edits: dict[str, QLineEdit] = {}
         for key, label in PROFILE_FIELDS:
             edit_field = QLineEdit()
-            if key in PROFILE_MAPPING_TECH_FIELDS:
-                edit_field.setReadOnly(True)
-                edit_field.setToolTip(
-                    "Техническое поле сопоставления 1С. Изменяется в сопоставлении "
-                    "на вкладке «1С», а не в ручной форме ассортимента."
-                )
             form.addRow(label, edit_field)
             self._profile_edits[key] = edit_field
         for field in (self._profile_id, *self._profile_edits.values()):
             field.textChanged.connect(lambda _text: self._mark_form_edited("profile"))
         self._profile_price_policies = PricePolicyFields()
-        self._profile_edits["prices_entity"].textChanged.connect(
-            lambda entity: self._profile_price_policies.show_units(
-                entity.strip() == UNF_PRICES
-            )
-        )
         for policy in (
             self._profile_price_policies.missing,
             self._profile_price_policies.wrong_unit,
@@ -1965,6 +1945,9 @@ class SettingsPage(QWidget):
                 f"Выбрано сопоставление «{self._mapping_title(mapping_id)}» "
                 f"({mapping_id})."
             )
+            usage = self._mapping_usage_text(mapping_id)
+            if usage:
+                hint += f" Используется: {usage}."
         elif self._mapping_ids_for_source(source_id):
             hint = (
                 f"Выберите сохранённое сопоставление источника "
@@ -1996,11 +1979,15 @@ class SettingsPage(QWidget):
                 entry = self._mappings.get(key)
                 item = QListWidgetItem(self._mapping_title(key))
                 item.setData(Qt.ItemDataRole.UserRole, key)
-                item.setToolTip(
+                tooltip = (
                     self._mapping_summary(key, entry)
                     if isinstance(entry, Mapping)
                     else key
                 )
+                usage = self._mapping_usage_text(key)
+                if usage:
+                    tooltip += f"\nИспользуется: {usage}"
+                item.setToolTip(tooltip)
                 self._mapping_list.addItem(item)
         finally:
             self._mapping_list.blockSignals(blocked)
@@ -2610,12 +2597,6 @@ class SettingsPage(QWidget):
             and isinstance(mapping, Mapping)
             and mapping.get("source") == source_id
         ):
-            for field in PROFILE_MAPPING_TECH_FIELDS:
-                edit = self._profile_edits.get(field)
-                if edit is not None:
-                    blocked = edit.blockSignals(True)
-                    edit.clear()
-                    edit.blockSignals(blocked)
             self._profile_price_policies.show_units(False)
             return
         try:
@@ -2627,18 +2608,6 @@ class SettingsPage(QWidget):
         prices = resolved.get("prices")
         if not isinstance(prices, Mapping):
             prices = {}
-        for field in PROFILE_MAPPING_TECH_FIELDS:
-            edit = self._profile_edits.get(field)
-            if edit is None:
-                continue
-            value = (
-                prices.get(field.removeprefix("prices_"))
-                if field.startswith("prices_")
-                else resolved.get(field)
-            )
-            blocked = edit.blockSignals(True)
-            edit.setText("" if value is None else str(value))
-            edit.blockSignals(blocked)
         self._profile_price_policies.show_units(prices.get("entity") == UNF_PRICES)
 
     def _profile_source_changed(self) -> None:
@@ -2648,6 +2617,7 @@ class SettingsPage(QWidget):
         self._populate_profile_mapping_preview(
             source_id, self._profile_mapping.currentData()
         )
+        self._update_actions_enabled()
 
     def _profile_mapping_changed(self) -> None:
         self._mark_form_edited("profile")
@@ -2655,6 +2625,7 @@ class SettingsPage(QWidget):
             self._profile_source.currentData(),
             self._profile_mapping.currentData(),
         )
+        self._update_actions_enabled()
 
     def _open_profile_form(self, key: str | None) -> None:
         if not self._profile_form.isHidden():
@@ -2813,6 +2784,87 @@ class SettingsPage(QWidget):
         self._set_error(self._profile_error, "")
         self._saved("Ассортимент сохранён.")
         self._select_key(self._profile_list, name)
+
+    def _open_mapping_in_source(
+        self,
+        source_id: object,
+        mapping_id: object,
+        *,
+        error_label: QLabel | None = None,
+    ) -> bool:
+        error_label = error_label if error_label is not None else self._operation_error
+        if self._running:
+            return False
+        if not isinstance(source_id, str) or source_id not in self._sources:
+            self._set_error(
+                error_label,
+                "Источник 1С выбранного ассортимента не найден. "
+                "Проверьте настройки источника на вкладке «1С».",
+            )
+            return False
+        if self._mapping_dialog is not None:
+            self._set_error(
+                self._mapping_error,
+                "Сначала сохраните или закройте открытое сопоставление полей.",
+            )
+            return False
+        if not self._source_form.isHidden():
+            self._set_error(
+                self._source_error,
+                "Сначала сохраните или закройте форму подключения 1С.",
+            )
+            return False
+        self._set_error(error_label, "")
+        self._set_error(self._mapping_error, "")
+        self._tabs.setCurrentIndex(self._source_tab)
+        self._select_key(self._source_list, source_id)
+        if self._selected_source_id() != source_id:
+            self._refresh_sources(source_id)
+        wanted = mapping_id if isinstance(mapping_id, str) else ""
+        mapping_exists = (
+            bool(wanted)
+            and wanted in self._mapping_ids_for_source(source_id)
+            and isinstance(self._mappings.get(wanted), Mapping)
+        )
+        self._refresh_mappings(wanted if mapping_exists else "")
+        if wanted and not mapping_exists:
+            self._set_error(
+                self._mapping_error,
+                f"Сопоставление полей «{wanted}» не найдено у источника "
+                f"«{self._source_title(source_id)}». Выберите или создайте "
+                "нужное сопоставление полей 1С.",
+            )
+        if self._selected_mapping_id() is not None:
+            item = self._mapping_list.currentItem()
+            if item is not None:
+                self._mapping_list.scrollToItem(item)
+            self._mapping_list.setFocus()
+        self._update_actions_enabled()
+        return mapping_exists if wanted else True
+
+    def _open_selected_profile_source(self) -> None:
+        if not self._profile_open_source.isEnabled():
+            return
+        key = self._selected_key(self._profile_list)
+        if key is None or key not in self._profiles:
+            return
+        self._open_mapping_in_source(
+            self._profile_source_key(key), self._profile_mapping_key(key)
+        )
+
+    def _open_form_profile_source(self) -> None:
+        if self._profile_form.isHidden():
+            return
+        self._open_mapping_in_source(
+            self._profile_source.currentData(),
+            self._profile_mapping.currentData(),
+            error_label=self._profile_error,
+        )
+
+    def _open_wizard_source(self) -> None:
+        if self._wizard.isHidden():
+            return
+        self._open_mapping_in_source(self._wizard_source, self._wizard_mapping)
 
     def _edit_profile(self) -> None:
         key = self._selected_key(self._profile_list)
@@ -3368,6 +3420,29 @@ class SettingsPage(QWidget):
             "" if has_source else "Сначала сохраните источник 1С."
         )
         self._profile_edit_button.setEnabled(enabled and profile_source_ready)
+        profile_source_exists = has_profile and profile_source_id in self._sources
+        self._profile_open_source.setEnabled(enabled and profile_source_exists)
+        self._profile_open_source.setToolTip(
+            "Открыть вкладку «1С» и выбрать источник и сопоставление полей "
+            "выбранного ассортимента."
+            if profile_source_exists
+            else "Источник 1С выбранного ассортимента не найден."
+        )
+        manual_source = self._profile_source.currentData()
+        manual_source_ready = (
+            not self._profile_form.isHidden()
+            and self._unlocked
+            and not self._running
+            and isinstance(manual_source, str)
+            and manual_source in self._sources
+        )
+        self._profile_open_source_form.setEnabled(manual_source_ready)
+        self._profile_open_source_form.setToolTip(
+            "Открыть вкладку «1С» и выбрать источник и сопоставление полей "
+            "этого ассортимента."
+            if manual_source_ready
+            else "Выберите существующий источник 1С в форме ассортимента."
+        )
         self._profile_source_change.setEnabled(enabled and can_rebind)
         self._profile_source_change.setToolTip(
             "Перепривязать ассортимент к другому источнику или сопоставлению полей."
@@ -3664,6 +3739,13 @@ class SettingsPage(QWidget):
         )
         self._wizard.navigation.setVisible(in_wizard)
         self._wizard.navigation.setEnabled(not self._running)
+        self._wizard.open_source.setEnabled(
+            self._unlocked
+            and not self._running
+            and not self._wizard.isHidden()
+            and isinstance(self._wizard_source, str)
+            and self._wizard_source in self._sources
+        )
 
     def _refresh(self) -> None:
         has_source = bool(self._sources)
@@ -4076,7 +4158,7 @@ class SettingsPage(QWidget):
             if not isinstance(source_id, str) or source_id not in self._sources:
                 raise ValueError("Выберите источник 1С для ассортимента.")
             source = load_source(self._sources[source_id])
-            profile = load_profile(draft[1])
+            profile = self._current_wizard_profile(draft[1])
         except ValueError as error:
             self._set_error(self._operation_error, str(error))
             return
@@ -4089,6 +4171,20 @@ class SettingsPage(QWidget):
             ),
             lambda products: self._show_wizard_review(draft, products, source_id),
         )
+
+    def _current_wizard_profile(self, proposal: Mapping[str, object]) -> Profile:
+        profile = load_profile(proposal)
+        if not profile.mapping_id or profile.mapping_id != self._wizard_mapping:
+            raise ValueError("Выберите сопоставление полей 1С для ассортимента.")
+        binding = bind_profile(proposal, profile.mapping_id)
+        current = load_profile(resolve_profile(binding, self._mappings))
+        if current != profile:
+            self._wizard.invalidate()
+            raise ValueError(
+                "Сопоставление полей изменилось. Откройте мастер заново, "
+                "чтобы проверить ассортимент с актуальными полями."
+            )
+        return current
 
     def _show_wizard_review(
         self, draft: DraftProfile, catalog: CatalogResult, source_id: str
@@ -4127,6 +4223,7 @@ class SettingsPage(QWidget):
                 raise ValueError(
                     "Сопоставление полей изменилось. Проверьте ассортимент заново."
                 )
+            self._current_wizard_profile(profile)
             if any(
                 key != other
                 and self._profile_title(other).casefold() == title.strip().casefold()
