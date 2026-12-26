@@ -27,7 +27,8 @@ from PySide6.QtWidgets import (
 from .catalog import LABEL_NAME_LENGTH, CatalogResult, Product
 from .config import MissingPrice, load_price_policies
 from .icons import glyph_icon, icon_button
-from .odata import UNF_CATALOG, UNF_PRICES, UNF_SKU
+from .odata import UNF_CATALOG, UNF_PRICES, UNF_SKU, has_product_hierarchy
+from .product_groups import ProductGroupFields
 from .profile_discovery import (
     BOOLEAN,
     CATALOG_NAMES,
@@ -94,6 +95,8 @@ _OWN_PROFILE_FIELDS = frozenset(
         "long_names",
         "selected_products",
         "excluded_products",
+        "product_groups",
+        "include_subgroups",
         "price_kind_title",
         "mapping_title",
     }
@@ -367,6 +370,7 @@ def selected(combo: QComboBox) -> str:
 class ProfileWizard(QWidget):
     preview_requested = Signal()
     products_requested = Signal()
+    groups_requested = Signal()
     source_change_requested = Signal()
     open_source_requested = Signal()
     profile_confirmed = Signal()
@@ -380,6 +384,7 @@ class ProfileWizard(QWidget):
         self._selected_products: set[str] = set()
         self._excluded_products: set[str] = set()
         self._products_loaded = False
+        self._group_catalog = ""
         self.reviewed: DraftProfile | None = None
         self._initial_inputs: tuple[object, ...] = ()
         self.fixed_mapping = False
@@ -498,6 +503,10 @@ class ProfileWizard(QWidget):
         self.assortment_hint = QLabel()
         self.assortment_hint.setWordWrap(True)
         layout.addWidget(self.assortment_hint)
+        self.product_groups = ProductGroupFields()
+        self.product_groups.load_requested.connect(self.groups_requested.emit)
+        self.product_groups.changed.connect(self._groups_changed)
+        layout.addWidget(self.product_groups)
         self.assortment_panel = QWidget()
         panel = QVBoxLayout(self.assortment_panel)
         panel.setContentsMargins(0, 0, 0, 0)
@@ -750,6 +759,7 @@ class ProfileWizard(QWidget):
             *(switch.isChecked() for switch in switches),
             frozenset(self._selected_products),
             frozenset(self._excluded_products),
+            self.product_groups.state(),
         )
 
     @property
@@ -891,6 +901,7 @@ class ProfileWizard(QWidget):
                 )
             )
             self._mode_changed()
+        self.product_groups.load(self._existing)
         if self.fixed_mapping:
             self.goods_widget.hide()
         else:
@@ -1204,7 +1215,12 @@ class ProfileWizard(QWidget):
         self.back.hide()
 
     def _catalog_changed(self) -> None:
-        fields = self._schema.catalogs.get(selected(self.catalog), {})
+        entity = selected(self.catalog)
+        fields = self._schema.catalogs.get(entity, {})
+        if entity != self._group_catalog:
+            self.product_groups.load({})
+            self._group_catalog = entity
+        self.product_groups.set_hierarchy_available(has_product_hierarchy(fields))
         for role, combo in self.goods.items():
             types = (
                 BOOLEAN
@@ -1361,6 +1377,13 @@ class ProfileWizard(QWidget):
         if self._selectable_assortment():
             self.products_requested.emit()
 
+    def _groups_changed(self) -> None:
+        self._products.clear()
+        self._products_loaded = False
+        if self._selectable_assortment():
+            self._render_products()
+        self.invalidate()
+
     def show_products(self, products: list[tuple[str, str]]) -> None:
         unique: dict[str, str] = {}
         for key, name in products:
@@ -1485,7 +1508,7 @@ class ProfileWizard(QWidget):
         else:
             self._update_product_count()
 
-    def product_query(self) -> tuple[str, str, str]:
+    def product_catalog(self) -> tuple[str, str]:
         if self.fixed_mapping:
             problem = self._fixed_problem()
             if problem:
@@ -1499,6 +1522,10 @@ class ProfileWizard(QWidget):
             name = selected(self.goods["name"])
             if not name:
                 raise ValueError("Выберите поле с названием товара.")
+        return entity, name
+
+    def product_query(self) -> tuple[str, str, str]:
+        entity, name = self.product_catalog()
         product_filter = weight_filter(
             self._schema.catalogs.get(entity, {}),
             selected(self.goods["weight"]),
@@ -1586,8 +1613,11 @@ class ProfileWizard(QWidget):
             if kind_title:
                 candidate["price_kind_title"] = kind_title
         self.price_policies.save_to(candidate)
-        candidate.pop("selected_products", None)
-        candidate.pop("excluded_products", None)
+        group_ids, include_subgroups = self.product_groups.selection()
+        if group_ids:
+            candidate["product_groups"] = list(group_ids)
+            if include_subgroups:
+                candidate["include_subgroups"] = True
         if self._specific():
             if require_selection and not self._selected_products:
                 raise ValueError(
@@ -1713,6 +1743,10 @@ class ProfileWizard(QWidget):
                 "не заменяется нулём."
             )
         lines = [codes, f"Цена за кг: {price}"]
+        groups = profile.get("product_groups")
+        if isinstance(groups, list) and groups:
+            subgroups = " с вложенными" if profile.get("include_subgroups") else ""
+            lines.append(f"Групп в отборе{subgroups}: {len(groups)}.")
         selected_products = profile.get("selected_products")
         if isinstance(selected_products, list) and selected_products:
             lines.append(f"Выгружаются только отмеченные: {len(selected_products)}.")

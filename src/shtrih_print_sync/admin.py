@@ -70,6 +70,7 @@ from .jobs import (
     SecretReader,
     describe_error,
     format_write_plan,
+    list_product_groups,
     list_products,
     open_source,
     operation_lock,
@@ -552,6 +553,7 @@ class SettingsPage(QWidget):
         self._wizard = ProfileWizard()
         self._wizard.preview_requested.connect(self._review_wizard)
         self._wizard.products_requested.connect(self._read_product_choices)
+        self._wizard.groups_requested.connect(self._read_product_groups)
         self._wizard.source_change_requested.connect(self._change_wizard_source)
         self._wizard.open_source_requested.connect(self._open_wizard_source)
         self._wizard.profile_confirmed.connect(self._confirm_wizard)
@@ -4163,8 +4165,10 @@ class SettingsPage(QWidget):
     def _read_product_choices(self) -> None:
         self._set_error(self._operation_error, "")
         source_id = self._wizard_source
+        mapping_id = self._wizard_mapping
         try:
             entity, name, odata_filter = self._wizard.product_query()
+            group_ids, include_subgroups = self._wizard.product_groups.selection()
             if source_id is None or source_id not in self._sources:
                 raise ValueError("Выберите источник 1С для ассортимента.")
             source = load_source(self._sources[source_id])
@@ -4175,7 +4179,17 @@ class SettingsPage(QWidget):
         get_secret = self._snapshot_secrets()
 
         def loaded(rows: list[tuple[str, str]]) -> None:
-            if self._wizard_source != source_id:
+            if (self._wizard_source, self._wizard_mapping) != (source_id, mapping_id):
+                return
+            try:
+                if self._wizard.product_query() != (entity, name, odata_filter):
+                    return
+                if self._wizard.product_groups.selection() != (
+                    group_ids,
+                    include_subgroups,
+                ):
+                    return
+            except ValueError:
                 return
             self._wizard.show_products(rows)
             self._status.setText(
@@ -4186,8 +4200,49 @@ class SettingsPage(QWidget):
             f"Чтение списка товаров из «{source_title}»…",
             lambda trace: asyncio.run(
                 list_products(
-                    source, entity, name, odata_filter, get_secret, trace=trace
+                    source,
+                    entity,
+                    name,
+                    odata_filter,
+                    get_secret,
+                    group_ids=group_ids,
+                    include_subgroups=include_subgroups,
+                    trace=trace,
                 )
+            ),
+            loaded,
+        )
+
+    def _read_product_groups(self) -> None:
+        self._set_error(self._operation_error, "")
+        source_id = self._wizard_source
+        mapping_id = self._wizard_mapping
+        try:
+            entity, name = self._wizard.product_catalog()
+            if source_id is None or source_id not in self._sources:
+                raise ValueError("Выберите источник 1С для ассортимента.")
+            source = load_source(self._sources[source_id])
+        except ValueError as error:
+            self._set_error(self._operation_error, str(error))
+            return
+        source_title = self._source_title(source_id)
+        get_secret = self._snapshot_secrets()
+
+        def loaded(rows: list[tuple[str, str]]) -> None:
+            if (self._wizard_source, self._wizard_mapping) != (source_id, mapping_id):
+                return
+            try:
+                if self._wizard.product_catalog() != (entity, name):
+                    return
+            except ValueError:
+                return
+            self._wizard.product_groups.show_groups(rows)
+            self._status.setText(f"«{source_title}»: загружено групп — {len(rows)}.")
+
+        self._start_read(
+            f"Чтение групп номенклатуры из «{source_title}»…",
+            lambda trace: asyncio.run(
+                list_product_groups(source, entity, name, get_secret, trace=trace)
             ),
             loaded,
         )
@@ -4234,6 +4289,17 @@ class SettingsPage(QWidget):
         self, draft: DraftProfile, catalog: CatalogResult, source_id: str
     ) -> None:
         if self._wizard_source != source_id:
+            return
+        try:
+            current = self._wizard.proposal()
+        except ValueError:
+            current = None
+        if current != draft:
+            self._set_error(
+                self._operation_error,
+                "Настройки ассортимента изменились во время проверки. "
+                "Проверьте ассортимент заново.",
+            )
             return
         self._wizard.show_review(draft, catalog)
         self._status.clear()

@@ -669,6 +669,8 @@ def test_profile_wizard_fixed_mapping_preserves_mapping_and_business_edits(
     product = "00000000-0000-0000-0000-000000000002"
     catalog_fields: Fields = {
         "Ref_Key": "Edm.Guid",
+        "Parent_Key": "Edm.Guid",
+        "IsFolder": "Edm.Boolean",
         "Description": "Edm.String",
         "IsWeighted": "Edm.Boolean",
         "PLU": "Edm.Int32",
@@ -772,6 +774,20 @@ def test_profile_wizard_fixed_mapping_preserves_mapping_and_business_edits(
         assert isinstance(priced_prices, dict)
         assert priced_prices["filter"] == kind_filter
         assert priced["price_kind_title"] == "Розничная"
+
+        group = "00000000-0000-0000-0000-000000000003"
+        groups = wizard.product_groups
+        assert groups.isVisible()
+        groups.limit.setChecked(True)
+        groups.show_groups([(group, "Фрукты / Яблоки")])
+        groups.groups.item(0).setCheckState(Qt.CheckState.Checked)
+        groups.include_subgroups.setChecked(True)
+        _, grouped = wizard.proposal()
+        assert grouped["product_groups"] == [group]
+        assert grouped["include_subgroups"] is True
+        assert grouped["selected_products"] == [product]
+        groups.limit.setChecked(False)
+        assert "product_groups" not in wizard.proposal()[1]
 
         broken = dict(existing, entity="Catalog_Отсутствует")
         wizard.begin(

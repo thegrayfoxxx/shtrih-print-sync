@@ -434,7 +434,7 @@ async def read_product_groups(
     groups: dict[str, ProductGroup] = {}
     for row in rows:
         key = str(UUID(product_key(row["Ref_Key"])))
-        parent = str(UUID(product_key(row["Parent_Key"])))
+        parent = _parent_key(row)
         title = row[name]
         if (
             row["IsFolder"] is not True
@@ -493,12 +493,18 @@ def product_group_paths(groups: Sequence[ProductGroup]) -> dict[str, str]:
 
 
 def products_in_groups(rows: list[Row], allowed_groups: set[str]) -> list[Row]:
-    return [
-        row
-        for row in rows
-        if row["IsFolder"] is False
-        and str(UUID(product_key(row["Parent_Key"]))) in allowed_groups
-    ]
+    products: list[Row] = []
+    for row in rows:
+        if row["IsFolder"] is not False:
+            raise ValueError("1С вернула группу вместо товара.")
+        if _parent_key(row) in allowed_groups:
+            products.append(row)
+    return products
+
+
+def _parent_key(row: Row) -> str:
+    value = row["Parent_Key"]
+    return EMPTY_GUID if value is None else str(UUID(product_key(value)))
 
 
 async def read_catalog(

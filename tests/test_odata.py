@@ -425,7 +425,7 @@ def test_group_selection_reads_nested_products_from_odata():
             "Description": name,
         }
         for key, owner, name in (
-            (parent, odata.EMPTY_GUID, "Фрукты"),
+            (parent, None, "Фрукты"),
             (child, parent, "Яблоки"),
             (other, odata.EMPTY_GUID, "Овощи"),
         )
@@ -505,6 +505,15 @@ def test_group_selection_reads_nested_products_from_odata():
         finally:
             server.shutdown()
             worker.join()
+
+
+def test_group_directory_rejects_parent_cycles() -> None:
+    groups = [
+        odata.ProductGroup("parent", "Верхняя", "child"),
+        odata.ProductGroup("child", "Вложенная", "parent"),
+    ]
+    with pytest.raises(ValueError, match="циклическую иерархию"):
+        odata.resolve_groups(groups, ("parent",), True)
 
 
 def read_latest_price(
