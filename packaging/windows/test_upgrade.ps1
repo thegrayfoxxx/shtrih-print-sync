@@ -31,9 +31,12 @@ $settings = Join-Path $data 'update-settings.json'
 Set-Content -LiteralPath $settings -Value '{"background":false}' -Encoding ascii
 $settingsHash = (Get-FileHash -LiteralPath $settings).Hash
 
-# Synthetic 0.4.1-era local settings: one source, no credentials or secrets in the file.
-$legacySettings = Join-Path $data 'settings.json'
-$legacySettingsJson = @'
+# Synthetic local settings: no real credentials or secrets are written to disk.
+$fixtureSettings = Join-Path $data 'settings.json'
+switch ($BaselineVersion) {
+    '0.4.1' {
+        # 0.4.1-era local settings: one legacy source, no credentials in the file.
+        $fixtureSettingsJson = @'
 {
   "source": {
     "url": "https://example.invalid/erp",
@@ -68,13 +71,137 @@ $legacySettingsJson = @'
   "scale_groups": {}
 }
 '@
+        $fixtureSecrets = [ordered]@{
+            upgrade_test_source_user = 'synthetic-upgrade-user'
+            upgrade_test_source_password = 'synthetic-upgrade-password'
+            upgrade_test_scale_password = '2468'
+        }
+    }
+    '0.5.0' {
+        # Canonical 0.5.0 local settings: multiple sources and mappings with
+        # explicit runtime associations, plus two scales and a scale group.
+        $fixtureSettingsJson = @'
+{
+  "sources": {
+    "north": {
+      "title": "Synthetic North",
+      "url": "https://example.invalid/north",
+      "username_env": "upgrade_test_north_user",
+      "password_env": "upgrade_test_north_password",
+      "timezone": "Europe/Moscow"
+    },
+    "south": {
+      "title": "Synthetic South",
+      "url": "https://example.invalid/south",
+      "username_env": "upgrade_test_south_user",
+      "password_env": "upgrade_test_south_password",
+      "timezone": "Asia/Yekaterinburg"
+    }
+  },
+  "mappings": {
+    "north_catalog": {
+      "source": "north",
+      "title": "North catalog map",
+      "entity": "Catalog_NorthSynthetic",
+      "plu": "PLU",
+      "code": "Code",
+      "name": "Description",
+      "price": "Price"
+    },
+    "south_priced": {
+      "source": "south",
+      "title": "South priced map",
+      "entity": "Catalog_SouthSynthetic",
+      "plu": "PLU",
+      "code": "Code",
+      "name": "Description",
+      "product_key": "Ref_Key",
+      "prices": {
+        "entity": "InformationRegister_PricesSynthetic",
+        "product_key": "Nomenclature_Key",
+        "value": "Price",
+        "period": "Period"
+      }
+    }
+  },
+  "profiles": {
+    "north_shop": {
+      "source": "north",
+      "mapping": "north_catalog",
+      "filter": "IsWeighted eq true",
+      "title": "North assortment",
+      "missing_price": "zero",
+      "price_kind_title": "North retail price"
+    },
+    "south_shop": {
+      "source": "south",
+      "mapping": "south_priced",
+      "filter": "IsFolder eq false",
+      "title": "South assortment",
+      "missing_price": "skip",
+      "prices": {
+        "filter": "PriceType eq 'Retail'",
+        "wrong_unit_price": "skip"
+      }
+    }
+  },
+  "scales": {
+    "north_scale": {
+      "name": "North scale",
+      "host": "127.0.0.1",
+      "port": 1111,
+      "local_port": 0,
+      "timeout": 1.0,
+      "transport": "udp",
+      "password_env": "upgrade_test_north_scale_password",
+      "profile": "north_shop",
+      "enabled": true
+    },
+    "south_scale": {
+      "name": "South scale",
+      "host": "127.0.0.2",
+      "port": 1112,
+      "local_port": 0,
+      "timeout": 1.0,
+      "transport": "udp",
+      "password_env": "upgrade_test_south_scale_password",
+      "profile": "south_shop",
+      "enabled": true
+    }
+  },
+  "scale_groups": {
+    "synthetic_floor": {
+      "name": "Synthetic floor",
+      "members": [
+        "north_scale",
+        "south_scale"
+      ]
+    }
+  }
+}
+'@
+        $fixtureSecrets = [ordered]@{
+            upgrade_test_north_user = 'synthetic-north-user'
+            upgrade_test_north_password = 'synthetic-north-password'
+            upgrade_test_south_user = 'synthetic-south-user'
+            upgrade_test_south_password = 'synthetic-south-password'
+            upgrade_test_north_scale_password = '1357'
+            upgrade_test_south_scale_password = '2468'
+        }
+    }
+    default {
+        throw "No synthetic settings fixture is defined for baseline version '$BaselineVersion'."
+    }
+}
 [System.IO.File]::WriteAllText(
-    $legacySettings,
-    $legacySettingsJson,
+    $fixtureSettings,
+    $fixtureSettingsJson,
     [System.Text.UTF8Encoding]::new($false)
 )
-$legacySettingsHash = (Get-FileHash -LiteralPath $legacySettings).Hash
+$fixtureSettingsHash = (Get-FileHash -LiteralPath $fixtureSettings).Hash
 $env:SHTRIH_TEST_DATA = $data
+$env:SHTRIH_TEST_FIXTURE = $BaselineVersion
+$env:SHTRIH_TEST_SECRETS = $fixtureSecrets | ConvertTo-Json -Compress
 $env:SHTRIH_TEST_JOURNAL = Join-Path $data 'history.sqlite3'
 $exe = Join-Path $install 'ShtrihPrintSync.exe'
 $installArgs = @("/DIR=`"$install`"", '/CURRENTUSER', '/SUPPRESSMSGBOXES', '/NORESTART')
@@ -121,14 +248,13 @@ function Get-TestAppProcess {
 }
 
 try {
+    $credentialsSeeded = $true
     @'
+import json
+import os
 from keyring.backends.Windows import WinVaultKeyring
 
-values = {
-    "upgrade_test_source_user": "synthetic-upgrade-user",
-    "upgrade_test_source_password": "synthetic-upgrade-password",
-    "upgrade_test_scale_password": "2468",
-}
+values = json.loads(os.environ["SHTRIH_TEST_SECRETS"])
 vault = WinVaultKeyring()
 for ref, value in values.items():
     vault.set_password(f"shtrih-print-sync:{ref}", "local", value)
@@ -138,8 +264,6 @@ for ref, value in values.items():
     if ($LASTEXITCODE -ne 0) {
         throw 'Could not save synthetic credential references in Windows Credential Manager.'
     }
-    $credentialsSeeded = $true
-
     $baselineSetup = Start-Setup $Baseline ($installArgs + '/VERYSILENT') 'baseline'
     Wait-Setup $baselineSetup $true
     Assert-Installation $BaselineVersion
@@ -152,8 +276,8 @@ for ref, value in values.items():
     if ((Get-FileHash -LiteralPath $exe).Hash -ne $baselineHash) {
         throw 'A rejected handoff modified the installed executable.'
     }
-    if ((Get-FileHash -LiteralPath $legacySettings).Hash -ne $legacySettingsHash) {
-        throw 'A rejected handoff modified the legacy settings fixture.'
+    if ((Get-FileHash -LiteralPath $fixtureSettings).Hash -ne $fixtureSettingsHash) {
+        throw 'A rejected handoff modified the settings fixture.'
     }
 
     $app = Start-Process -FilePath $exe -PassThru
@@ -178,8 +302,8 @@ with closing(sqlite3.connect(os.environ["SHTRIH_TEST_JOURNAL"])) as database, da
     )
 '@ | uv run --locked python -
     if ($LASTEXITCODE -ne 0) { throw 'Could not write the baseline journal record.' }
-    if ((Get-FileHash -LiteralPath $legacySettings).Hash -ne $legacySettingsHash) {
-        throw 'Launching the baseline modified the legacy settings fixture.'
+    if ((Get-FileHash -LiteralPath $fixtureSettings).Hash -ne $fixtureSettingsHash) {
+        throw 'Launching the baseline modified the settings fixture.'
     }
 
     $upgrade = Start-Setup $Candidate (
@@ -202,52 +326,122 @@ with closing(sqlite3.connect(os.environ["SHTRIH_TEST_JOURNAL"])) as database, da
     if ((Get-FileHash -LiteralPath $exe).Hash -eq $baselineHash) {
         throw 'The installed executable did not change.'
     }
-    Wait-Until 'candidate restart' {
-        Get-TestAppProcess | Where-Object { $_.ProcessId -ne $app.Id } | Select-Object -First 1
-    } | Out-Null
+    $restarted = Wait-Until 'candidate PyInstaller child process' {
+        $processes = @(Get-TestAppProcess | Where-Object { $_.ProcessId -ne $app.Id })
+        $processes | Where-Object { $_.ParentProcessId -in $processes.ProcessId } |
+            Select-Object -First 1
+    }
 
     if ((Get-FileHash -LiteralPath $settings).Hash -ne $settingsHash) {
         throw 'The upgrade modified the saved update settings.'
     }
-    if ((Get-FileHash -LiteralPath $legacySettings).Hash -ne $legacySettingsHash) {
-        throw 'The upgrade modified the legacy settings fixture.'
+    if ((Get-FileHash -LiteralPath $fixtureSettings).Hash -ne $fixtureSettingsHash) {
+        throw 'The upgrade modified the settings fixture.'
     }
     @'
+import json
 import os
 from pathlib import Path
-from shtrih_print_sync.config import parse_settings
+from shtrih_print_sync.config import MissingPrice, parse_settings
 from shtrih_print_sync.local import LocalSettings
 
 storage = LocalSettings(Path(os.environ["SHTRIH_TEST_DATA"]))
 raw = storage.read()
-assert raw["source"]["username_env"] == "upgrade_test_source_user"
-assert raw["source"]["password_env"] == "upgrade_test_source_password"
-assert raw["scales"]["synthetic_scale"]["password_env"] == "upgrade_test_scale_password"
-
-settings = parse_settings(raw)
-sources = getattr(settings, "sources", None)
-if not isinstance(sources, dict):
-    sources = {"default": settings.source}
-assert len(sources) == 1
-source = next(iter(sources.values()))
-assert (source.server, source.publication) == ("https://example.invalid", "erp")
-assert source.username_env == "upgrade_test_source_user"
-assert source.password_env == "upgrade_test_source_password"
-assert source.timezone == "Europe/Moscow"
-assert settings.profiles["synthetic"].entity == "Catalog_Synthetic"
-assert settings.scales["synthetic_scale"].password_env == "upgrade_test_scale_password"
-assert settings.scales["synthetic_scale"].host == "127.0.0.1"
-
-expected = {
-    "upgrade_test_source_user": "synthetic-upgrade-user",
-    "upgrade_test_source_password": "synthetic-upgrade-password",
-    "upgrade_test_scale_password": "2468",
-}
-for ref, value in expected.items():
+fixture = os.environ["SHTRIH_TEST_FIXTURE"]
+expected_secrets = json.loads(os.environ["SHTRIH_TEST_SECRETS"])
+for ref, value in expected_secrets.items():
     assert storage.get_secret(ref) == value
+
+if fixture == "0.4.1":
+    assert raw["source"]["username_env"] == "upgrade_test_source_user"
+    assert raw["source"]["password_env"] == "upgrade_test_source_password"
+    assert raw["scales"]["synthetic_scale"]["password_env"] == "upgrade_test_scale_password"
+
+    settings = parse_settings(raw)
+    assert set(settings.sources) == {"default"}
+    source = settings.sources["default"]
+    assert (source.server, source.publication) == ("https://example.invalid", "erp")
+    assert source.username_env == "upgrade_test_source_user"
+    assert source.password_env == "upgrade_test_source_password"
+    assert source.timezone == "Europe/Moscow"
+    assert settings.profiles["synthetic"].entity == "Catalog_Synthetic"
+    assert settings.scales["synthetic_scale"].password_env == "upgrade_test_scale_password"
+    assert settings.scales["synthetic_scale"].host == "127.0.0.1"
+
+elif fixture == "0.5.0":
+    settings = parse_settings(raw)
+    assert set(settings.sources) == {"north", "south"}
+    north = settings.sources["north"]
+    assert (north.server, north.publication) == ("https://example.invalid", "north")
+    assert north.title == "Synthetic North"
+    assert north.username_env == "upgrade_test_north_user"
+    assert north.password_env == "upgrade_test_north_password"
+    assert north.timezone == "Europe/Moscow"
+    south = settings.sources["south"]
+    assert (south.server, south.publication) == ("https://example.invalid", "south")
+    assert south.title == "Synthetic South"
+    assert south.username_env == "upgrade_test_south_user"
+    assert south.password_env == "upgrade_test_south_password"
+    assert south.timezone == "Asia/Yekaterinburg"
+
+    north_profile = settings.profiles["north_shop"]
+    assert north_profile.source_id == "north"
+    assert north_profile.mapping_id == "north_catalog"
+    assert north_profile.entity == "Catalog_NorthSynthetic"
+    assert north_profile.filter == "IsWeighted eq true"
+    assert north_profile.title == "North assortment"
+    assert north_profile.price == "Price"
+    assert north_profile.price_kind_title == "North retail price"
+    assert north_profile.missing_price == MissingPrice.ZERO
+
+    south_profile = settings.profiles["south_shop"]
+    assert south_profile.source_id == "south"
+    assert south_profile.mapping_id == "south_priced"
+    assert south_profile.entity == "Catalog_SouthSynthetic"
+    assert south_profile.filter == "IsFolder eq false"
+    assert south_profile.title == "South assortment"
+    assert south_profile.product_key == "Ref_Key"
+    assert south_profile.price is None
+    assert south_profile.missing_price == MissingPrice.SKIP
+    assert south_profile.prices is not None
+    assert (
+        south_profile.prices.entity,
+        south_profile.prices.product_key,
+        south_profile.prices.value,
+        south_profile.prices.period,
+        south_profile.prices.filter,
+        south_profile.prices.skip_wrong_unit,
+    ) == (
+        "InformationRegister_PricesSynthetic",
+        "Nomenclature_Key",
+        "Price",
+        "Period",
+        "PriceType eq 'Retail'",
+        True,
+    )
+
+    north_scale = settings.scales["north_scale"]
+    assert (
+        north_scale.profile,
+        north_scale.host,
+        north_scale.port,
+    ) == ("north_shop", "127.0.0.1", 1111)
+    assert north_scale.password_env == "upgrade_test_north_scale_password"
+    south_scale = settings.scales["south_scale"]
+    assert (
+        south_scale.profile,
+        south_scale.host,
+        south_scale.port,
+    ) == ("south_shop", "127.0.0.2", 1112)
+    assert south_scale.password_env == "upgrade_test_south_scale_password"
+    group = settings.scale_groups["synthetic_floor"]
+    assert group.name == "Synthetic floor"
+    assert group.members == ("north_scale", "south_scale")
+else:
+    raise AssertionError(f"Unexpected settings fixture: {fixture}")
 '@ | uv run --locked python -
     if ($LASTEXITCODE -ne 0) {
-        throw 'The candidate could not resolve the preserved legacy settings and credential references.'
+        throw 'The candidate could not resolve the preserved settings, associations, and credential references.'
     }
     @'
 import os
@@ -261,6 +455,9 @@ with closing(sqlite3.connect(Path(os.environ["SHTRIH_TEST_JOURNAL"]).as_uri() + 
     ).fetchone() == ("test", "test", "sync", 1, "upgrade-sentinel")
 '@ | uv run --locked python -
     if ($LASTEXITCODE -ne 0) { throw 'The upgrade did not preserve the journal record.' }
+    if (-not (Get-Process -Id $restarted.ProcessId -ErrorAction SilentlyContinue)) {
+        throw 'The restarted candidate application exited during the settings checks.'
+    }
     Write-Host "Installed upgrade $BaselineVersion -> $ExpectedVersion passed."
 }
 finally {
@@ -273,14 +470,12 @@ finally {
     if ($credentialsSeeded) {
         try {
             @'
+import json
+import os
 from keyring.backends.Windows import WinVaultKeyring
 
 vault = WinVaultKeyring()
-for ref in (
-    "upgrade_test_source_user",
-    "upgrade_test_source_password",
-    "upgrade_test_scale_password",
-):
+for ref in json.loads(os.environ["SHTRIH_TEST_SECRETS"]):
     try:
         vault.delete_password(f"shtrih-print-sync:{ref}", "local")
     except Exception:

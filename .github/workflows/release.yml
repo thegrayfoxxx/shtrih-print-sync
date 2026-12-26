@@ -1,7 +1,8 @@
 name: Release
 
-# A manual run builds and checks the candidate without signing or publishing.
-# A stable tag matching pyproject.toml also signs and publishes the artifacts.
+# A manual run builds the candidate and checks upgrades from published 0.4.1
+# and 0.5.0 without signing or publishing. A stable tag matching pyproject.toml
+# also signs and publishes the artifacts after those checks pass.
 on:
   workflow_dispatch:
   push:
@@ -153,41 +154,6 @@ jobs:
           }
           Write-Host "Installer ready: $($setup.FullName) ($($setup.Length) bytes, version $productVersion)."
 
-      - name: Test upgrade from installed 0.4.1
-        shell: pwsh
-        timeout-minutes: 10
-        env:
-          APP_VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $download = @'
-          import asyncio
-          import os
-          from pathlib import Path
-          from shtrih_print_sync.update_package import download_update
-          from shtrih_print_sync.updates import Update
-
-          release = Update("0.4.1", "https://github.com/thegrayfoxxx/shtrih-print-sync/releases/tag/v0.4.1")
-          directory = Path(os.environ["RUNNER_TEMP"]) / "shtrih-baseline-0.4.1"
-          print(asyncio.run(download_update(release, directory)))
-          '@
-          $baseline = $download | uv run --locked python -
-          if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $baseline -PathType Leaf)) {
-            throw 'Could not download and verify the baseline installer.'
-          }
-          & 'packaging\windows\test_upgrade.ps1' `
-            -Candidate 'dist\installer\ShtrihPrintSync-Setup.exe' `
-            -ExpectedVersion $env:APP_VERSION -Baseline $baseline `
-            -BaselineVersion '0.4.1'
-
-      - name: Upload Windows upgrade logs on failure
-        if: ${{ failure() }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: windows-upgrade-logs
-          path: ${{ runner.temp }}/shtrih-upgrade-logs/
-          if-no-files-found: ignore
-
       - name: Stage release assets and checksums
         shell: pwsh
         run: |
@@ -219,10 +185,80 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  upgrade:
+    name: Windows upgrade from ${{ matrix.baseline }}
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        baseline: ["0.4.1", "0.5.0"]
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the candidate
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Download the built candidate installer
+        uses: actions/download-artifact@v7
+        with:
+          name: windows-release
+          path: dist/release
+
+      - name: Test upgrade from installed baseline
+        shell: pwsh
+        timeout-minutes: 10
+        env:
+          APP_VERSION: ${{ needs.build.outputs.version }}
+          BASELINE_VERSION: ${{ matrix.baseline }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $download = @'
+          import asyncio
+          import os
+          from pathlib import Path
+          from shtrih_print_sync.update_package import download_update
+          from shtrih_print_sync.updates import Update
+
+          version = os.environ["BASELINE_VERSION"]
+          release = Update(
+              version,
+              f"https://github.com/thegrayfoxxx/shtrih-print-sync/releases/tag/v{version}",
+          )
+          directory = Path(os.environ["RUNNER_TEMP"]) / f"shtrih-baseline-{version}"
+          print(asyncio.run(download_update(release, directory)))
+          '@
+          $baseline = $download | uv run --locked python -
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $baseline -PathType Leaf)) {
+            throw "Could not download and verify the baseline $env:BASELINE_VERSION installer."
+          }
+          & 'packaging\windows\test_upgrade.ps1' `
+            -Candidate 'dist\release\ShtrihPrintSync-Setup.exe' `
+            -ExpectedVersion $env:APP_VERSION -Baseline $baseline `
+            -BaselineVersion $env:BASELINE_VERSION
+
+      - name: Upload Windows upgrade logs on failure
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-upgrade-logs-${{ matrix.baseline }}
+          path: ${{ runner.temp }}/shtrih-upgrade-logs/
+          if-no-files-found: ignore
+
   sign:
     name: Sign self-update manifest
     if: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
-    needs: build
+    needs: [build, upgrade]
     runs-on: ubuntu-latest
     permissions:
       contents: read
