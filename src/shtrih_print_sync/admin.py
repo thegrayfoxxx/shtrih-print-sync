@@ -571,11 +571,14 @@ class SettingsPage(QWidget):
         self._profile_edit_button = icon_button("Изменить ассортимент…", "edit")
         self._profile_edit_button.clicked.connect(self._edit_profile)
         side.addWidget(self._profile_edit_button)
-        self._profile_source_change = icon_button("Сменить источник…", "source")
+        self._profile_source_change = icon_button(
+            "Сменить источник или сопоставление…", "source"
+        )
         self._profile_source_change.setObjectName("profileSourceChangeButton")
         self._profile_source_change.setToolTip(
-            "Перепривязать ассортимент к другому источнику 1С. Выбор товаров и "
-            "отбор цен будут сброшены, результат потребуется проверить заново."
+            "Перепривязать ассортимент к другому источнику или сопоставлению "
+            "полей. При смене источника выбор товаров, исключения, группы и "
+            "отборы цен сбрасываются. После смены проверьте ассортимент заново."
         )
         self._profile_source_change.clicked.connect(self._change_profile_source)
         side.addWidget(self._profile_source_change)
@@ -634,7 +637,8 @@ class SettingsPage(QWidget):
         form.addRow(self._profile_mapping_label, self._profile_mapping)
         self._profile_source_hint = QLabel(
             "Источник сохранённого ассортимента меняется отдельной командой "
-            "«Сменить источник…», чтобы не переносить товары и цены вслепую."
+            "«Сменить источник или сопоставление…», чтобы не переносить "
+            "товары и цены вслепую."
         )
         self._profile_source_hint.setObjectName("subtitle")
         self._profile_source_hint.setWordWrap(True)
@@ -670,6 +674,9 @@ class SettingsPage(QWidget):
             policy.currentIndexChanged.connect(
                 lambda _index: self._mark_form_edited("profile")
             )
+        self._profile_price_policies.allow_zero.toggled.connect(
+            lambda _checked: self._mark_form_edited("profile")
+        )
         form.addRow(self._profile_price_policies)
         form.addRow(
             self._form_buttons(
@@ -3879,19 +3886,49 @@ class SettingsPage(QWidget):
         return chosen if isinstance(chosen, str) else None
 
     @staticmethod
-    def _retarget_existing(existing: Mapping[str, object]) -> dict[str, object]:
-        """Оставить только не зависящие от источника предпочтения."""
-        result = {
-            key: deepcopy(existing[key])
-            for key in ("missing_price", "upload_zero_price", "long_names")
-            if key in existing
-        }
+    def _retarget_existing(
+        existing: Mapping[str, object],
+        old_mapping: object = None,
+        new_mapping: object = None,
+    ) -> dict[str, object]:
+        """Перенести правила и отборы, применимые в новом сопоставлении."""
+        old_fields = old_mapping if isinstance(old_mapping, Mapping) else {}
+        new_fields = new_mapping if isinstance(new_mapping, Mapping) else {}
+        entity = old_fields.get("entity")
+        keep_products = bool(entity) and entity == new_fields.get("entity")
+        old_prices = old_fields.get("prices")
+        new_prices = new_fields.get("prices")
+        keep_price_filter = (
+            isinstance(old_prices, Mapping)
+            and isinstance(new_prices, Mapping)
+            and old_prices.get("entity") == new_prices.get("entity")
+        )
+        fields = [
+            "missing_price",
+            "upload_zero_price",
+            "allow_zero_price",
+            "long_names",
+        ]
+        if keep_products:
+            fields.extend(
+                (
+                    "filter",
+                    "selected_products",
+                    "excluded_products",
+                    "product_groups",
+                    "include_subgroups",
+                )
+            )
+        if keep_price_filter:
+            fields.append("price_kind_title")
+        result = {key: deepcopy(existing[key]) for key in fields if key in existing}
         prices = existing.get("prices")
         if isinstance(prices, Mapping):
+            price_fields = ["missing_kg_price", "wrong_unit_price"]
+            if keep_price_filter:
+                price_fields.append("filter")
             retained = {
-                key: deepcopy(prices[key])
-                for key in ("missing_kg_price", "wrong_unit_price")
-                if key in prices
+                key: deepcopy(prices[key]) for key in price_fields if key in prices
             }
             if retained:
                 result["prices"] = retained
@@ -4002,7 +4039,14 @@ class SettingsPage(QWidget):
                     {"source": source_id, "mapping": mapping_id}, self._mappings
                 )
                 if retarget and existing is not None:
-                    preferences = self._retarget_existing(existing)
+                    old_mapping = (
+                        self._mappings.get(self._profile_mapping_key(key) or "")
+                        if key is not None and existing.get("source") == source_id
+                        else None
+                    )
+                    preferences = self._retarget_existing(
+                        existing, old_mapping, self._mappings[mapping_id]
+                    )
                     old_prices = preferences.pop("prices", None)
                     flat.update(preferences)
                     if isinstance(old_prices, Mapping):

@@ -96,6 +96,15 @@ def run(args: argparse.Namespace) -> int:
             print(f"Пропущено товаров: {len(catalog.skipped)}", file=sys.stderr)
             for item in catalog.skipped:
                 print(item, file=sys.stderr)
+        if catalog.excluded:
+            print(f"Исключено вручную: {len(catalog.excluded)}", file=sys.stderr)
+            for name in catalog.excluded:
+                print(name, file=sys.stderr)
+        if catalog.inactive_exclusions:
+            print(
+                f"Исключений вне текущего отбора: {catalog.inactive_exclusions}",
+                file=sys.stderr,
+            )
         return 0
 
     if args.command == "plan":

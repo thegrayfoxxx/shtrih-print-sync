@@ -45,10 +45,37 @@ from .profile_discovery import (
 
 type DraftProfile = tuple[str, dict[str, object]]
 
+
+def _product_key(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        return str(UUID(text))
+    except ValueError:
+        return text
+
+
+def _product_keys(value: object) -> set[str]:
+    if not isinstance(value, (list, tuple)):
+        return set()
+    keys = {_product_key(item) for item in value}
+    return {key for key in keys if key is not None}
+
+
 ZERO_PRICE_HELP = (
-    "Режим разрешает и явную нулевую цену. Ноль может заменить прежнюю цену ПЛУ; "
+    "Прежний режим: разрешает явную нулевую цену и подставляет 0,00 ₽/кг, "
+    "если цена отсутствует. Ноль может заменить прежнюю цену ПЛУ; "
     "при нулевой стоимости обычная этикетка не печатается."
 )
+ALLOW_ZERO_PRICE_HELP = (
+    "Разрешает только явную нулевую цену из 1С. Если цена отсутствует, "
+    "действует выбранное правило выше; при нулевой стоимости обычная этикетка "
+    "не печатается."
+)
+LEGACY_ZERO_LABEL = "Записать 0,00 ₽/кг (прежний режим)"
 
 _OWN_PROFILE_FIELDS = frozenset(
     {
@@ -66,6 +93,7 @@ _OWN_PROFILE_FIELDS = frozenset(
         "exchange_rule",
         "long_names",
         "selected_products",
+        "excluded_products",
         "price_kind_title",
         "mapping_title",
     }
@@ -89,14 +117,17 @@ class PricePolicyFields(QWidget):
 
     def __init__(self) -> None:
         super().__init__()
+        self._legacy_zero = False
         self.form = QFormLayout(self)
         self.form.setContentsMargins(0, 0, 0, 0)
         self.form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         self.missing = QComboBox()
         self.missing.addItem("Остановить выгрузку", MissingPrice.STOP.value)
         self.missing.addItem("Пропустить товар", MissingPrice.SKIP.value)
-        self.missing.addItem("Записать 0,00 ₽/кг", MissingPrice.ZERO.value)
         self.form.addRow("Если цена отсутствует", self.missing)
+        self.allow_zero = QCheckBox("Разрешить нулевую цену из 1С")
+        self.allow_zero.setToolTip(ALLOW_ZERO_PRICE_HELP)
+        self.form.addRow(self.allow_zero)
         self.wrong_unit = QComboBox()
         self.wrong_unit.addItem("Остановить выгрузку", "stop")
         self.wrong_unit.addItem("Пропустить товар", "skip")
@@ -109,15 +140,36 @@ class PricePolicyFields(QWidget):
         self.hint.setObjectName("subtitle")
         self.hint.setWordWrap(True)
         self.form.addRow(self.hint)
-        self.missing.currentIndexChanged.connect(self._update_hint)
+        self.missing.currentIndexChanged.connect(self._missing_changed)
+        self.allow_zero.toggled.connect(self._update_hint)
         self._update_hint()
         self.show_units(False)
 
-    def _update_hint(self) -> None:
-        hint = {
-            MissingPrice.ZERO: ZERO_PRICE_HELP,
-            MissingPrice.SKIP: "При пропуске прежняя запись ПЛУ на весах сохраняется.",
-        }.get(self.missing.currentData(), "")
+    def _legacy_active(self) -> bool:
+        return (
+            self._legacy_zero and self.missing.currentData() == MissingPrice.ZERO.value
+        )
+
+    def _missing_changed(self) -> None:
+        legacy = self._legacy_active()
+        if legacy:
+            with QSignalBlocker(self.allow_zero):
+                self.allow_zero.setChecked(True)
+        self.allow_zero.setEnabled(not legacy)
+        self.allow_zero.setToolTip(ZERO_PRICE_HELP if legacy else ALLOW_ZERO_PRICE_HELP)
+        self._update_hint()
+
+    def _update_hint(self, *_args: object) -> None:
+        parts: list[str] = []
+        missing = self.missing.currentData()
+        if self._legacy_active():
+            parts.append(ZERO_PRICE_HELP)
+        else:
+            if missing == MissingPrice.SKIP:
+                parts.append("При пропуске прежняя запись ПЛУ на весах сохраняется.")
+            if self.allow_zero.isChecked():
+                parts.append(ALLOW_ZERO_PRICE_HELP)
+        hint = " ".join(parts)
         self.hint.setText(hint)
         self.hint.setVisible(bool(hint))
 
@@ -129,16 +181,37 @@ class PricePolicyFields(QWidget):
         missing, skip_wrong_unit = load_price_policies(
             profile, prices if isinstance(prices, dict) else {}
         )
-        self.missing.setCurrentIndex(self.missing.findData(missing.value))
+        legacy = missing is MissingPrice.ZERO
+        allow_zero = profile.get("allow_zero_price") is True
+        zero_index = self.missing.findData(MissingPrice.ZERO.value)
+        with QSignalBlocker(self.missing), QSignalBlocker(self.allow_zero):
+            if legacy:
+                if zero_index < 0:
+                    self.missing.addItem(LEGACY_ZERO_LABEL, MissingPrice.ZERO.value)
+            elif zero_index >= 0:
+                self.missing.removeItem(zero_index)
+            self.missing.setCurrentIndex(self.missing.findData(missing.value))
+            self.allow_zero.setChecked(True if legacy else allow_zero)
+        self._legacy_zero = legacy
         self.wrong_unit.setCurrentIndex(1 if skip_wrong_unit else 0)
+        self._missing_changed()
 
     def save_to(self, profile: dict[str, object]) -> None:
         profile.pop("upload_zero_price", None)
-        missing = self.missing.currentData()
-        if missing == MissingPrice.STOP:
-            profile.pop("missing_price", None)
+        if self._legacy_active():
+            profile["missing_price"] = MissingPrice.ZERO.value
+            if profile.get("allow_zero_price") is not True:
+                profile.pop("allow_zero_price", None)
         else:
-            profile["missing_price"] = missing
+            missing = self.missing.currentData()
+            if missing == MissingPrice.SKIP:
+                profile["missing_price"] = MissingPrice.SKIP.value
+            else:
+                profile.pop("missing_price", None)
+            if self.allow_zero.isChecked():
+                profile["allow_zero_price"] = True
+            else:
+                profile.pop("allow_zero_price", None)
 
         prices = profile.get("prices")
         if isinstance(prices, dict):
@@ -214,6 +287,17 @@ class CatalogPreview(QWidget):
         self.skipped.setFixedHeight(180)
         skipped_layout.addWidget(self.skipped)
         self.tabs.addTab(skipped_page, glyph_icon("error", "#a84e44"), "Пропущено")
+        excluded_page = QWidget()
+        excluded_layout = QVBoxLayout(excluded_page)
+        excluded_layout.setContentsMargins(0, 0, 0, 0)
+        self.excluded_hint = QLabel()
+        self.excluded_hint.setWordWrap(True)
+        excluded_layout.addWidget(self.excluded_hint)
+        self.excluded = QListWidget()
+        self.excluded.setAlternatingRowColors(True)
+        self.excluded.setFixedHeight(180)
+        excluded_layout.addWidget(self.excluded)
+        self.tabs.addTab(excluded_page, glyph_icon("remove", "#a84e44"), "Исключено")
         layout.addWidget(self.tabs)
 
     def show_catalog(self, catalog: CatalogResult) -> None:
@@ -221,6 +305,12 @@ class CatalogPreview(QWidget):
         summary = (
             f"К выгрузке: {len(catalog.products)}. Пропущено: {len(catalog.skipped)}."
         )
+        if catalog.excluded:
+            summary += f" Исключено вручную: {len(catalog.excluded)}."
+        if catalog.inactive_exclusions:
+            summary += (
+                f" Исключений вне текущего отбора: {catalog.inactive_exclusions}."
+            )
         if zero_price_count := catalog.zero_price_count:
             summary += (
                 f" С ценой 0,00 ₽/кг: {zero_price_count}. "
@@ -235,8 +325,25 @@ class CatalogPreview(QWidget):
             if catalog.skipped
             else "Пропущенных товаров нет."
         )
+        self.excluded.clear()
+        self.excluded.addItems(list(catalog.excluded))
+        self.excluded.setVisible(bool(catalog.excluded))
+        excluded_hint = (
+            f"Исключено вручную товаров: {len(catalog.excluded)}. "
+            "Они не отправляются на весы; их прежние данные на весах сохранятся."
+            if catalog.excluded
+            else "Исключённых вручную товаров нет."
+        )
+        if catalog.inactive_exclusions:
+            excluded_hint += (
+                " Исключений вне текущего отбора: "
+                f"{catalog.inactive_exclusions}. Они не входят в текущую выборку "
+                "и не перечисляются."
+            )
+        self.excluded_hint.setText(excluded_hint)
         self.tabs.setTabText(0, f"К выгрузке ({len(catalog.products)})")
         self.tabs.setTabText(1, f"Пропущено ({len(catalog.skipped)})")
+        self.tabs.setTabText(2, f"Исключено ({len(catalog.excluded)})")
         self.tabs.setCurrentIndex(0)
         self.summary.setText(summary)
 
@@ -271,6 +378,7 @@ class ProfileWizard(QWidget):
         self._existing: dict[str, object] = {}
         self._products: list[tuple[str, str]] = []
         self._selected_products: set[str] = set()
+        self._excluded_products: set[str] = set()
         self._products_loaded = False
         self.reviewed: DraftProfile | None = None
         self._initial_inputs: tuple[object, ...] = ()
@@ -383,7 +491,8 @@ class ProfileWizard(QWidget):
         assortment_form = self._form()
         self.assortment_mode = QComboBox()
         self.assortment_mode.addItem("Все подходящие весовые товары", "all")
-        self.assortment_mode.addItem("Только выбранные товары", "specific")
+        self.assortment_mode.addItem("Только отмеченные", "specific")
+        self.assortment_mode.addItem("Все по отбору, кроме выбранных", "exclude")
         assortment_form.addRow("Что выгружать", self.assortment_mode)
         layout.addLayout(assortment_form)
         self.assortment_hint = QLabel()
@@ -394,12 +503,18 @@ class ProfileWizard(QWidget):
         panel.setContentsMargins(0, 0, 0, 0)
         search_row = QHBoxLayout()
         self.product_search = QLineEdit()
-        self.product_search.setPlaceholderText("Поиск по названию товара")
+        self.product_search.setPlaceholderText("Поиск по названию или идентификатору")
         self.load_products = icon_button("Загрузить товары", "export")
         self.load_products.clicked.connect(self._request_products)
         search_row.addWidget(self.product_search, 1)
         search_row.addWidget(self.load_products)
         panel.addLayout(search_row)
+        self.only_marked = QCheckBox("Только отмеченные")
+        self.only_marked.setToolTip(
+            "Показывать в списке только отмеченные товары, включая недоступные "
+            "в текущем списке."
+        )
+        panel.addWidget(self.only_marked)
         self.product_list = QListWidget()
         self.product_list.setAlternatingRowColors(True)
         self.product_list.setFixedHeight(220)
@@ -540,10 +655,12 @@ class ProfileWizard(QWidget):
         self.price_mode.currentIndexChanged.connect(self._mode_changed)
         self.assortment_mode.currentIndexChanged.connect(self._assortment_changed)
         self.product_search.textChanged.connect(self._render_products)
+        self.only_marked.toggled.connect(self._render_products)
         self.use_sku.toggled.connect(self._sku_changed)
         self.exchange_rule.textChanged.connect(self._sku_changed)
         self.latest_price.toggled.connect(self.invalidate)
         self.shorten_names.toggled.connect(self.invalidate)
+        self.price_policies.allow_zero.toggled.connect(self.invalidate)
         for combo in (
             *self.goods.values(),
             *self.external.values(),
@@ -580,8 +697,25 @@ class ProfileWizard(QWidget):
         value = self._existing.get("prices")
         return value if isinstance(value, dict) else {}
 
+    def _assortment_kind(self) -> str:
+        value = self.assortment_mode.currentData()
+        return value if isinstance(value, str) else "all"
+
     def _specific(self) -> bool:
-        return self.assortment_mode.currentData() == "specific"
+        return self._assortment_kind() == "specific"
+
+    def _exclude(self) -> bool:
+        return self._assortment_kind() == "exclude"
+
+    def _selectable_assortment(self) -> bool:
+        return self._specific() or self._exclude()
+
+    def _marked_products(self) -> set[str]:
+        if self._specific():
+            return self._selected_products
+        if self._exclude():
+            return self._excluded_products
+        return set()
 
     def _draft_inputs(self) -> tuple[object, ...]:
         fields = (
@@ -606,6 +740,7 @@ class ProfileWizard(QWidget):
             self.use_sku,
             self.latest_price,
             self.shorten_names,
+            self.price_policies.allow_zero,
         )
         return (
             self.source_id,
@@ -614,6 +749,7 @@ class ProfileWizard(QWidget):
             *(option.currentIndex() for option in options),
             *(switch.isChecked() for switch in switches),
             frozenset(self._selected_products),
+            frozenset(self._excluded_products),
         )
 
     @property
@@ -693,6 +829,7 @@ class ProfileWizard(QWidget):
         self.exchange_rule_label.setVisible(show_legacy)
         self._products = []
         self._selected_products = set()
+        self._excluded_products = set()
         self._products_loaded = False
         self.profile_name.setText(name)
         self.custom_goods.clear()
@@ -701,7 +838,10 @@ class ProfileWizard(QWidget):
         self.shorten_names.setChecked(False)
         self.price_policies.load(self._existing)
         self.advanced_button.setChecked(False)
-        self.product_search.clear()
+        with QSignalBlocker(self.product_search):
+            self.product_search.clear()
+        with QSignalBlocker(self.only_marked):
+            self.only_marked.setChecked(False)
         self.product_list.clear()
         self.product_count.clear()
         self.assortment_mode.setCurrentIndex(0)
@@ -762,7 +902,9 @@ class ProfileWizard(QWidget):
             or (self.price_mode.currentIndex() == 1 and self.price_mapping.isChecked())
         ):
             self.advanced_button.setChecked(True)
-        if self._selected_products:
+        if self._selectable_assortment() and (
+            self._selected_products or self._excluded_products
+        ):
             QTimer.singleShot(0, lambda: self.products_requested.emit())
         self._initial_inputs = self._draft_inputs()
 
@@ -1010,12 +1152,16 @@ class ProfileWizard(QWidget):
             self.price_mode.setCurrentIndex(0)
             self._choose(self.inline_price, existing.get("price"))
         self._mode_changed()
-        selection = existing.get("selected_products")
-        if isinstance(selection, (list, tuple)):
-            self._selected_products = {
-                str(key) for key in selection if isinstance(key, str)
-            }
-        self.assortment_mode.setCurrentIndex(1 if self._selected_products else 0)
+        self._selected_products = _product_keys(existing.get("selected_products"))
+        self._excluded_products = _product_keys(existing.get("excluded_products"))
+        if self._excluded_products:
+            mode = "exclude"
+        elif self._selected_products:
+            mode = "specific"
+        else:
+            mode = "all"
+        index = self.assortment_mode.findData(mode)
+        self.assortment_mode.setCurrentIndex(index if index >= 0 else 0)
         self._assortment_changed()
 
     def _apply_price_filter(self, value: object) -> None:
@@ -1187,25 +1333,38 @@ class ProfileWizard(QWidget):
         self.invalidate()
 
     def _assortment_changed(self) -> None:
-        specific = self._specific()
-        self.assortment_panel.setVisible(specific)
-        self.assortment_hint.setText(
-            "Отметьте товары в списке. Выбор сохраняется при поиске и обновлении."
-            if specific
-            else "В выгрузку войдут все товары, подходящие под отбор профиля."
-        )
-        if specific:
+        selectable = self._selectable_assortment()
+        self.assortment_panel.setVisible(selectable)
+        if self._exclude():
+            hint = (
+                "Отметьте товары, которые нужно исключить. Остальные товары, "
+                "подходящие под отбор профиля, войдут в выгрузку. Исключения не "
+                "считаются пропусками и не удаляют прежние записи на весах. "
+                "Недоступные в текущем списке исключения сохраняются по UUID. "
+                "Отметки этого режима хранятся отдельно от режима «Только "
+                "отмеченные»."
+            )
+        elif self._specific():
+            hint = (
+                "Отметьте товары, которые нужно выгрузить. Поиск и обновление "
+                "списка сохраняют отметки. Отметки этого режима хранятся "
+                "отдельно от режима «Все по отбору, кроме выбранных»."
+            )
+        else:
+            hint = "В выгрузку войдут все товары, подходящие под отбор профиля."
+        self.assortment_hint.setText(hint)
+        if selectable:
             self._render_products()
         self.invalidate()
 
     def _request_products(self) -> None:
-        if self._specific():
+        if self._selectable_assortment():
             self.products_requested.emit()
 
     def show_products(self, products: list[tuple[str, str]]) -> None:
         unique: dict[str, str] = {}
         for key, name in products:
-            text = str(key).strip()
+            text = _product_key(key)
             if text:
                 unique.setdefault(text, str(name).strip())
         self._products = list(unique.items())
@@ -1218,13 +1377,15 @@ class ProfileWizard(QWidget):
 
     def _render_products(self, *_args: object) -> None:
         query = self.product_search.text().strip().casefold()
+        marked = self._marked_products()
+        only_marked = self.only_marked.isChecked()
         shown = [
             (key, name)
             for key, name in self._products
-            if self._matches(key, name, query)
+            if self._matches(key, name, query) and (not only_marked or key in marked)
         ]
         available = {key for key, _ in self._products}
-        missing = sorted(self._selected_products - available)
+        missing = sorted(marked - available)
         with QSignalBlocker(self.product_list):
             self.product_list.clear()
             for key, name in shown:
@@ -1247,7 +1408,7 @@ class ProfileWizard(QWidget):
         )
         item.setCheckState(
             Qt.CheckState.Checked
-            if key in self._selected_products
+            if key in self._marked_products()
             else Qt.CheckState.Unchecked
         )
         item.setToolTip(tooltip or f"{name}\n{key}")
@@ -1255,39 +1416,71 @@ class ProfileWizard(QWidget):
 
     def _update_product_count(self) -> None:
         query = self.product_search.text().strip().casefold()
+        mode = self._assortment_kind()
+        marked = self._marked_products()
         total = len(self._products)
+        available = {key for key, _ in self._products}
+        only_marked = self.only_marked.isChecked()
         shown = sum(
-            1 for key, name in self._products if self._matches(key, name, query)
+            1
+            for key, name in self._products
+            if self._matches(key, name, query) and (not only_marked or key in marked)
         )
-        chosen = len(self._selected_products)
-        missing = len(self._selected_products - {key for key, _ in self._products})
+        missing = len(marked - available)
         parts: list[str] = []
         if not self._products_loaded:
             parts.append("Список товаров ещё не загружен.")
-            if chosen:
-                parts.append(f"Выбрано: {chosen}.")
+            if marked:
+                label = (
+                    "Отмечено к исключению"
+                    if mode == "exclude"
+                    else "Отмечено к выгрузке"
+                )
+                parts.append(f"{label}: {len(marked)}.")
         elif not total and not missing:
             parts.append("Подходящих товаров не найдено.")
         else:
-            parts.append(f"Выбрано: {chosen} из {total + missing}.")
+            if mode == "exclude":
+                parts.append(
+                    f"Отмечено к исключению: {len(marked)} из {total + missing}."
+                )
+                if marked:
+                    parts.append("Остальные подходящие товары будут выгружены.")
+                else:
+                    parts.append("Будут выгружены все товары по отбору.")
+            elif mode == "specific":
+                parts.append(
+                    f"Отмечено к выгрузке: {len(marked)} из {total + missing}."
+                )
+            else:
+                parts.append(f"Товаров в списке: {total}.")
             if total:
                 parts.append(f"Доступно в списке: {total}.")
             if shown != total:
                 parts.append(f"Показано: {shown}.")
             if missing:
-                parts.append(f"Нет в текущем списке: {missing}.")
+                if mode == "exclude":
+                    parts.append(
+                        f"Недоступных исключений: {missing} — они сохранены по UUID."
+                    )
+                else:
+                    parts.append(
+                        f"Нет в текущем списке: {missing} — отметки сохранены."
+                    )
         self.product_count.setText(" ".join(parts))
 
     def _product_checked(self, item: QListWidgetItem) -> None:
-        key = item.data(Qt.ItemDataRole.UserRole)
-        if not isinstance(key, str):
+        key = _product_key(item.data(Qt.ItemDataRole.UserRole))
+        if key is None or not self._selectable_assortment():
             return
+        marked = self._marked_products()
         if item.checkState() == Qt.CheckState.Checked:
-            self._selected_products.add(key)
+            marked.add(key)
         else:
-            self._selected_products.discard(key)
+            marked.discard(key)
+        self.invalidate()
         available = {item_key for item_key, _ in self._products}
-        if key not in available:
+        if key not in available or self.only_marked.isChecked():
             QTimer.singleShot(0, self._render_products)
         else:
             self._update_product_count()
@@ -1393,12 +1586,24 @@ class ProfileWizard(QWidget):
             if kind_title:
                 candidate["price_kind_title"] = kind_title
         self.price_policies.save_to(candidate)
-        if self._specific() and require_selection:
-            if not self._selected_products:
+        candidate.pop("selected_products", None)
+        candidate.pop("excluded_products", None)
+        if self._specific():
+            if require_selection and not self._selected_products:
                 raise ValueError(
-                    "Отметьте хотя бы один товар или выберите весь ассортимент по отбору."
+                    "Отметьте хотя бы один товар или выберите весь ассортимент "
+                    "по отбору."
                 )
-            candidate["selected_products"] = sorted(self._selected_products)
+            if self._selected_products:
+                candidate["selected_products"] = sorted(self._selected_products)
+        elif self._exclude():
+            if require_selection and not self._excluded_products:
+                raise ValueError(
+                    "Отметьте хотя бы один товар для исключения или выберите "
+                    "весь ассортимент по отбору."
+                )
+            if self._excluded_products:
+                candidate["excluded_products"] = sorted(self._excluded_products)
         return self.profile_name.text().strip(), candidate
 
     def _fixed_prices(self) -> dict[str, object]:
@@ -1498,8 +1703,20 @@ class ProfileWizard(QWidget):
         else:
             price = f"поле товара {profile.get('price')}"
         if profile.get("missing_price") == MissingPrice.ZERO:
-            price += "\nЕсли цены нет, на весы уйдёт 0,00 ₽/кг взамен прежней цены ПЛУ."
-        self.review_sources.setText(f"{codes}\nЦена за кг: {price}")
+            price += (
+                "\nПрежний режим: если цены нет, на весы уйдёт "
+                "0,00 ₽/кг взамен прежней цены ПЛУ."
+            )
+        elif profile.get("allow_zero_price") is True:
+            price += (
+                "\nЯвная нулевая цена из 1С разрешена; отсутствующая цена "
+                "не заменяется нулём."
+            )
+        lines = [codes, f"Цена за кг: {price}"]
+        selected_products = profile.get("selected_products")
+        if isinstance(selected_products, list) and selected_products:
+            lines.append(f"Выгружаются только отмеченные: {len(selected_products)}.")
+        self.review_sources.setText("\n".join(lines))
         self.preview.show_catalog(catalog)
         self.mapping.hide()
         self.next.hide()

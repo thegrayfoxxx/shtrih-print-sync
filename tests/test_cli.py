@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 from shtrih_print_sync import cli
-from shtrih_print_sync.catalog import CatalogResult
+from shtrih_print_sync.catalog import CatalogResult, Product
 from shtrih_print_sync.jobs import ScalePlanOutcome
 
 
@@ -61,7 +61,12 @@ def test_cli_preview_selects_source_from_profile(
 
     async def preview(source, received_profile, get_secret):
         seen.append((source, received_profile, get_secret))
-        return CatalogResult([], [])
+        return CatalogResult(
+            [Product(1, 21, "Яблоки", 20000)],
+            [],
+            excluded=("Груши",),
+            inactive_exclusions=1,
+        )
 
     monkeypatch.setattr(sys, "argv", ["shtrih-print-sync", "preview", "retail"])
     monkeypatch.setattr(cli, "load_settings", lambda _path: settings)
@@ -69,7 +74,11 @@ def test_cli_preview_selects_source_from_profile(
 
     assert cli.main() == 0
     assert seen == [(branch_source, profile, cli.secret)]
-    assert "Всего: 0" in capsys.readouterr().out
+    captured = capsys.readouterr()
+    assert "Всего: 1" in captured.out
+    assert "Исключено вручную: 1\nГруши" in captured.err
+    assert "Исключений вне текущего отбора: 1" in captured.err
+    assert "Пропущено" not in captured.err
 
 
 def test_cli_preview_error_names_selected_source(

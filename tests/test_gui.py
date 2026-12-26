@@ -38,8 +38,9 @@ from shtrih_print_sync.jobs import (
     SecretReader,
 )
 from shtrih_print_sync.local import History, HistoryStatus, LocalSettings, write_json
+from shtrih_print_sync.product_groups import ProductGroupFields
 from shtrih_print_sync.profile_discovery import Fields, NamedReference, PublishedSchema
-from shtrih_print_sync.profile_wizard import ProfileWizard
+from shtrih_print_sync.profile_wizard import PricePolicyFields, ProfileWizard
 from shtrih_print_sync.scale import WritePlanEntry
 from shtrih_print_sync.settings_map import (
     ScaleMapAction,
@@ -613,6 +614,52 @@ def test_scale_group_only_selects_enabled_devices_until_upload_is_pressed(
         page.executor.shutdown(wait=True)
 
 
+def test_price_policy_preserves_legacy_substitution_but_does_not_offer_it_to_new_profiles(
+    qt: QApplication,
+) -> None:
+    policies = PricePolicyFields()
+    legacy: dict[str, object] = {"upload_zero_price": True}
+    try:
+        policies.load(legacy)
+        assert policies.missing.currentData() == "zero"
+        assert policies.allow_zero.isChecked()
+        assert not policies.allow_zero.isEnabled()
+        policies.save_to(legacy)
+        assert legacy["missing_price"] == "zero"
+        assert "upload_zero_price" not in legacy
+
+        policies.load({})
+        assert policies.missing.findData("zero") == -1
+        assert not policies.allow_zero.isChecked()
+        assert policies.allow_zero.isEnabled()
+    finally:
+        policies.deleteLater()
+
+
+def test_group_editor_keeps_saved_selection_until_user_removes_stale_group(
+    qt: QApplication,
+) -> None:
+    directory = ProductGroupFields()
+    existing = "00000000-0000-0000-0000-000000000001"
+    missing = "00000000-0000-0000-0000-000000000002"
+    try:
+        directory.set_hierarchy_available(True)
+        directory.load(
+            {"product_groups": [existing, missing], "include_subgroups": True}
+        )
+        assert directory.selection() == ((existing, missing), True)
+        directory.show_groups([(existing, "Фрукты / Яблоки")])
+        assert directory.groups.count() == 2
+        with pytest.raises(ValueError, match="Снимите отметки"):
+            directory.selection()
+        directory.groups.item(1).setCheckState(Qt.CheckState.Unchecked)
+        assert directory.selection() == ((existing,), True)
+        directory.limit.setChecked(False)
+        assert directory.selection() == ((), False)
+    finally:
+        directory.deleteLater()
+
+
 def test_profile_wizard_fixed_mapping_preserves_mapping_and_business_edits(
     qt: QApplication,
 ) -> None:
@@ -931,6 +978,8 @@ def test_unf_wizard_previews_selected_price_before_saving(
             wizard.price_kind.setCurrentIndex(1)
             policies = wizard.price_policies
             assert policies.missing.currentData() == "stop"
+            assert policies.missing.findData("zero") == -1
+            assert not policies.allow_zero.isChecked()
             assert policies.wrong_unit.currentData() == "stop"
             policies.missing.setCurrentIndex(policies.missing.findData("skip"))
             wizard.next.click()
@@ -938,25 +987,31 @@ def test_unf_wizard_previews_selected_price_before_saving(
             assert wizard.preview.skipped.count() == 1
             assert "Груши" in wizard.preview.skipped.item(0).text()
             wizard.back.click()
-            policies.missing.setCurrentIndex(policies.missing.findData("zero"))
-            assert "может заменить прежнюю цену ПЛУ" in policies.hint.text()
+            policies.allow_zero.setChecked(True)
             policies.wrong_unit.setCurrentIndex(policies.wrong_unit.findData("skip"))
+            wizard.next.click()
+            wait_for(lambda: not window.settings_busy)
+            assert wizard.preview.skipped.count() == 1
+            wizard.back.click()
+            rows[register].append({"Seq": 4, "Номенклатура_Key": other, "Цена": "0.00"})
             wizard.next.click()
             wait_for(lambda: not window.settings_busy)
             assert wizard.preview.skipped.count() == 0
             assert wizard.table.item(1, 2).text() == "0,00 ₽"
             assert "С ценой 0,00 ₽/кг: 1." in wizard.preview.summary.text()
             wizard.back.click()
-            wizard.assortment_mode.setCurrentIndex(1)
+            wizard.assortment_mode.setCurrentIndex(
+                wizard.assortment_mode.findData("exclude")
+            )
             wizard.load_products.click()
             wait_for(lambda: not window.settings_busy)
             assert wizard.product_list.count() == 2
-            wizard.product_search.setText("ябл")
+            wizard.product_search.setText("груш")
             assert wizard.product_list.count() == 1
             item = wizard.product_list.item(0)
             assert item is not None
             item.setCheckState(Qt.CheckState.Checked)
-            wizard.product_search.setText("груш")
+            wizard.product_search.setText("ябл")
             assert wizard.product_list.count() == 1
             wizard.product_search.clear()
             assert wizard.next.isVisible()
@@ -979,6 +1034,15 @@ def test_unf_wizard_previews_selected_price_before_saving(
             wizard.next.click()
             wait_for(lambda: not window.settings_busy)
             wizard.agreed.setChecked(True)
+            page._persist(mappings={mapping_id: {**expected_mapping, "name": "Alias"}})
+            wizard.confirm.click()
+            assert "Сопоставление полей изменилось" in page._operation_error.text()
+            assert storage.read()["profiles"] == {}
+            assert not wizard.confirm.isEnabled()
+            page._persist(mappings={mapping_id: expected_mapping})
+            wizard.next.click()
+            wait_for(lambda: not window.settings_busy)
+            wizard.agreed.setChecked(True)
             wizard.confirm.click()
             raw_settings = storage.read()
             raw_profiles = section(raw_settings.get("profiles"), "profiles")
@@ -994,8 +1058,10 @@ def test_unf_wizard_previews_selected_price_before_saving(
             assert saved.mapping_id == mapping_id
             assert window.exchange.setup_section == "scales"
             assert saved.title == "retail_new"
-            assert saved.missing_price is MissingPrice.ZERO
-            assert saved.selected_products == (product,)
+            assert saved.missing_price is MissingPrice.SKIP
+            assert saved.allow_zero_price
+            assert saved.selected_products is None
+            assert saved.excluded_products == (other,)
             assert saved.price_kind_title == "Розничная"
             assert (
                 saved.prices is not None
@@ -1005,12 +1071,13 @@ def test_unf_wizard_previews_selected_price_before_saving(
             page._profile_edit_button.click()
             wait_for(lambda: not window.settings_busy)
             assert wizard.isVisible()
-            assert policies.missing.currentData() == "zero"
+            assert policies.missing.currentData() == "skip"
+            assert policies.allow_zero.isChecked()
             assert policies.wrong_unit.currentData() == "skip"
             title, edited = wizard.proposal()
             assert title == "retail_new"
             assert edited["mapping"] == mapping_id
-            assert edited["selected_products"] == [product]
+            assert edited["excluded_products"] == [other]
             wizard.profile_name.setText("Фрукты для кассы")
             with monkeypatch.context() as dialog:
                 dialog.setattr(
@@ -1041,7 +1108,8 @@ def test_unf_wizard_previews_selected_price_before_saving(
             page._open_profile_form(copy_id)
             assert page._profile_mapping.currentData() == mapping_id
             manual_policies = page._profile_price_policies
-            assert manual_policies.missing.currentData() == "zero"
+            assert manual_policies.missing.currentData() == "skip"
+            assert manual_policies.allow_zero.isChecked()
             assert manual_policies.wrong_unit.currentData() == "skip"
             manual_policies.missing.setCurrentIndex(
                 manual_policies.missing.findData("stop")
@@ -1049,6 +1117,8 @@ def test_unf_wizard_previews_selected_price_before_saving(
             page._save_profile()
             manual = parse_settings(storage.read()).profiles[copy_id]
             assert manual.missing_price is MissingPrice.STOP
+            assert manual.allow_zero_price
+            assert manual.excluded_products == (other,)
             assert manual.mapping_id == mapping_id
             assert manual.prices is not None and manual.prices.skip_wrong_unit
             page.open_section("source")
@@ -2207,8 +2277,12 @@ def test_journal_search_and_filters_include_preparation_failures(
     assert "Склад" in report and "Нет цен для СКЛАДА" in report
 
 
+@pytest.mark.parametrize("with_exclusions", [False, True])
 def test_prepare_records_trace_reference_not_report(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qt: QApplication
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    qt: QApplication,
+    with_exclusions: bool,
 ) -> None:
     monkeypatch.setattr(
         "shtrih_print_sync.local.WinVaultKeyring",
@@ -2218,7 +2292,14 @@ def test_prepare_records_trace_reference_not_report(
     write_json(storage.path, _diagnostics_settings_data())
     settings = parse_settings(storage.read())
     history = History(tmp_path / "prepare.sqlite3")
-    prepared = {"retail": CatalogResult([Product(4, 1234, "Яблоки", 12990)], [])}
+    prepared = {
+        "retail": CatalogResult(
+            [Product(4, 1234, "Яблоки", 12990)],
+            [],
+            excluded=("Груши",) if with_exclusions else (),
+            inactive_exclusions=1 if with_exclusions else 0,
+        )
+    }
 
     async def prepare(settings, keys, get_secret, *, trace):
         trace.note("Подготовка проверена")
@@ -2234,11 +2315,15 @@ def test_prepare_records_trace_reference_not_report(
 
         page.settings = settings
         page.active_keys = ["front"]
-        page.finish_prepare(result, reference)
+        assert page.finish_prepare(result, reference)
 
         row = history.recent_detailed()[0]
         assert row[2] == "prepare"
-        assert row[4] == "Ассортимент: retail.\nПодготовлено товаров: 1."
+        assert row[4].startswith("Ассортимент: retail.\nПодготовлено товаров: 1.")
+        if with_exclusions:
+            assert "Исключено вручную: 1" in row[4] and "Груши" in row[4]
+            assert "Исключений вне текущего отбора: 1" in row[4]
+            assert "пропущено" not in row[4].casefold()
         assert "Диагностика" not in row[4]
         assert row[-1] == reference
     finally:
