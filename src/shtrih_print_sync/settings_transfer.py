@@ -1,18 +1,19 @@
 """Перенос настроек между кассами без паролей и служебных данных.
 
-Файл экспорта — обычный JSON с полем ``version``. Текущий формат (версия 3)
+Файл экспорта — обычный JSON с полем ``version``. Текущий формат (версия 4)
 хранит источники 1С в разделе ``sources``, технические соответствия полей 1С в
 разделе ``mappings`` и бизнес-ассортименты в ``profiles``. Каждый профиль явно
 ссылается на источник (``profile.source``) и соответствие
 (``profile.mapping``), причём источник профиля совпадает с источником
-соответствия. При импорте принимаются форматы версий 1 и 2: одиночный
+соответствия. Версия 4 добавляет правила отбора и цен, которых не было в
+версии 3. При импорте принимаются также форматы версий 1 и 2: одиночный
 ``source`` версии 1 становится источником ``default``, а старые профили с
 техническими полями переносятся в ``mappings`` штатной миграцией конфигурации.
 
 В файле нет значений учётных данных и ссылок на Credential Manager: поля
 ``username_env`` и ``password_env`` в него не записываются.
 :func:`read_settings_export` перед проверкой подставляет фиксированные заглушки
-из этого модуля и возвращает их в словаре в каноническом формате версии 3.
+из этого модуля и возвращает их в словаре в каноническом формате.
 Одинаковая заглушка для нескольких источников допустима только как временная
 ссылка для :func:`config.parse_settings`: интерфейс настроек должен заменить
 каждую заглушку каждого источника на новую уникальную ссылку и запросить
@@ -37,7 +38,8 @@ from .config import (  # noqa: F401 - DEFAULT_SOURCE_ID реэкспортиру
     write_json,
 )
 
-EXPORT_VERSION = 3
+EXPORT_VERSION = 4
+MAPPING_EXPORT_VERSION = 3
 PREVIOUS_EXPORT_VERSION = 2
 LEGACY_EXPORT_VERSION = 1
 
@@ -112,6 +114,12 @@ MAPPING_PRICES_SCHEMA: Schema = {
     "value": (_string, "строкой"),
     "period": (_string, "строкой"),
 }
+PROFILE_V4_FIELDS: Schema = {
+    "excluded_products": (_string_list, "списком строк"),
+    "allow_zero_price": (_boolean, "true или false"),
+    "product_groups": (_string_list, "списком строк"),
+    "include_subgroups": (_boolean, "true или false"),
+}
 PROFILE_SCHEMA: Schema = {
     "source": (_string, "строкой"),
     "mapping": (_string, "строкой"),
@@ -122,6 +130,7 @@ PROFILE_SCHEMA: Schema = {
     "upload_zero_price": (_boolean, "true или false"),
     "missing_price": (_string, "строкой"),
     "price_kind_title": (_string, "строкой"),
+    **PROFILE_V4_FIELDS,
 }
 PROFILE_PRICES_SCHEMA: Schema = {
     "filter": (_string, "строкой"),
@@ -230,8 +239,18 @@ def _sanitized_mapping(value: object, key: str) -> dict[str, object]:
     return result
 
 
-def _sanitized_profile(value: object, key: str) -> dict[str, object]:
+def _sanitized_profile(
+    value: object, key: str, version: int | None
+) -> dict[str, object]:
     profile = _mapping(value, key)
+    if (
+        version is not None
+        and version < EXPORT_VERSION
+        and PROFILE_V4_FIELDS.keys() & profile.keys()
+    ):
+        raise ValueError(
+            f"Настройки ассортимента «{key}» требуют формата экспорта версии 4."
+        )
     result = _allowed(profile, PROFILE_SCHEMA, f"profiles.{key}")
     if "prices" in profile:
         prices = _mapping(profile["prices"], f"profiles.{key}.prices")
@@ -266,7 +285,7 @@ def _require_explicit_profile_sources(data: Mapping[str, object]) -> None:
             raise ValueError(f"Файл настроек: для профиля «{key}» не указан источник.")
 
 
-def _validate_v3_shape(data: Mapping[str, object]) -> None:
+def _validate_canonical_shape(data: Mapping[str, object]) -> None:
     """Проверить ссылки и запретить смешение технических полей в v3."""
     if "sources" not in data:
         raise ValueError("Файл настроек: отсутствует раздел «sources».")
@@ -393,13 +412,13 @@ def _normalize(data: Mapping[str, object], version: int | None) -> dict[str, obj
         _require_explicit_profile_sources(data)
         legacy = _without_legacy_mapping_fields(data)
         return normalize_mappings(normalize_sources(legacy))
-    if version == EXPORT_VERSION:
-        _validate_v3_shape(data)
+    if version in {MAPPING_EXPORT_VERSION, EXPORT_VERSION}:
+        _validate_canonical_shape(data)
         return normalize_mappings(normalize_sources(data))
-    # Экспорт текущего формата проверяет v3-ссылки явно, чтобы не дать
+    # Экспорт текущего формата проверяет ссылки явно, чтобы не дать
     # normalize_mappings молча мигрировать смешанные или висячие ссылки.
     if "mappings" in data:
-        _validate_v3_shape(data)
+        _validate_canonical_shape(data)
         return normalize_mappings(normalize_sources(data))
     # Экспорт по-прежнему принимает старые входные настройки.
     if "sources" in data:
@@ -423,7 +442,8 @@ def _sanitized_settings(
 
     raw_profiles = _mapping(normalized.get("profiles"), "profiles")
     profiles = {
-        key: _sanitized_profile(value, key) for key, value in raw_profiles.items()
+        key: _sanitized_profile(value, key, version)
+        for key, value in raw_profiles.items()
     }
 
     scales = _mapping(normalized.get("scales", {}), "scales")
@@ -460,10 +480,10 @@ def _with_placeholder_refs(settings: Mapping[str, object]) -> dict[str, object]:
 
 
 def export_settings(data: Mapping[str, object], path: Path) -> None:
-    """Проверить настройки и атомарно записать экспорт версии 3 без секретов."""
+    """Проверить настройки и атомарно записать экспорт без секретов."""
     if not isinstance(data, Mapping):
         raise ValueError("Настройки должны быть объектом.")
-    # Сначала проверяем канонический v3 контракт и ссылки: normalize-функции
+    # Сначала проверяем каноническую форму и ссылки: normalize-функции
     # не должны молча принимать смешанные поля или чинить висячие ссылки.
     settings = _sanitized_settings(data)
     # Секреты не читаются: parse_settings проверяет только ссылки на них.
@@ -475,7 +495,7 @@ def export_settings(data: Mapping[str, object], path: Path) -> None:
 
 
 def read_settings_export(path: Path) -> dict[str, object]:
-    """Прочитать, проверить и вернуть настройки в каноническом формате версии 3.
+    """Прочитать, проверить и вернуть настройки в каноническом формате.
 
     Результат не содержит версии и служебных полей. Это готовый словарь для
     интерфейса настроек: в нём есть ``sources`` с заглушками
@@ -484,8 +504,8 @@ def read_settings_export(path: Path) -> dict[str, object]:
     ссылками ``source`` и ``mapping``, а также ``scales`` с
     ``SCALE_PASSWORD_REF``. Перед атомарным сохранением замените каждую
     заглушку каждого источника и весов на реальную уникальную ссылку и
-    запросите соответствующие секреты. Файлы версий 1 и 2 мигрируются в
-    канонический формат версии 3. Локальные настройки функция не изменяет.
+    запросите соответствующие секреты. Файлы версий 1–3 поддерживаются.
+    Локальные настройки функция не изменяет.
     """
     try:
         text = path.read_text(encoding="utf-8")
@@ -503,6 +523,7 @@ def read_settings_export(path: Path) -> dict[str, object]:
     if type(version) is not int or version not in {
         LEGACY_EXPORT_VERSION,
         PREVIOUS_EXPORT_VERSION,
+        MAPPING_EXPORT_VERSION,
         EXPORT_VERSION,
     }:
         raise ValueError("Файл настроек: неподдерживаемая версия экспорта.")

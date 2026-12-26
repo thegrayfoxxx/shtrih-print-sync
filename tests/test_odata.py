@@ -368,6 +368,145 @@ def test_saved_product_selection_is_applied_before_validation(monkeypatch, found
             asyncio.run(read_catalog(infobase, profile))
 
 
+def test_exclusions_are_not_validated_or_counted_as_skips(monkeypatch):
+    excluded = "00000000-0000-0000-0000-0000000000ab"
+    inactive = str(UUID(int=2))
+    included = str(UUID(int=3))
+
+    async def read_rows(infobase, entity, fields, odata_filter, *, optional_fields=()):
+        assert entity == "Catalog_Goods"
+        assert odata_filter == "IsWeighted eq true"
+        assert fields.count("Ref_Key") == 1
+        return [
+            {"Ref_Key": excluded.upper(), "Description": "Исключённый товар"},
+            {
+                "Ref_Key": included,
+                "PLU": 5,
+                "Code": 12,
+                "Price": "8.00",
+                "Description": "Новый товар",
+            },
+        ]
+
+    monkeypatch.setattr(odata, "read_rows", read_rows)
+    profile = load_profile(
+        {
+            "entity": "Catalog_Goods",
+            "filter": "IsWeighted eq true",
+            "plu": "PLU",
+            "code": "Code",
+            "name": "Description",
+            "price": "Price",
+            "excluded_products": [excluded, excluded.upper(), inactive],
+        }
+    )
+    infobase = Infobase("http://127.0.0.1", "test", "u", "p")
+    result = asyncio.run(read_catalog(infobase, profile))
+
+    assert result.products == [odata.Product(5, 12, "Новый товар", 800)]
+    assert result.skipped == []
+    assert result.excluded == ("Исключённый товар",)
+    assert result.inactive_exclusions == 1
+
+
+def test_group_selection_reads_nested_products_from_odata():
+    parent, child, other = (str(UUID(int=n)) for n in range(1, 4))
+    metadata = METADATA.replace(
+        '    <Property Name="PLU"',
+        '    <Property Name="Parent_Key" Type="Edm.Guid"/>\n'
+        '    <Property Name="IsFolder" Type="Edm.Boolean"/>\n'
+        '    <Property Name="PLU"',
+    )
+    groups = [
+        {
+            "Ref_Key": key,
+            "Parent_Key": owner,
+            "IsFolder": True,
+            "Description": name,
+        }
+        for key, owner, name in (
+            (parent, odata.EMPTY_GUID, "Фрукты"),
+            (child, parent, "Яблоки"),
+            (other, odata.EMPTY_GUID, "Овощи"),
+        )
+    ]
+    products = [
+        {
+            "Ref_Key": str(UUID(int=plu + 10)),
+            "Parent_Key": owner,
+            "IsFolder": False,
+            "PLU": plu,
+            "Code": plu + 100,
+            "Description": name,
+            "Price": "8.00",
+        }
+        for plu, owner, name in (
+            (1, parent, "Киви"),
+            (2, child, "Антоновка"),
+            (3, other, "Морковь"),
+        )
+    ]
+
+    class SourceHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            url = urlsplit(self.path)
+            if url.path.endswith("/$metadata"):
+                body = metadata
+            else:
+                condition = parse_qs(url.query).get("$filter", [""])[0]
+                rows = groups if condition == "IsFolder eq true" else products
+                body = (
+                    str(len(rows))
+                    if url.path.endswith("/$count")
+                    else json.dumps({"value": rows})
+                )
+            data = body.encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    profile = load_profile(
+        {
+            "entity": "Catalog_Goods",
+            "filter": "IsWeighted eq true",
+            "name": "Description",
+            "plu": "PLU",
+            "code": "Code",
+            "price": "Price",
+            "product_groups": [parent],
+        }
+    )
+    with ThreadingHTTPServer(("127.0.0.1", 0), SourceHandler) as server:
+        worker = Thread(target=server.serve_forever)
+        worker.start()
+
+        async def verify() -> None:
+            async with Infobase(
+                f"http://127.0.0.1:{server.server_port}", "test", "u", "p"
+            ) as ib:
+                directory = await odata.read_product_groups(
+                    ib, profile.entity, profile.name
+                )
+                assert odata.product_group_paths(directory)[child] == "Фрукты / Яблоки"
+                direct = await read_catalog(ib, profile)
+                assert [item.name for item in direct.products] == ["Киви"]
+                nested = await read_catalog(
+                    ib, replace(profile, include_subgroups=True)
+                )
+                assert [item.name for item in nested.products] == ["Киви", "Антоновка"]
+                with pytest.raises(ValueError, match="Не найдены выбранные группы: 1"):
+                    await read_catalog(
+                        ib, replace(profile, product_groups=(str(UUID(int=4)),))
+                    )
+
+        try:
+            asyncio.run(verify())
+        finally:
+            server.shutdown()
+            worker.join()
+
+
 def read_latest_price(
     monkeypatch,
     periods: list[tuple[str, object]],
@@ -953,6 +1092,18 @@ def test_skip_missing_inline_price_keeps_priced_products() -> None:
     result = odata.validate_products(profile, entries, {}, {}, set())
     assert result.products == [odata.Product(6, 13, "Груши", 8000)]
     assert result.skipped == ["ПЛУ 5 «Яблоки»: не указана цена за кг"]
+
+
+@pytest.mark.parametrize("source", ["inline", "external"])
+def test_allowing_explicit_zero_never_fills_an_absent_price(source):
+    profile = replace(
+        profile_for_price(source, upload_zero_price=False),
+        allow_zero_price=True,
+    )
+    zero = {"inline_price": 0} if source == "inline" else {"external_price": 0}
+    assert validate_price(profile, **zero).products[0].price_kopecks == 0
+    with pytest.raises(ValueError, match="Не указана цена|Не найдена цена"):
+        validate_price(profile)
 
 
 @pytest.mark.parametrize(

@@ -87,6 +87,10 @@ class Profile:
     source_id: str = DEFAULT_SOURCE_ID
     mapping_id: str = ""
     price_kind_title: str | None = None
+    excluded_products: tuple[str, ...] = ()
+    allow_zero_price: bool = False
+    product_groups: tuple[str, ...] = ()
+    include_subgroups: bool = False
 
 
 class ScaleTransport(StrEnum):
@@ -640,6 +644,19 @@ def load_price_policies(
     return missing, skip_wrong_unit
 
 
+def _product_ids(
+    value: object, empty_error: str, invalid_error: str
+) -> tuple[str, ...]:
+    if not isinstance(value, list) or not value:
+        raise ValueError(empty_error)
+    if any(not isinstance(key, str) for key in value):
+        raise ValueError(invalid_error)
+    try:
+        return tuple(dict.fromkeys(str(UUID(key)) for key in value))
+    except ValueError:
+        raise ValueError(invalid_error) from None
+
+
 def load_profile(table: Mapping[str, object]) -> Profile:
     prices = None
     price = None
@@ -653,20 +670,36 @@ def load_profile(table: Mapping[str, object]) -> Profile:
     )
     data = section(table["prices"], "prices") if "prices" in table else {}
     missing_price, skip_wrong_unit = load_price_policies(table, data)
+    allow_zero_price = table.get("allow_zero_price", False)
+    if not isinstance(allow_zero_price, bool):
+        raise ValueError("Настройка «allow_zero_price» должна быть true или false.")
+    excluded_products: tuple[str, ...] = ()
+    if "selected_products" in table and "excluded_products" in table:
+        raise ValueError("Выберите либо список товаров, либо список исключений.")
     if "selected_products" in table:
-        selection = table["selected_products"]
-        if not isinstance(selection, list) or not selection:
-            raise ValueError("Отметьте хотя бы один товар.")
-        if any(not isinstance(key, str) for key in selection):
-            raise ValueError("В выборе товаров найден неверный идентификатор.")
-        try:
-            selected_products = tuple(
-                dict.fromkeys(str(UUID(key)) for key in selection)
-            )
-        except ValueError:
-            raise ValueError(
-                "В выборе товаров найден неверный идентификатор."
-            ) from None
+        selected_products = _product_ids(
+            table["selected_products"],
+            "Отметьте хотя бы один товар.",
+            "В выборе товаров найден неверный идентификатор.",
+        )
+    if "excluded_products" in table:
+        excluded_products = _product_ids(
+            table["excluded_products"],
+            "Отметьте хотя бы одно исключение или выберите все товары по отбору.",
+            "В исключениях найден неверный идентификатор товара.",
+        )
+    product_groups: tuple[str, ...] = ()
+    if "product_groups" in table:
+        product_groups = _product_ids(
+            table["product_groups"],
+            "Выберите хотя бы одну группу товаров.",
+            "В выборе групп найден неверный идентификатор.",
+        )
+    include_subgroups = table.get("include_subgroups", False)
+    if not isinstance(include_subgroups, bool):
+        raise ValueError("Настройка «include_subgroups» должна быть true или false.")
+    if include_subgroups and not product_groups:
+        raise ValueError("Чтобы включить вложенные группы, выберите группы товаров.")
     sku_as_plu = "code_source" in table
     if sku_as_plu and required(table, "code_source") != "unf_sku":
         raise ValueError("Для настройки «code_source» допустимо значение unf_sku.")
@@ -718,6 +751,10 @@ def load_profile(table: Mapping[str, object]) -> Profile:
         source_id=source_id,
         mapping_id=mapping_id,
         price_kind_title=price_kind_title,
+        excluded_products=excluded_products,
+        allow_zero_price=allow_zero_price,
+        product_groups=product_groups,
+        include_subgroups=include_subgroups,
     )
 
 

@@ -17,7 +17,15 @@ from python_1c_odata import Infobase, ODataError
 from .catalog import CatalogResult
 from .config import DEFAULT_SOURCE_ID, Profile, Settings, Source
 from .diagnostics import Trace, step
-from .odata import product_key, read_catalog, read_rows
+from .odata import (
+    product_group_paths,
+    product_key,
+    products_in_groups,
+    read_catalog,
+    read_product_groups,
+    read_rows,
+    resolve_groups,
+)
 from .scale import (
     ScaleError,
     WritePlanEntry,
@@ -64,6 +72,8 @@ class ScalePlanOutcome:
     source_title: str = ""
     assortment_title: str = ""
     price_kind_title: str = ""
+    excluded: tuple[str, ...] = ()
+    inactive_exclusions: int = 0
 
     @property
     def ok(self) -> bool:
@@ -201,13 +211,41 @@ async def list_products(
     odata_filter: str,
     get_secret: SecretReader,
     *,
+    group_ids: tuple[str, ...] = (),
+    include_subgroups: bool = False,
     trace: Trace | None = None,
 ) -> list[tuple[str, str]]:
     async with open_source(source, get_secret) as infobase:
         with step(trace, "Чтение списка для выбора товаров"):
-            rows = await read_rows(infobase, entity, ["Ref_Key", name], odata_filter)
+            fields = ["Ref_Key", name]
+            allowed_groups = None
+            if group_ids:
+                groups = await read_product_groups(infobase, entity, name)
+                allowed_groups = resolve_groups(groups, group_ids, include_subgroups)
+                fields.extend(("Parent_Key", "IsFolder"))
+                odata_filter = f"({odata_filter}) and (IsFolder eq false)"
+            rows = await read_rows(infobase, entity, fields, odata_filter)
+            if allowed_groups is not None:
+                rows = products_in_groups(rows, allowed_groups)
     return sorted(
         ((str(UUID(product_key(row["Ref_Key"]))), str(row[name])) for row in rows),
+        key=lambda item: (item[1].casefold(), item[0]),
+    )
+
+
+async def list_product_groups(
+    source: Source,
+    entity: str,
+    name: str,
+    get_secret: SecretReader,
+    *,
+    trace: Trace | None = None,
+) -> list[tuple[str, str]]:
+    async with open_source(source, get_secret) as infobase:
+        with step(trace, "Чтение групп товаров"):
+            groups = await read_product_groups(infobase, entity, name)
+    return sorted(
+        product_group_paths(groups).items(),
         key=lambda item: (item[1].casefold(), item[0]),
     )
 
@@ -359,6 +397,8 @@ def plan_scales(
                         source_title=source_title,
                         assortment_title=assortment_title,
                         price_kind_title=price_kind_title,
+                        excluded=catalog.excluded,
+                        inactive_exclusions=catalog.inactive_exclusions,
                     )
             outcomes.append(result)
     return outcomes
@@ -412,10 +452,19 @@ def format_write_plan(outcome: ScalePlanOutcome) -> str:
     totals = " · ".join(
         f"{title}: {len(sections[status])}" for status, title in titles.items()
     )
+    exclusion_totals = ""
+    if outcome.excluded:
+        exclusion_totals += f" · Исключено вручную: {len(outcome.excluded)}"
+    if outcome.inactive_exclusions:
+        exclusion_totals += (
+            f" · Исключений вне текущего отбора: {outcome.inactive_exclusions}"
+        )
     lines = [heading]
     if context:
         lines.append(context)
-    lines.append(totals + f" · Пропущено в 1С: {len(outcome.skipped)}")
+    lines.append(
+        totals + f" · Пропущено по правилам: {len(outcome.skipped)}" + exclusion_totals
+    )
     if any(entry.product.price_kopecks == 0 for entry in outcome.entries):
         lines.append("При нулевой стоимости товара обычная этикетка не печатается.")
     if sections["conflict"]:
@@ -425,6 +474,22 @@ def format_write_plan(outcome: ScalePlanOutcome) -> str:
     if outcome.skipped:
         lines.extend(
             ("", "Пропущенные товары (прежние записи остаются):", *outcome.skipped)
+        )
+    if outcome.excluded:
+        lines.extend(
+            (
+                "",
+                "Исключённые вручную товары (не отправляются на весы):",
+                *outcome.excluded,
+            )
+        )
+    if outcome.inactive_exclusions:
+        lines.extend(
+            (
+                "",
+                f"Исключений вне текущего отбора: {outcome.inactive_exclusions}. "
+                "Они не входят в текущую выборку и не перечисляются.",
+            )
         )
     for status in ("conflict", "new", "changed", "unchanged"):
         if sections[status]:
@@ -576,7 +641,33 @@ def run_scales(
                                     f" Пропущено товаров: {len(catalog.skipped)}. "
                                     "Ранее записанные данные этих товаров не изменились."
                                 )
+                            if catalog.excluded:
+                                trace.note(
+                                    f"Исключено вручную товаров: "
+                                    f"{len(catalog.excluded)}."
+                                )
+                                message += (
+                                    f" Исключено вручную: {len(catalog.excluded)}. "
+                                    "Эти товары не отправляются на весы; "
+                                    "прежние записи на весах не удаляются."
+                                )
+                            if catalog.inactive_exclusions:
+                                trace.note(
+                                    "Исключений вне текущего отбора: "
+                                    f"{catalog.inactive_exclusions}."
+                                )
+                                message += (
+                                    " Исключений вне текущего отбора: "
+                                    f"{catalog.inactive_exclusions}. "
+                                    "Они не входят в текущую выборку и не перечисляются."
+                                )
+                            if catalog.skipped:
                                 message += "\n\n" + "\n".join(catalog.skipped)
+                            if catalog.excluded:
+                                message += (
+                                    "\n\nИсключённые вручную товары:\n"
+                                    + "\n".join(catalog.excluded)
+                                )
                 except (OSError, ValueError, ScaleError) as error:
                     ok, message = False, describe_error(error)
                 else:

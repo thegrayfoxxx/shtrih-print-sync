@@ -4,7 +4,7 @@ import json
 import os
 from collections.abc import Generator
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
@@ -338,3 +338,78 @@ def test_sources_isolate_profiles_and_continue_after_one_source_fails(
         )
         assert shop.credentials == {("shop-user", "shop-password")}
         assert warehouse.credentials == {("warehouse-user", "warehouse-password")}
+
+
+@requires_emulator
+def test_excluded_product_does_not_change_existing_plu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    emulator_port = int(os.environ["SHTRIH_TEST_EMULATOR_PORT"])
+    included_plu = 73
+    excluded_plu = 74
+    excluded_code = 7401
+    included: dict[str, object] = {**SHOP_PRODUCT, "PLU": included_plu, "Code": 7301}
+    excluded: dict[str, object] = {
+        **WAREHOUSE_PRODUCT,
+        "PLU": excluded_plu,
+        "Code": excluded_code,
+    }
+    secrets = {
+        "SHOP_ODATA_USER": "shop-user",
+        "SHOP_ODATA_PASSWORD": "shop-password",
+        "COUNTER_PASSWORD": "30",
+    }
+    monkeypatch.setattr(jobs, "operation_lock", lambda _name: nullcontext())
+
+    with odata_source(
+        [included, excluded], username="shop-user", password="shop-password"
+    ) as shop:
+        config_path = tmp_path / "config.toml"
+        write_multisource_config(
+            config_path, shop=shop, warehouse=shop, emulator_port=emulator_port
+        )
+        settings = load_settings(config_path)
+        settings.profiles["shop_fruits"] = replace(
+            settings.profiles["shop_fruits"],
+            excluded_products=(str(excluded["Ref_Key"]),),
+        )
+        counter = settings.scales["counter"]
+        sentinel = ExtendedPlu(
+            number=excluded_plu,
+            item_code=excluded_code,
+            name="Старые груши",
+            price_minor=11111,
+        )
+        with open_scale(counter, "30") as client:
+            client.write_extended_plu(sentinel)
+
+        prepared = asyncio.run(
+            jobs.prepare_upload(settings, ["counter"], secrets.__getitem__)
+        )
+        catalog = prepared["shop_fruits"]
+        assert not isinstance(catalog, str), catalog
+        assert catalog.excluded == ("Груши",)
+        assert not catalog.skipped
+
+        outcomes: list[jobs.Outcome] = []
+        jobs.run_scales(
+            settings,
+            ["counter"],
+            "sync",
+            secrets.__getitem__,
+            lambda _message: None,
+            outcomes.append,
+            prepared=prepared,
+            diagnostics_directory=tmp_path,
+        )
+
+        (outcome,) = outcomes
+        assert outcome.ok and not outcome.partial, outcome.message
+        with open_scale(counter, "30") as client:
+            assert client.read_extended_plu(included_plu).price_minor == GOOD_PRICE
+            retained = client.read_extended_plu(excluded_plu)
+            assert (retained.item_code, retained.name, retained.price_minor) == (
+                sentinel.item_code,
+                sentinel.name,
+                sentinel.price_minor,
+            )

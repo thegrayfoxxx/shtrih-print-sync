@@ -578,14 +578,21 @@ class ExchangePage(QWidget):
             "" if busy else self._write_summary_text(ready_keys, retry_keys, selected)
         )
         if confirm:
-            skipped = sum(
-                len(catalog.skipped)
+            ready_catalogs = [
+                catalog
                 for key in ready_keys
                 if isinstance(catalog := self._catalog_for(key), CatalogResult)
-            )
+            ]
+            skipped = sum(len(catalog.skipped) for catalog in ready_catalogs)
+            excluded = sum(len(catalog.excluded) for catalog in ready_catalogs)
+            inactive = sum(catalog.inactive_exclusions for catalog in ready_catalogs)
             summary = f"Готово весов: {len(ready_keys)} из {len(selected)}."
             if skipped:
                 summary += f" Пропусков по весам: {skipped}."
+            if excluded:
+                summary += f" Исключено вручную: {excluded}."
+            if inactive:
+                summary += f" Исключений вне текущего отбора: {inactive}."
         elif retry and not busy:
             summary = f"Весов для повтора: {len(retry_keys)}."
         else:
@@ -627,12 +634,25 @@ class ExchangePage(QWidget):
         for profile, names in targets.items():
             result = prepared[profile]
             assert isinstance(result, CatalogResult)
-            lines.append(
+            line = (
                 f"«{profile_title(settings, profile)}» — {', '.join(names)}. "
                 f"Товаров на каждых весах: {len(result.products)}, "
                 f"пропущено: {len(result.skipped)}."
             )
+            if result.excluded:
+                line += f" Исключено вручную: {len(result.excluded)}."
+            if result.inactive_exclusions:
+                line += (
+                    f" Исключений вне текущего отбора: {result.inactive_exclusions}."
+                )
+            lines.append(line)
             lines.extend(f"  • {reason}" for reason in result.skipped)
+            if result.excluded:
+                lines.extend(
+                    f"  • {name} — исключён вручную" for name in result.excluded
+                )
+            if result.inactive_exclusions:
+                lines.append("  • Позиции вне текущего отбора не перечисляются.")
         if ready_keys and (excluded := set(selected).difference(keys)):
             names = ", ".join(
                 settings.scales[key].name for key in selected if key in excluded
@@ -645,6 +665,15 @@ class ExchangePage(QWidget):
         ):
             lines.append(
                 "Ранее записанные данные пропущенных товаров останутся на весах."
+            )
+        if any(
+            isinstance(result := self._catalog_for(key), CatalogResult)
+            and result.excluded
+            for key in keys
+        ):
+            lines.append(
+                "Исключённые вручную товары не отправляются на весы; "
+                "прежние записи на весах не удаляются."
             )
         return "\n".join(lines)
 
@@ -1086,6 +1115,21 @@ class ExchangePage(QWidget):
                         f"\n\nПропущено товаров: {len(result.skipped)}\n"
                         + "\n".join(result.skipped)
                         + "\nРанее записанные данные пропущенных товаров останутся на весах."
+                    )
+                if result.excluded:
+                    message += f" · исключено вручную {len(result.excluded)}"
+                    detail += (
+                        f"\n\nИсключено вручную: {len(result.excluded)}\n"
+                        + "\n".join(result.excluded)
+                        + "\nЭти товары не отправляются на весы; "
+                        "прежние записи на весах не удаляются."
+                    )
+                if result.inactive_exclusions:
+                    message += f" · исключений вне отбора {result.inactive_exclusions}"
+                    detail += (
+                        "\n\nИсключений вне текущего отбора: "
+                        f"{result.inactive_exclusions}. "
+                        "Они не входят в текущую выборку и не перечисляются."
                     )
                 self.set_result(
                     key,

@@ -22,6 +22,8 @@ class Product:
 class CatalogResult:
     products: list[Product]
     skipped: list[str]
+    excluded: tuple[str, ...] = ()
+    inactive_exclusions: int = 0
 
     @property
     def zero_price_count(self) -> int:
@@ -46,8 +48,6 @@ def bounded_integer(
 
 
 def price_to_kopecks(value: object, *, allow_zero: bool = False) -> int:
-    if allow_zero and (value is None or isinstance(value, str) and not value.strip()):
-        return 0
     if type(value) not in (str, int, float, Decimal):
         raise ValueError("Не указана цена за кг.")
     try:

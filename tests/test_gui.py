@@ -1516,7 +1516,7 @@ def test_admin_transfer_applies_only_after_credentials_and_confirmation(
         page._export_button.click()
         payload = exchange_file.read_text(encoding="utf-8")
         exported = json.loads(payload)
-        assert exported["version"] == 3
+        assert exported["version"] == 4
         assert "source" not in exported and set(exported["sources"]) == {"default"}
         assert "mappings" in exported
         exported_profile = exported["profiles"]["retail"]

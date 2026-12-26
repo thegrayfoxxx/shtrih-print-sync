@@ -211,13 +211,13 @@ def legacy_v1_settings_data() -> dict[str, Any]:
     return data
 
 
-def test_export_is_v3_canonical_with_mappings_and_sanitized(tmp_path: Path) -> None:
+def test_export_is_v4_canonical_with_mappings_and_sanitized(tmp_path: Path) -> None:
     path = tmp_path / "settings-export.json"
     export_settings(settings_data(), path)
 
     raw = json.loads(path.read_text(encoding="utf-8"))
     assert raw["version"] == EXPORT_VERSION
-    assert EXPORT_VERSION == 3
+    assert EXPORT_VERSION == 4
     assert set(raw) == {
         "version",
         "sources",
@@ -490,7 +490,7 @@ def test_read_legacy_v1_converts_source_and_migrates_mapping(tmp_path: Path) -> 
     assert imported["scales"]["counter"]["password_env"] == SCALE_PASSWORD_REF
     parse_settings(imported)
 
-    # Входной старый формат также экспортируется как канонический v3.
+    # Входной старый формат также экспортируется как канонический.
     exported = tmp_path / "exported.json"
     export_settings(legacy, exported)
     raw = json.loads(exported.read_text(encoding="utf-8"))
@@ -504,7 +504,7 @@ def test_read_legacy_v1_converts_source_and_migrates_mapping(tmp_path: Path) -> 
     )
 
 
-def test_export_v2_input_migrates_to_v3(tmp_path: Path) -> None:
+def test_export_v2_input_migrates_to_canonical_format(tmp_path: Path) -> None:
     path = tmp_path / "exported.json"
     export_settings(old_v2_settings_data(), path)
 
@@ -524,6 +524,37 @@ def test_export_v2_input_migrates_to_v3(tmp_path: Path) -> None:
         assert "plu" not in profile
         assert "source" in profile
         assert profile["mapping"] in raw["mappings"]
+
+
+def test_v3_fixed_selection_and_v4_exclusions_remain_distinct(tmp_path: Path) -> None:
+    path = tmp_path / "settings-export.json"
+    data = settings_data()
+    path.write_text(json.dumps({"version": 3, **data}), encoding="utf-8")
+    legacy_profile = parse_settings(read_settings_export(path)).profiles["retail"]
+    assert legacy_profile.selected_products == (PRODUCT_1, PRODUCT_2)
+    assert not legacy_profile.excluded_products
+
+    retail = data["profiles"]["retail"]
+    retail.pop("selected_products")
+    retail["excluded_products"] = [PRODUCT_1]
+    retail["allow_zero_price"] = True
+    retail["product_groups"] = [PRODUCT_2]
+    retail["include_subgroups"] = True
+    export_settings(data, path)
+    profile = parse_settings(read_settings_export(path)).profiles["retail"]
+    assert profile.selected_products is None
+    assert profile.excluded_products == (PRODUCT_1,)
+    assert profile.allow_zero_price
+    assert profile.product_groups == (PRODUCT_2,)
+    assert profile.include_subgroups
+
+    path.write_text(json.dumps({"version": 3, **data}), encoding="utf-8")
+    with pytest.raises(ValueError, match="требуют формата экспорта версии 4"):
+        read_settings_export(path)
+
+    retail["selected_products"] = [PRODUCT_2]
+    with pytest.raises(ValueError, match="либо список товаров"):
+        export_settings(data, path)
 
 
 @pytest.mark.parametrize(

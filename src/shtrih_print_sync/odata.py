@@ -1,6 +1,7 @@
 """Чтение опубликованного ассортимента и цен из 1С."""
 
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from itertools import batched
 from uuid import UUID
@@ -33,6 +34,22 @@ EMPTY_GUID = str(UUID(int=0))
 UNF_SHELF_LIFE = "СрокГодности"
 UNF_SHELF_LIFE_UNIT = "ЕдиницаИзмеренияСрокаГодности"
 UNF_DESCRIPTION = "Комментарий"
+GROUP_FIELDS = {
+    "Ref_Key": "Edm.Guid",
+    "Parent_Key": "Edm.Guid",
+    "IsFolder": "Edm.Boolean",
+}
+
+
+@dataclass(frozen=True)
+class ProductGroup:
+    key: str
+    title: str
+    parent: str
+
+
+def has_product_hierarchy(fields: Mapping[str, str | None]) -> bool:
+    return all(fields.get(key) == kind for key, kind in GROUP_FIELDS.items())
 
 
 async def read_rows(
@@ -351,33 +368,137 @@ async def read_catalog_products(infobase: Infobase, profile: Profile) -> list[Ro
         if profile.entity == UNF_CATALOG
         else ()
     )
+    odata_filter = profile.filter
+    allowed_groups: set[str] | None = None
+    if profile.product_groups:
+        groups = await read_product_groups(infobase, profile.entity, profile.name)
+        allowed_groups = resolve_groups(
+            groups, profile.product_groups, profile.include_subgroups
+        )
+        product_fields.extend(
+            field for field in ("Parent_Key", "IsFolder") if field not in product_fields
+        )
+        odata_filter = f"({odata_filter}) and (IsFolder eq false)"
     if profile.selected_products is None:
-        return await read_rows(
+        if profile.excluded_products and "Ref_Key" not in product_fields:
+            product_fields.append("Ref_Key")
+        rows = await read_rows(
             infobase,
             profile.entity,
             product_fields,
-            profile.filter,
+            odata_filter,
             optional_fields=optional_fields,
         )
     else:
-        selection = set(profile.selected_products)
         rows = await read_matching_rows(
             infobase,
             profile.entity,
             [*product_fields, "Ref_Key"],
-            profile.filter,
+            odata_filter,
             [f"Ref_Key eq guid'{key}'" for key in profile.selected_products],
             optional_fields=optional_fields,
         )
-        found = {str(UUID(product_key(row["Ref_Key"]))) for row in rows}
-        if found - selection:
-            raise ValueError("1С вернула товары вне сохранённого выбора.")
-        if missing := selection - found:
-            raise ValueError(
-                f"Не найдены выбранные товары: {len(missing)}. "
-                "Откройте ассортимент и обновите список."
-            )
-        return rows
+    if allowed_groups is not None:
+        rows = products_in_groups(rows, allowed_groups)
+    if profile.selected_products is not None:
+        _check_selected_products(rows, profile.selected_products)
+    return rows
+
+
+def _check_selected_products(rows: list[Row], selected: tuple[str, ...]) -> None:
+    selection = set(selected)
+    found = {str(UUID(product_key(row["Ref_Key"]))) for row in rows}
+    if found - selection:
+        raise ValueError("1С вернула товары вне сохранённого выбора.")
+    if missing := selection - found:
+        raise ValueError(
+            f"Не найдены выбранные товары: {len(missing)}. "
+            "Откройте ассортимент и обновите список."
+        )
+
+
+async def read_product_groups(
+    infobase: Infobase, entity: str, name: str
+) -> list[ProductGroup]:
+    try:
+        metadata = await infobase.entity_type_for_set(entity)
+    except AssertionError:
+        raise ValueError("1С не вернула корректные метаданные OData.") from None
+    fields = {field.name: field.type for field in metadata.properties}
+    if not has_product_hierarchy(fields):
+        raise ValueError("Публикация 1С не содержит иерархию этого справочника.")
+    condition = "IsFolder eq true"
+    if fields.get("DeletionMark") == "Edm.Boolean":
+        condition += " and DeletionMark eq false"
+    rows = await read_rows(infobase, entity, [*GROUP_FIELDS, name], condition)
+    groups: dict[str, ProductGroup] = {}
+    for row in rows:
+        key = str(UUID(product_key(row["Ref_Key"])))
+        parent = str(UUID(product_key(row["Parent_Key"])))
+        title = row[name]
+        if (
+            row["IsFolder"] is not True
+            or key == EMPTY_GUID
+            or key in groups
+            or not isinstance(title, str)
+            or not title.strip()
+        ):
+            raise ValueError("1С вернула некорректную группу товаров.")
+        groups[key] = ProductGroup(key, title.strip(), parent)
+    return list(groups.values())
+
+
+def resolve_groups(
+    groups: Sequence[ProductGroup], selected: tuple[str, ...], include_subgroups: bool
+) -> set[str]:
+    product_group_paths(groups)
+    allowed = set(selected)
+    if missing := allowed.difference(group.key for group in groups):
+        raise ValueError(
+            f"Не найдены выбранные группы: {len(missing)}. "
+            "Откройте ассортимент и обновите список."
+        )
+    if include_subgroups:
+        children: dict[str, list[str]] = {}
+        for group in groups:
+            children.setdefault(group.parent, []).append(group.key)
+        pending = list(allowed)
+        while pending:
+            for child in children.get(pending.pop(), ()):
+                if child not in allowed:
+                    allowed.add(child)
+                    pending.append(child)
+    return allowed
+
+
+def product_group_paths(groups: Sequence[ProductGroup]) -> dict[str, str]:
+    by_key = {group.key: group for group in groups}
+    paths: dict[str, str] = {}
+    for group in groups:
+        remaining: list[ProductGroup] = []
+        seen: set[str] = set()
+        key = group.key
+        while key in by_key and key not in paths:
+            if key in seen:
+                raise ValueError("1С вернула циклическую иерархию групп товаров.")
+            seen.add(key)
+            current = by_key[key]
+            remaining.append(current)
+            key = current.parent
+        path = paths.get(key, "")
+        for current in reversed(remaining):
+            path = f"{path} / {current.title}" if path else current.title
+            paths[current.key] = path
+    return paths
+
+
+def products_in_groups(rows: list[Row], allowed_groups: set[str]) -> list[Row]:
+    return [
+        row
+        for row in rows
+        if row["IsFolder"] is False
+        and str(UUID(product_key(row["Parent_Key"]))) in allowed_groups
+    ]
 
 
 async def read_catalog(
@@ -390,6 +511,22 @@ async def read_catalog(
 ) -> CatalogResult:
     with step(trace, "Чтение номенклатуры"):
         rows = await read_catalog_products(infobase, profile)
+    excluded: dict[str, str] = {}
+    if profile.excluded_products:
+        excluded_keys = set(profile.excluded_products)
+        included = []
+        for row in rows:
+            key = str(UUID(product_key(row["Ref_Key"])))
+            if key in excluded_keys:
+                excluded[key] = str(row[profile.name])
+            else:
+                included.append(row)
+        rows = included
+        if excluded and not rows:
+            raise ValueError(
+                f"После исключений не осталось товаров для выгрузки. "
+                f"Исключено вручную: {len(excluded)}."
+            )
     entries: list[tuple[str, Row]] = []
     unf_price = (
         profile.prices is not None
@@ -446,8 +583,12 @@ async def read_catalog(
 
     with step(trace, "Проверка ассортимента"):
         result = validate_products(profile, entries, codes, prices, wrong_units)
-        if unassigned:
-            result = CatalogResult(result.products, [*result.skipped, *unassigned])
+        result = CatalogResult(
+            result.products,
+            [*result.skipped, *unassigned],
+            tuple(excluded.values()),
+            len(profile.excluded_products) - len(excluded),
+        )
     if trace:
         trace.note(f"Готово товаров: {len(result.products)}.")
         if result.skipped:
@@ -503,19 +644,20 @@ def validate_products(
                     f"ПЛУ {plu} «{name.strip()}»: цена указана не за килограмм"
                 )
                 continue
-            allow_zero = profile.missing_price is MissingPrice.ZERO
-            if not allow_zero and (
-                price is None or (isinstance(price, str) and not price.strip())
-            ):
+            legacy_zero = profile.missing_price is MissingPrice.ZERO
+            if price is None or (isinstance(price, str) and not price.strip()):
                 reason = (
                     "не найдена цена по выбранному виду и отбору"
                     if profile.prices
                     else "не указана цена за кг"
                 )
-                if profile.missing_price is MissingPrice.SKIP:
+                if legacy_zero:
+                    price = 0
+                elif profile.missing_price is MissingPrice.SKIP:
                     skipped.append(f"ПЛУ {plu} «{name.strip()}»: {reason}")
                     continue
-                raise ValueError(f"{reason.capitalize()}.")
+                else:
+                    raise ValueError(f"{reason.capitalize()}.")
             label_name = name.strip()
             if profile.shorten_names and len(label_name) > LABEL_NAME_LENGTH:
                 label_name = label_name[: LABEL_NAME_LENGTH - 3].rstrip() + "..."
@@ -533,7 +675,9 @@ def validate_products(
                     plu,
                     code,
                     label_name,
-                    price_to_kopecks(price, allow_zero=allow_zero),
+                    price_to_kopecks(
+                        price, allow_zero=legacy_zero or profile.allow_zero_price
+                    ),
                     shelf_life,
                     description,
                 )
