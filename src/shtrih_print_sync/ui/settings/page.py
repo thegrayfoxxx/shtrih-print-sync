@@ -13,8 +13,6 @@ from uuid import uuid4
 from filelock import Timeout
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
-    QApplication,
-    QCheckBox,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -26,7 +24,6 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMessageBox,
-    QPlainTextEdit,
     QScrollArea,
     QTabWidget,
     QVBoxLayout,
@@ -34,17 +31,12 @@ from PySide6.QtWidgets import (
 )
 
 from ... import admin
-from ...application.results import ScalePlanOutcome
 from ...application.settings_service import SettingsService
-from ...catalog import CatalogResult, bounded_integer
+from ...catalog import CatalogResult
 from ...config import (
     DEFAULT_SOURCE_ID,
-    DEFAULT_UDP_READ_RETRIES,
-    MAX_UDP_READ_RETRIES,
     Profile,
-    Scale,
     ScaleTransport,
-    Settings,
     bind_profile,
     load_profile,
     load_scale,
@@ -66,7 +58,6 @@ from ...jobs import (
 )
 from ...local import CLEANUP_WARNING, LocalSettings
 from ...odata import UNF_PRICES
-from ...presentation.formatting import format_write_plan
 from ...profile_discovery import PublishedSchema, discover_schema
 from ...profile_wizard import (
     CatalogPreview,
@@ -77,30 +68,21 @@ from ...profile_wizard import (
 from ...scale import ScaleError
 from ...settings_map import (
     ScaleMapAction,
-    ScaleMapCheck,
     ScaleMapCheckStatus,
-    scale_map_entries,
+    ScaleMapChoice,
 )
 from ...settings_transfer import export_settings, read_settings_export
 from .auth import Access
 from .forms import FormTools
 from .maintenance import Maintenance
 from .scale_groups import ScaleGroups
+from .scales import Scales
 from .sources import Sources
 
 PROFILE_FIELDS = (
     ("filter", "Отбор товаров OData"),
     ("long_names", "Длинные названия (shorten — разрешить сокращение)"),
     ("prices_filter", "Отбор цен OData (необязательно)"),
-)
-SCALE_FIELDS = (
-    ("name", "Название на экране кассира"),
-    ("host", "IPv4-адрес весов"),
-    ("port", "Порт весов"),
-)
-SCALE_ADVANCED_FIELDS = (
-    ("local_port", "Локальный порт (0 — автоматически)"),
-    ("timeout", "Таймаут ответа весов (сек.)"),
 )
 SCALE_TRANSPORT_NAMES = {
     ScaleTransport.UDP.value: "Прямой UDP",
@@ -125,7 +107,6 @@ class SettingsPage(QWidget, FormTools):
             max_workers=1, thread_name_prefix="settings"
         )
         self._job: Future[tuple[Any, str, Exception | None]] | None = None
-        self._scale_report = ""
         self._show_result: Callable[[Any], None] | None = None
         self._job_error: QLabel | None = None
         self._on_failure: Callable[[], None] | None = None
@@ -140,7 +121,6 @@ class SettingsPage(QWidget, FormTools):
         self._wizard_profile: str | None = None
         self._wizard_source: str | None = None
         self._wizard_mapping: str | None = None
-        self._editing_scale: str | None = None
         self._status = QLabel()
         self._operation_error = self._error_label()
         self.scale_groups = ScaleGroups(
@@ -200,6 +180,31 @@ class SettingsPage(QWidget, FormTools):
             is_running=lambda: self._running,
             open_section=self.open_section,
         )
+        self.scales = Scales(
+            service=self.service,
+            persist=self._persist,
+            saved=self._saved,
+            confirm_removal=lambda message: self._confirm_removal(message),
+            set_error=self._set_error,
+            update_actions_enabled=self._update_actions_enabled,
+            mark_form_edited=self._mark_form_edited,
+            form_open=self._form_open,
+            snapshot_secrets=lambda: self._snapshot_secrets(),
+            start_read=self._start_read,
+            record_check=self._record_check,
+            update_setup_route=self._update_setup_route,
+            profile_title=self._profile_title,
+            edited_forms=self._edited_forms,
+            directory=storage.path.parent,
+            status=self._status,
+            dialog_parent=self,
+            open_groups=self.scale_groups._open_scale_groups,
+            last_report=lambda: self.maintenance._last_report,
+            scroll=lambda: self._scales_scroll,
+            map_enabled=lambda: self._map_button.isEnabled(),
+            route=self._route_map,
+        )
+        self.scale_groups._build_scale_groups_dialog()
         self._build()
         self.auth._lock()
 
@@ -274,7 +279,7 @@ class SettingsPage(QWidget, FormTools):
         self._map_button.setToolTip(
             "Открыть карту сохранённых весов и проверок без обращения к 1С и весам."
         )
-        self._map_button.clicked.connect(self._open_scale_map)
+        self._map_button.clicked.connect(self.scales._open_scale_map)
         route_row.addWidget(self._map_button)
         editor.addLayout(route_row)
         self._tabs = QTabWidget()
@@ -286,7 +291,7 @@ class SettingsPage(QWidget, FormTools):
             "Ассортимент", "catalog", self._build_profiles_panel()
         )
         self._scales_tab, self._scales_scroll = self._add_scrollable_tab(
-            "Весы", "scale", self._build_scales_panel()
+            "Весы", "scale", self.scales._build_scales_panel()
         )
         self._maintenance_tab = self._tabs.addTab(
             self._build_maintenance_panel(), glyph_icon("settings"), "Обслуживание"
@@ -537,306 +542,6 @@ class SettingsPage(QWidget, FormTools):
         self._profile_list.itemSelectionChanged.connect(self._preview_box.hide)
         return panel
 
-    def _build_scales_panel(self) -> QFrame:
-        panel, layout = self._panel("Весы")
-        self._scale_hint = QLabel()
-        self._scale_hint.setWordWrap(True)
-        self._scale_hint.setObjectName("subtitle")
-        layout.addWidget(self._scale_hint)
-        actions = QVBoxLayout()
-        actions.setContentsMargins(0, 0, 0, 0)
-        actions.setSpacing(6)
-
-        management = QHBoxLayout()
-        self._scale_add = icon_button("Добавить весы…", "add", "primaryButton")
-        self._scale_add.clicked.connect(lambda: self._open_scale_form(None))
-        management.addWidget(self._scale_add)
-        edit = icon_button("Изменить…", "edit", "secondaryButton")
-        edit.clicked.connect(self._edit_scale)
-        management.addWidget(edit)
-        self._scale_groups_button = icon_button(
-            "Группы весов…", "select", "secondaryButton"
-        )
-        self._scale_groups_button.setObjectName("scaleGroupsButton")
-        self._scale_groups_button.setToolTip(
-            "Именованные группы сохранённых весов. Настройка не запускает выгрузку."
-        )
-        self._scale_groups_button.clicked.connect(self.scale_groups._open_scale_groups)
-        management.addWidget(self._scale_groups_button)
-        management.addStretch(1)
-        actions.addLayout(management)
-
-        checks = QHBoxLayout()
-        self._scale_check = icon_button("Проверить связь", "diagnostics")
-        self._scale_check.setToolTip("Проверить, отвечают ли весы. Данные не меняются.")
-        self._scale_check.clicked.connect(self._check_selected_scale)
-        checks.addWidget(self._scale_check)
-        self._scale_plan = icon_button("План записи…", "view", "secondaryButton")
-        self._scale_plan.setToolTip(
-            "Сравнить товары и цены из 1С с каталогом выбранных весов без записи."
-        )
-        self._scale_plan.clicked.connect(self._run_write_plan)
-        checks.addWidget(self._scale_plan)
-        self._scale_diagnose = icon_button("Диагностика связи…", "diagnostics")
-        self._scale_diagnose.setToolTip(
-            "Прочитать существующий ПЛУ без записи и получить подробный отчёт."
-        )
-        self._scale_diagnose.clicked.connect(self._open_scale_diagnostics)
-        checks.addWidget(self._scale_diagnose)
-        checks.addStretch(1)
-        actions.addLayout(checks)
-
-        confirmation = QHBoxLayout()
-        self._label_check = icon_button("Подтвердить контрольную этикетку…", "success")
-        self._label_check.clicked.connect(self._confirm_control_label)
-        confirmation.addWidget(self._label_check)
-        confirmation.addStretch(1)
-        remove = icon_button("Удалить из программы", "remove", "dangerButton")
-        remove.clicked.connect(self._remove_scale)
-        confirmation.addWidget(remove)
-        actions.addLayout(confirmation)
-        layout.addLayout(actions)
-
-        self._scale_list = QListWidget()
-        self._scale_list.setMinimumHeight(110)
-        self._scale_list.itemSelectionChanged.connect(self._update_actions_enabled)
-        layout.addWidget(self._scale_list, 1)
-
-        self._write_plan_dialog = QDialog(self)
-        self._write_plan_dialog.setWindowTitle("План записи без изменений на весах")
-        self._write_plan_dialog.resize(480, 300)
-        plan_layout = QVBoxLayout(self._write_plan_dialog)
-        self._write_plan_output = QPlainTextEdit()
-        self._write_plan_output.setReadOnly(True)
-        plan_layout.addWidget(self._write_plan_output)
-        plan_buttons = QHBoxLayout()
-        copy_plan = icon_button("Скопировать план", "copy", "secondaryButton")
-        copy_plan.clicked.connect(
-            lambda: QApplication.clipboard().setText(
-                self._write_plan_output.toPlainText()
-            )
-        )
-        plan_buttons.addWidget(copy_plan)
-        plan_buttons.addStretch()
-        close_plan = icon_button("Закрыть", "back")
-        close_plan.clicked.connect(self._write_plan_dialog.accept)
-        plan_buttons.addWidget(close_plan)
-        plan_layout.addLayout(plan_buttons)
-
-        self.scale_groups._build_scale_groups_dialog()
-
-        self._scale_form = QWidget()
-        form = self._form(self._scale_form)
-        self._scale_edits: dict[str, QLineEdit] = {}
-        for key, label in SCALE_FIELDS:
-            edit_field = QLineEdit()
-            form.addRow(label, edit_field)
-            self._scale_edits[key] = edit_field
-        self._scale_transport = QComboBox()
-        for transport, name in SCALE_TRANSPORT_NAMES.items():
-            self._scale_transport.addItem(name, transport)
-        form.addRow("Способ связи", self._scale_transport)
-        self._scale_profile = QComboBox()
-        form.addRow("Ассортимент", self._scale_profile)
-        self._scale_enabled = QComboBox()
-        self._scale_enabled.addItems(["Да", "Нет"])
-        form.addRow("Включить в выгрузку", self._scale_enabled)
-        self._scale_password = QLineEdit()
-        self._scale_password.setEchoMode(QLineEdit.EchoMode.Password)
-        for field in (
-            self._scale_password,
-            *self._scale_edits.values(),
-        ):
-            field.textChanged.connect(lambda _text: self._mark_form_edited("scale"))
-        self._scale_profile.currentTextChanged.connect(
-            lambda _text: self._mark_form_edited("scale")
-        )
-        self._scale_transport.currentIndexChanged.connect(
-            lambda _index: self._mark_form_edited("scale")
-        )
-        self._scale_enabled.currentTextChanged.connect(
-            lambda _text: self._mark_form_edited("scale")
-        )
-        form.addRow("Пароль (пусто — оставить прежний)", self._scale_password)
-
-        advanced = QWidget()
-        advanced_layout = QVBoxLayout(advanced)
-        advanced_layout.setContentsMargins(0, 0, 0, 0)
-        advanced_layout.setSpacing(10)
-
-        connection_group, connection_layout = self._scale_group("Связь")
-        connection_form = self._form()
-        for key, label in SCALE_ADVANCED_FIELDS:
-            edit_field = QLineEdit()
-            connection_form.addRow(label, edit_field)
-            self._scale_edits[key] = edit_field
-        self._scale_udp_read_retries = QComboBox()
-        for retries in range(MAX_UDP_READ_RETRIES + 1):
-            self._scale_udp_read_retries.addItem(str(retries), retries)
-        self._scale_udp_read_retries.setToolTip(
-            "Число дополнительных попыток для каждого запроса предварительной "
-            "проверки. 0 — без повторов. Команды записи не повторяются."
-        )
-        self._scale_udp_read_retries.currentIndexChanged.connect(
-            lambda _index: self._mark_form_edited("scale")
-        )
-        self._scale_transport.currentIndexChanged.connect(
-            lambda _index: self._scale_udp_read_retries.setEnabled(
-                self._scale_transport.currentData() == ScaleTransport.UDP.value
-            )
-        )
-        connection_form.addRow(
-            "Повторы чтения при таймауте UDP", self._scale_udp_read_retries
-        )
-        connection_layout.addLayout(connection_form)
-        advanced_layout.addWidget(connection_group)
-
-        writing_group, writing_layout = self._scale_group("Запись на весы")
-        self._scale_batch = QCheckBox("Записывать товары блоками")
-        self._scale_batch.setToolTip(
-            "Записывать изменённые товары группами до шести, строки описаний "
-            "группами до восьми."
-        )
-        self._scale_batch.toggled.connect(
-            lambda _checked: self._mark_form_edited("scale")
-        )
-        writing_layout.addWidget(self._scale_batch)
-        self._scale_fast_load = QCheckBox("Использовать режим быстрой загрузки")
-        self._scale_fast_load.setToolTip(
-            "На время записи и сверки весы приостанавливают взвешивание и печать. "
-            "Для массовой выгрузки можно сочетать с записью блоками."
-        )
-        self._scale_fast_load.toggled.connect(
-            lambda _checked: self._mark_form_edited("scale")
-        )
-        writing_layout.addWidget(self._scale_fast_load)
-        self._scale_fast_load_warning = QLabel(
-            "Внимание: на время записи и сверки весы приостанавливают взвешивание "
-            "и печать. Для массовой выгрузки режим можно сочетать с записью "
-            "блоками. Если связь прервётся и режим не выключится автоматически, "
-            "нажмите «Отмена» на весах. Настройка действует только для этих весов."
-        )
-        self._scale_fast_load_warning.setObjectName("detail")
-        self._scale_fast_load_warning.setTextFormat(Qt.TextFormat.PlainText)
-        self._scale_fast_load_warning.setWordWrap(True)
-        self._scale_fast_load_warning.hide()
-        self._scale_fast_load.toggled.connect(self._scale_fast_load_warning.setVisible)
-        writing_layout.addWidget(self._scale_fast_load_warning)
-        self._scale_upload_shelf_life = QCheckBox("Выгружать срок годности")
-        self._scale_upload_shelf_life.setToolTip(
-            "Если выключено или 1С не вернула срок, у существующих ПЛУ "
-            "срок годности на весах сохраняется."
-        )
-        self._scale_upload_shelf_life.toggled.connect(
-            lambda _checked: self._mark_form_edited("scale")
-        )
-        writing_layout.addWidget(self._scale_upload_shelf_life)
-        self._scale_upload_descriptions = QCheckBox("Выгружать описания товаров")
-        self._scale_upload_descriptions.setToolTip(
-            "Требуется раскладка с сообщениями. Приложение использует номер ПЛУ "
-            "как номер сообщения. Эти номера должны быть зарезервированы под "
-            "описания и не использоваться другими товарами."
-        )
-        self._scale_upload_descriptions.toggled.connect(
-            lambda _checked: self._mark_form_edited("scale")
-        )
-        writing_layout.addWidget(self._scale_upload_descriptions)
-        advanced_layout.addWidget(writing_group)
-
-        checks_group, checks_layout = self._scale_group("Проверки")
-        self._scale_verify_plu = QCheckBox("Сверять ПЛУ после записи")
-        self._scale_verify_messages = QCheckBox("Сверять описания после записи")
-        for checkbox in (self._scale_verify_plu, self._scale_verify_messages):
-            checkbox.setToolTip(
-                "Без сверки результат определяется по ответу весов на команду записи."
-            )
-            checkbox.toggled.connect(lambda _checked: self._mark_form_edited("scale"))
-            checks_layout.addWidget(checkbox)
-        self._scale_verify_messages.setToolTip(
-            "Доступно при включённой выгрузке описаний товаров. Без сверки результат "
-            "определяется по ответу весов на команду записи."
-        )
-        self._scale_verify_messages.setEnabled(False)
-        self._scale_upload_descriptions.toggled.connect(
-            self._scale_verify_messages.setEnabled
-        )
-        self._scale_verify_item_code = QCheckBox("Проверять уникальность кода товара")
-        self._scale_verify_item_code.setToolTip(
-            "Искать код товара в каталоге весов перед записью. Если снять галочку, "
-            "проверка занятой ячейки ПЛУ останется, но один и тот же код может "
-            "оказаться в разных ячейках."
-        )
-        self._scale_verify_item_code.toggled.connect(
-            lambda _checked: self._mark_form_edited("scale")
-        )
-        checks_layout.addWidget(self._scale_verify_item_code)
-        self._scale_lookup_new_only = QCheckBox(
-            "Искать код товара только для новых ПЛУ"
-        )
-        self._scale_lookup_new_only.setToolTip(
-            "Если в ячейке ПЛУ уже записан правильный код, пропустить поиск по "
-            "всей базе. Для пустых ячеек поиск по коду выполняется всегда."
-        )
-        self._scale_lookup_new_only.toggled.connect(
-            lambda _checked: self._mark_form_edited("scale")
-        )
-        checks_layout.addWidget(self._scale_lookup_new_only)
-        self._scale_verify_item_code.toggled.connect(
-            self._scale_lookup_new_only.setEnabled
-        )
-        advanced_layout.addWidget(checks_group)
-
-        self._scale_advanced_button = icon_button(
-            "Расширенные параметры весов", "settings"
-        )
-        self._scale_advanced_button.setCheckable(True)
-        self._scale_advanced_button.toggled.connect(advanced.setVisible)
-        form.addRow(self._scale_advanced_button)
-        form.addRow(advanced)
-        advanced.hide()
-        form.addRow(
-            self._form_buttons("Сохранить весы", self._save_scale, self._cancel_scale)
-        )
-        self._scale_error = self._error_label()
-        layout.addWidget(self._scale_form)
-        layout.addWidget(self._scale_error)
-        self._scale_form.hide()
-        self._scale_diagnostics = QWidget()
-        diagnostic_layout = QVBoxLayout(self._scale_diagnostics)
-        self._diagnostic_target = QLabel()
-        self._diagnostic_target.setTextFormat(Qt.TextFormat.PlainText)
-        self._diagnostic_target.setWordWrap(True)
-        diagnostic_layout.addWidget(self._diagnostic_target)
-        diagnostic_form = self._form()
-        self._diagnostic_plu = QLineEdit()
-        self._diagnostic_plu.setPlaceholderText(
-            "Номер товара, уже записанного на весах"
-        )
-        self._diagnostic_plu.returnPressed.connect(self._run_scale_diagnostics)
-        diagnostic_form.addRow("Существующий ПЛУ", self._diagnostic_plu)
-        diagnostic_form.addRow(
-            self._form_buttons(
-                "Проверить без записи",
-                self._run_scale_diagnostics,
-                self._scale_diagnostics.hide,
-            )
-        )
-        diagnostic_layout.addLayout(diagnostic_form)
-        self._diagnostic_output = QPlainTextEdit()
-        self._diagnostic_output.setReadOnly(True)
-        self._diagnostic_output.setMaximumHeight(210)
-        diagnostic_layout.addWidget(self._diagnostic_output)
-        self._diagnostic_copy = icon_button("Скопировать отчёт", "copy")
-        self._diagnostic_copy.setEnabled(False)
-        self._diagnostic_copy.clicked.connect(
-            lambda: QApplication.clipboard().setText(self._scale_report)
-        )
-        diagnostic_layout.addWidget(self._diagnostic_copy)
-        layout.addWidget(self._scale_diagnostics)
-        self._scale_diagnostics.hide()
-        self._scale_list.itemSelectionChanged.connect(self._scale_diagnostics.hide)
-        return panel
-
     def _build_transfer_panel(self) -> QFrame:
         panel, layout = self._panel("Перенос настроек")
         hint = QLabel(
@@ -906,10 +611,10 @@ class SettingsPage(QWidget, FormTools):
         self._profile_form.hide()
         self._editing_profile = None
         self._set_error(self._profile_error, "")
-        self._scale_form.hide()
-        self._editing_scale = None
-        self._scale_password.clear()
-        self._set_error(self._scale_error, "")
+        self.scales._scale_form.hide()
+        self.scales._editing_scale = None
+        self.scales._scale_password.clear()
+        self._set_error(self.scales._scale_error, "")
         self.scale_groups._scale_groups_dialog.hide()
         self.scale_groups._editing_scale_group = None
         self._set_error(self.scale_groups._scale_group_error, "")
@@ -1296,419 +1001,11 @@ class SettingsPage(QWidget, FormTools):
         self._set_error(self._profile_error, "")
         self._saved("Ассортимент удалён из программы.")
 
-    def _open_scale_form(self, key: str | None) -> None:
-        if not self.service.profiles:
-            self._set_error(self._scale_error, "Сначала создайте ассортимент.")
-            return
-        if self._form_open() and self._scale_form.isHidden():
-            self._set_error(
-                self._scale_error, "Сначала сохраните или закройте открытую форму."
-            )
-            return
-        if not self._scale_form.isHidden():
-            if key == self._editing_scale:
-                self._scale_edits["name"].setFocus()
-            else:
-                self._set_error(
-                    self._scale_error,
-                    "Сначала сохраните или закройте текущую форму.",
-                )
-            return
-        try:
-            old = section(self.service.scales[key], key) if key else {}
-        except ValueError as error:
-            self._set_error(self._scale_error, str(error))
-            return
-        values: dict[str, Any] = {
-            "port": 1111,
-            "local_port": 0,
-            "timeout": 1.0,
-            "transport": ScaleTransport.UDP.value,
-            "batch_upload": False,
-            "fast_load": False,
-            "lookup_new_plu_only": False,
-            "udp_read_retries": DEFAULT_UDP_READ_RETRIES,
-            "upload_descriptions": False,
-            "upload_shelf_life": True,
-            "verify_item_code": True,
-            "verify_plu": True,
-            "verify_messages": True,
-            "profile": next(iter(self.service.profiles))
-            if len(self.service.profiles) == 1
-            else "",
-            **old,
-        }
-        values["enabled"] = "Да" if old.get("enabled", True) else "Нет"
-        self._editing_scale = key
-        self._scale_diagnostics.hide()
-        self._scale_transport.setCurrentIndex(
-            self._scale_transport.findData(values["transport"])
-        )
-        for field, edit in self._scale_edits.items():
-            edit.setText(str(values.get(field, "")))
-        self._scale_profile.clear()
-        self._scale_profile.addItem("Выберите ассортимент", "")
-        for profile in self.service.profiles:
-            self._scale_profile.addItem(self._profile_title(profile), profile)
-        self._scale_profile.setCurrentIndex(
-            max(0, self._scale_profile.findData(values["profile"]))
-        )
-        self._scale_enabled.setCurrentText(str(values["enabled"]))
-        self._scale_batch.setChecked(values["batch_upload"] is True)
-        self._scale_fast_load.setChecked(values["fast_load"] is True)
-        self._scale_fast_load_warning.setVisible(self._scale_fast_load.isChecked())
-        self._scale_upload_descriptions.setChecked(
-            values.get("upload_descriptions") is True
-        )
-        self._scale_upload_shelf_life.setChecked(
-            values.get("upload_shelf_life", True) is True
-        )
-        self._scale_lookup_new_only.setChecked(values["lookup_new_plu_only"] is True)
-        verify_item_code = values.get("verify_item_code", True) is True
-        self._scale_verify_item_code.setChecked(verify_item_code)
-        self._scale_lookup_new_only.setEnabled(verify_item_code)
-        self._scale_verify_plu.setChecked(values.get("verify_plu", True) is True)
-        self._scale_verify_messages.setChecked(
-            values.get("verify_messages", True) is True
-        )
-        self._scale_verify_messages.setEnabled(
-            self._scale_upload_descriptions.isChecked()
-        )
-        retries_index = self._scale_udp_read_retries.findData(
-            values["udp_read_retries"]
-        )
-        self._scale_udp_read_retries.setCurrentIndex(
-            retries_index if retries_index >= 0 else DEFAULT_UDP_READ_RETRIES
-        )
-        self._scale_udp_read_retries.setEnabled(
-            self._scale_transport.currentData() == ScaleTransport.UDP.value
-        )
-        self._scale_password.clear()
-        self._scale_advanced_button.setChecked(False)
-        self._edited_forms.discard("scale")
-        self._set_error(self._scale_error, "")
-        self._scale_form.show()
-        self._update_actions_enabled()
-        name_edit = self._scale_edits["name"]
-        name_edit.setFocus()
-        QTimer.singleShot(
-            0,
-            name_edit,
-            lambda: self._scales_scroll.ensureWidgetVisible(name_edit, 0, 72),
-        )
-
-    def _cancel_scale(self) -> None:
-        self._scale_form.hide()
-        self._editing_scale = None
-        self._scale_password.clear()
-        self._edited_forms.discard("scale")
-        self._set_error(self._scale_error, "")
-        self._update_actions_enabled()
-
-    def _save_scale(self) -> None:
-        key = self._editing_scale
-        try:
-            old = section(self.service.scales[key], key) if key else {}
-        except ValueError as error:
-            self._set_error(self._scale_error, str(error))
-            return
-        raw = {field: edit.text() for field, edit in self._scale_edits.items()}
-        raw["profile"] = self._scale_profile.currentData()
-        raw["enabled"] = self._scale_enabled.currentText()
-        before = self.service.pending.copy()
-        try:
-            transport = self._scale_transport.currentData()
-            if transport not in SCALE_TRANSPORT_NAMES:
-                raise ValueError("Выберите способ связи.")
-            if raw["profile"] not in self.service.profiles:
-                raise ValueError("Выберите ассортимент.")
-            name = key or f"scale_{uuid4().hex}"
-            password = self._scale_password.text()
-            if password and (
-                len(password) > 4 or not password.isascii() or not password.isdecimal()
-            ):
-                raise ValueError(
-                    "Пароль весов должен содержать от одной до четырёх цифр."
-                )
-            timeout_text = raw.get("timeout", "").strip() or "1.0"
-            try:
-                timeout = float(timeout_text.replace(",", "."))
-            except ValueError:
-                self._scale_advanced_button.setChecked(True)
-                raise ValueError(
-                    "Таймаут ответа весов должен быть числом секунд."
-                ) from None
-            if not 0.001 <= timeout <= 65.535:
-                self._scale_advanced_button.setChecked(True)
-                raise ValueError(
-                    "Таймаут ответа весов должен быть от 0.001 до 65.535 секунд."
-                )
-            try:
-                bounded_integer(raw["local_port"], "Локальный порт", 65535, minimum=0)
-            except ValueError:
-                self._scale_advanced_button.setChecked(True)
-                raise
-            entry: dict[str, Any] = {
-                **old,
-                **raw,
-                "transport": transport,
-                "timeout": timeout,
-                "enabled": raw["enabled"] == "Да",
-                "batch_upload": self._scale_batch.isChecked(),
-                "fast_load": self._scale_fast_load.isChecked(),
-                "lookup_new_plu_only": self._scale_lookup_new_only.isChecked(),
-                "verify_item_code": self._scale_verify_item_code.isChecked(),
-                "verify_plu": self._scale_verify_plu.isChecked(),
-                "verify_messages": self._scale_verify_messages.isChecked(),
-                "udp_read_retries": self._scale_udp_read_retries.currentData(),
-                "upload_descriptions": self._scale_upload_descriptions.isChecked(),
-                "upload_shelf_life": self._scale_upload_shelf_life.isChecked(),
-                "password_env": self.service.secret_ref(
-                    password, old.get("password_env")
-                ),
-            }
-            load_scale(name, entry, self.service.profiles)
-            self._persist(scales={**self.service.scales, name: entry})
-        except (OSError, ValueError) as error:
-            self.service.pending = before
-            self._set_error(self._scale_error, describe_error(error))
-            return
-        self._scale_form.hide()
-        self._editing_scale = None
-        self._scale_password.clear()
-        self._edited_forms.discard("scale")
-        self._set_error(self._scale_error, "")
-        self._saved("Весы сохранены.")
-        self._select_key(self._scale_list, name)
-
-    def _edit_scale(self) -> None:
-        key = self._selected_key(self._scale_list)
-        if key is not None:
-            self._open_scale_form(key)
-
-    def _remove_scale(self) -> None:
-        if self._form_open():
-            self._set_error(
-                self._scale_error, "Сначала сохраните или закройте открытую форму."
-            )
-            return
-        key = self._selected_key(self._scale_list)
-        if key is None:
-            return
-        if not self._confirm_removal("Удалить выбранные весы из программы?"):
-            return
-        try:
-            self._persist(
-                scales={
-                    name: scale
-                    for name, scale in self.service.scales.items()
-                    if name != key
-                },
-                scale_groups=self._scale_groups_without(key),
-            )
-        except (OSError, ValueError) as error:
-            self._set_error(self._scale_error, describe_error(error))
-            return
-        if self._editing_scale == key:
-            self._scale_form.hide()
-            self._editing_scale = None
-            self._edited_forms.discard("scale")
-        self._set_error(self._scale_error, "")
-        self._saved("Весы удалены из программы.")
-
-    def _scale_groups_without(self, key: str) -> dict[str, Any]:
-        groups: dict[str, Any] = {}
-        for group_key, entry in self.service.scale_groups.items():
-            if isinstance(entry, dict):
-                members = entry.get("members")
-                if isinstance(members, list):
-                    entry = {
-                        **entry,
-                        "members": [member for member in members if member != key],
-                    }
-            groups[group_key] = entry
-        return groups
-
     def _confirm_removal(self, text: str) -> bool:
         yes, no = QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No
         return (
             QMessageBox.question(self, "Подтвердите удаление", text, yes | no, no)
             == yes
-        )
-
-    def _read_settings_for_scale(self, key: str) -> Settings | None:
-        try:
-            entry = section(self.service.scales[key], key)
-            return parse_settings(
-                {
-                    "sources": self.service.sources,
-                    "mappings": self.service.mappings,
-                    "profiles": self.service.profiles,
-                    "scales": {key: {**entry, "enabled": True}},
-                }
-            )
-        except (KeyError, ValueError) as error:
-            self._set_error(self._scale_error, describe_error(error))
-            return None
-
-    def _selected_diagnostic_scale(self) -> Scale | None:
-        key = self._selected_key(self._scale_list)
-        if key is None or (settings := self._read_settings_for_scale(key)) is None:
-            return None
-        return settings.scales[key]
-
-    def _run_write_plan(self) -> None:
-        if not self._scale_plan.isEnabled():
-            return
-        key = self._selected_key(self._scale_list)
-        if key is None or (settings := self._read_settings_for_scale(key)) is None:
-            return
-        scale = settings.scales[key]
-        get_secret = self._snapshot_secrets()
-
-        def read(_: Trace) -> list[ScalePlanOutcome]:
-            return admin.plan_scales(
-                settings,
-                [key],
-                get_secret,
-                diagnostics_directory=self.storage.path.parent,
-            )
-
-        def show(results: list[ScalePlanOutcome]) -> None:
-            (outcome,) = results
-            self._write_plan_output.setPlainText(format_write_plan(outcome))
-            self._status.setText(
-                "План записи не построен."
-                if outcome.error
-                else "Данные на весах не изменились."
-            )
-            self._write_plan_dialog.open()
-
-        self._start_read(
-            f"{scale.name}: сверяем товары и цены без записи…",
-            read,
-            show,
-            error_label=self._scale_error,
-            transport=scale.transport.value,
-        )
-
-    def _check_selected_scale(self) -> None:
-        key = self._selected_key(self._scale_list)
-        scale = self._selected_diagnostic_scale()
-        if key is None or scale is None:
-            return
-        get_secret = self._snapshot_secrets()
-
-        def read(trace: Trace) -> int:
-            with admin.operation_lock("exchange"):
-                return admin.check_scale(
-                    scale, get_secret(scale.password_env), trace=trace
-                )
-
-        def show(capacity: int) -> None:
-            self.service.checked_scales.add(key)
-            self._record_check("scale", key, ScaleMapCheckStatus.PASSED)
-            self._update_actions_enabled()
-            self._status.setText(
-                f"{scale.name}: на связи, вместимость — {capacity} ПЛУ."
-            )
-
-        def failed() -> None:
-            self.service.checked_scales.discard(key)
-            self._record_check(
-                "scale",
-                key,
-                ScaleMapCheckStatus.FAILED,
-                self._scale_error.text() or "Проверка не пройдена",
-            )
-            self._update_actions_enabled()
-
-        self.service.checked_scales.discard(key)
-        self._record_check("scale", key, ScaleMapCheckStatus.PENDING)
-        self._update_actions_enabled()
-        self._start_read(
-            "Проверка связи с весами…",
-            read,
-            show,
-            error_label=self._scale_error,
-            on_failure=failed,
-            transport=scale.transport.value,
-        )
-
-    def _confirm_control_label(self) -> None:
-        key = self._selected_key(self._scale_list)
-        if not self._label_check.isEnabled() or key is None:
-            return
-        yes, no = QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No
-        if (
-            QMessageBox.question(
-                self,
-                "Подтверждение контрольной этикетки",
-                "Программа не печатает этикетки. Выгрузите тестовый ассортимент "
-                "обычной кнопкой, затем напечатайте этикетку на выбранных весах. "
-                "Сверьте название и цену за кг, отсканируйте этикетку на кассе и "
-                "проверьте, что распознан тот же товар.\n\n"
-                "Вы выполнили эту проверку для выбранных весов?",
-                yes | no,
-                no,
-            )
-            == yes
-        ):
-            self.service.checked_labels.add(key)
-            self._record_check("label", key, ScaleMapCheckStatus.PASSED)
-            self._update_setup_route()
-            self._status.setText("Контрольная этикетка отмечена как проверенная.")
-
-    def _open_scale_diagnostics(self) -> None:
-        scale = self._selected_diagnostic_scale()
-        if scale is None:
-            return
-        transport = SCALE_TRANSPORT_NAMES[scale.transport.value]
-        self._diagnostic_target.setText(
-            f"{scale.name} · {transport}. Укажите существующий ПЛУ: программа "
-            "прочитает запись на весах и подготовит отчёт. Данные не изменятся."
-        )
-        self._diagnostic_output.clear()
-        self._diagnostic_copy.setEnabled(False)
-        self._scale_diagnostics.show()
-        self._diagnostic_plu.setFocus()
-
-    def _run_scale_diagnostics(self) -> None:
-        scale = self._selected_diagnostic_scale()
-        if scale is None:
-            return
-        try:
-            plu = bounded_integer(self._diagnostic_plu.text().strip(), "ПЛУ", 65535)
-        except ValueError as error:
-            self._set_error(self._scale_error, str(error))
-            return
-        get_secret = self._snapshot_secrets()
-        self._diagnostic_output.clear()
-        self._diagnostic_copy.setEnabled(False)
-
-        def read(trace: Trace) -> str:
-            trace.note(
-                f"Порт весов: {scale.port}. Локальный порт: {scale.local_port or 'авто'}.",
-                plu=plu,
-            )
-            with admin.operation_lock("exchange"):
-                return admin.diagnose_scale(
-                    scale, get_secret(scale.password_env), plu, trace=trace
-                )
-
-        def show(text: str) -> None:
-            self._scale_report = self.maintenance._last_report
-            self._diagnostic_output.setPlainText(text)
-            self._diagnostic_copy.setEnabled(bool(self._scale_report))
-            self._status.clear()
-
-        self._start_read(
-            "Диагностика связи с весами…",
-            read,
-            show,
-            error_label=self._scale_error,
-            on_failure=lambda: show("Диагностика прервана. См. сообщение об ошибке."),
-            transport=scale.transport.value,
         )
 
     def _mark_form_edited(self, form: str) -> None:
@@ -1718,7 +1015,7 @@ class SettingsPage(QWidget, FormTools):
         return not (
             self.sources._source_form.isHidden()
             and self._profile_form.isHidden()
-            and self._scale_form.isHidden()
+            and self.scales._scale_form.isHidden()
             and self._wizard.isHidden()
             and self.sources._mapping_dialog is None
         )
@@ -1815,25 +1112,25 @@ class SettingsPage(QWidget, FormTools):
             enabled and selected_mapping and self.sources._source_form.isHidden()
         )
         self._profile_wizard_button.setVisible(self._profile_form.isHidden())
-        self._scale_add.setVisible(self._scale_form.isHidden())
-        self._scale_add.setEnabled(enabled and bool(self.service.profiles))
-        self._scale_groups_button.setEnabled(enabled)
-        scale_key = self._selected_key(self._scale_list)
+        self.scales._scale_add.setVisible(self.scales._scale_form.isHidden())
+        self.scales._scale_add.setEnabled(enabled and bool(self.service.profiles))
+        self.scales._scale_groups_button.setEnabled(enabled)
+        scale_key = self._selected_key(self.scales._scale_list)
         can_check = enabled and scale_key is not None
-        self._scale_check.setEnabled(can_check)
-        self._scale_plan.setEnabled(can_check and has_source)
-        self._scale_diagnose.setEnabled(can_check)
+        self.scales._scale_check.setEnabled(can_check)
+        self.scales._scale_plan.setEnabled(can_check and has_source)
+        self.scales._scale_diagnose.setEnabled(can_check)
         scale = self.service.scales.get(scale_key) if scale_key is not None else None
-        self._label_check.setEnabled(
+        self.scales._label_check.setEnabled(
             enabled
             and scale_key in self.service.checked_scales
             and isinstance(scale, dict)
             and scale.get("enabled", True)
         )
-        self._label_check.setToolTip(
+        self.scales._label_check.setToolTip(
             "Отметить, что пробная этикетка напечатана и проверена на кассе. "
             "Кнопка ничего не печатает и не записывает на весы."
-            if self._label_check.isEnabled()
+            if self.scales._label_check.isEnabled()
             else "Сначала выберите включённые весы и проверьте связь."
         )
         self.sources._source_check.setEnabled(
@@ -1935,140 +1232,6 @@ class SettingsPage(QWidget, FormTools):
             state = self._check_state(status, message)
         self.service.check_marks[mark_key] = (status, timestamp, state)
 
-    def _map_check(self, kind: str, key: str | None, title: str) -> ScaleMapCheck:
-        mark = self.service.check_marks.get((kind, key)) if key else None
-        passed = key is not None and (
-            (kind == "source" and key in self.service.source_checked)
-            or (kind == "profile" and key in self.service.checked_profiles)
-            or (kind == "scale" and key in self.service.checked_scales)
-            or (kind == "label" and key in self.service.checked_labels)
-        )
-        if mark is None or (
-            passed
-            and mark[0] in (ScaleMapCheckStatus.STALE, ScaleMapCheckStatus.PENDING)
-        ):
-            if passed:
-                return ScaleMapCheck(
-                    title, "Проверено", status=ScaleMapCheckStatus.PASSED
-                )
-            return ScaleMapCheck(
-                title, "Не проверялись", status=ScaleMapCheckStatus.PENDING
-            )
-        status, timestamp, state = mark
-        return ScaleMapCheck(title, state, timestamp, status=status)
-
-    def _scale_map_checks(self) -> dict[str, tuple[ScaleMapCheck, ...]]:
-        checks: dict[str, tuple[ScaleMapCheck, ...]] = {}
-        for scale_id in self.service.scales:
-            raw = self.service.scales.get(scale_id)
-            profile_id: object = None
-            mapping_id: object = None
-            source_id: object = None
-            if isinstance(raw, Mapping):
-                profile_id = raw.get("profile")
-                raw_profile = (
-                    self.service.profiles.get(profile_id)
-                    if isinstance(profile_id, str)
-                    else None
-                )
-                if not isinstance(raw_profile, Mapping):
-                    raw_profile = None
-                if raw_profile is not None:
-                    mapping_id = raw_profile.get("mapping")
-                raw_mapping = (
-                    self.service.mappings.get(mapping_id)
-                    if isinstance(mapping_id, str)
-                    else None
-                )
-                mapping_source = (
-                    raw_mapping.get("source")
-                    if isinstance(raw_mapping, Mapping)
-                    else None
-                )
-                profile_source = (
-                    raw_profile.get("source") if raw_profile is not None else None
-                )
-                source_id = mapping_source or profile_source
-            checks[scale_id] = (
-                self._map_check(
-                    "source",
-                    source_id if isinstance(source_id, str) else None,
-                    "1С",
-                ),
-                self._map_check(
-                    "mapping_sample",
-                    mapping_id if isinstance(mapping_id, str) else None,
-                    "Сопоставление полей",
-                ),
-                self._map_check(
-                    "profile",
-                    profile_id if isinstance(profile_id, str) else None,
-                    "Ассортимент",
-                ),
-                self._map_check("scale", scale_id, "Весы"),
-                self._map_check("label", scale_id, "Контрольная этикетка"),
-            )
-        return checks
-
-    def _open_scale_map(self) -> None:
-        if not self._map_button.isEnabled():
-            return
-        entries = scale_map_entries(
-            self.service.sources,
-            self.service.mappings,
-            self.service.profiles,
-            self.service.scales,
-            self._scale_map_checks(),
-        )
-        choice = admin.show_scale_map(entries, self)
-        if choice is None:
-            return
-        scale_id = choice.entry.id
-        raw_scale = self.service.scales.get(scale_id)
-        if not isinstance(raw_scale, Mapping):
-            return
-        if choice.action is ScaleMapAction.PLAN:
-            if choice.entry.enabled and raw_scale.get("enabled", True) is not False:
-                self._tabs.setCurrentIndex(self._scales_tab)
-                self._select_key(self._scale_list, scale_id)
-                self._update_actions_enabled()
-                self._run_write_plan()
-            return
-        if choice.action is ScaleMapAction.SCALE:
-            self._tabs.setCurrentIndex(self._scales_tab)
-            self._select_key(self._scale_list, scale_id)
-            self._update_actions_enabled()
-            return
-        profile_id = raw_scale.get("profile")
-        raw_profile = (
-            self.service.profiles.get(profile_id)
-            if isinstance(profile_id, str)
-            else None
-        )
-        if not isinstance(raw_profile, Mapping):
-            self._tabs.setCurrentIndex(self._scales_tab)
-            self._select_key(self._scale_list, scale_id)
-            self._update_actions_enabled()
-            return
-        if choice.action is ScaleMapAction.ASSORTMENT:
-            self._tabs.setCurrentIndex(self._profiles_tab)
-            self._select_key(self._profile_list, str(profile_id))
-            self._update_actions_enabled()
-            return
-        mapping_id = raw_profile.get("mapping")
-        raw_mapping = (
-            self.service.mappings.get(mapping_id)
-            if isinstance(mapping_id, str)
-            else None
-        )
-        source_id = (
-            raw_mapping.get("source") if isinstance(raw_mapping, Mapping) else None
-        ) or raw_profile.get("source")
-        if isinstance(source_id, str) and source_id in self.service.sources:
-            self._tabs.setCurrentIndex(self._source_tab)
-            self._select_key(self.sources._source_list, source_id)
-            self._update_actions_enabled()
-
     def _sync_wizard_controls(self) -> None:
         in_wizard = (
             self._tabs.currentIndex() == self._profiles_tab
@@ -2097,7 +1260,7 @@ class SettingsPage(QWidget, FormTools):
             if not self.service.profiles
             else "Выберите ассортимент, чтобы посмотреть товары или изменить отбор."
         )
-        self._scale_hint.setText(
+        self.scales._scale_hint.setText(
             "Сначала создайте ассортимент на вкладке «Ассортимент»."
             if not self.service.profiles
             else "Добавьте весы и выберите, какой ассортимент на них выгружать."
@@ -2105,7 +1268,7 @@ class SettingsPage(QWidget, FormTools):
             else "Выберите весы, чтобы проверить связь или изменить настройки."
         )
         profile_key = self._selected_key(self._profile_list)
-        scale_key = self._selected_key(self._scale_list)
+        scale_key = self._selected_key(self.scales._scale_list)
 
         self._profile_list.clear()
         for key in self.service.profiles:
@@ -2120,7 +1283,7 @@ class SettingsPage(QWidget, FormTools):
             item.setToolTip(f"Источник 1С: {source_note}")
             self._profile_list.addItem(item)
 
-        self._scale_list.clear()
+        self.scales._scale_list.clear()
         for key, entry in self.service.scales.items():
             scale = entry if isinstance(entry, dict) else {}
             name = scale.get("name", key)
@@ -2137,12 +1300,12 @@ class SettingsPage(QWidget, FormTools):
             profile = self._profile_title(str(scale.get("profile", "")))
             item = QListWidgetItem(f"{name} · {profile} · {mode}{batch}{fast}{state}")
             item.setData(Qt.ItemDataRole.UserRole, key)
-            self._scale_list.addItem(item)
+            self.scales._scale_list.addItem(item)
 
         if profile_key is not None:
             self._select_key(self._profile_list, profile_key)
         if scale_key is not None:
-            self._select_key(self._scale_list, scale_key)
+            self._select_key(self.scales._scale_list, scale_key)
         self._update_actions_enabled()
         if not self.scale_groups._scale_groups_dialog.isHidden():
             self.scale_groups._refresh_scale_groups(
@@ -3194,6 +2357,56 @@ class SettingsPage(QWidget, FormTools):
     ) -> bool:
         return self.auth._secret_dialog(title, message, fields, action, apply)
 
+    def _route_map(self, choice: ScaleMapChoice) -> None:
+        scale_id = choice.entry.id
+        raw_scale = self.service.scales.get(scale_id)
+        if not isinstance(raw_scale, Mapping):
+            return
+        if choice.action is ScaleMapAction.PLAN:
+            if choice.entry.enabled and raw_scale.get("enabled", True) is not False:
+                self._tabs.setCurrentIndex(self._scales_tab)
+                self._select_key(self.scales._scale_list, scale_id)
+                self._update_actions_enabled()
+                self._run_write_plan()
+            return
+        if choice.action is ScaleMapAction.SCALE:
+            self._tabs.setCurrentIndex(self._scales_tab)
+            self._select_key(self.scales._scale_list, scale_id)
+            self._update_actions_enabled()
+            return
+        profile_id = raw_scale.get("profile")
+        raw_profile = (
+            self.service.profiles.get(profile_id)
+            if isinstance(profile_id, str)
+            else None
+        )
+        if not isinstance(raw_profile, Mapping):
+            self._tabs.setCurrentIndex(self._scales_tab)
+            self._select_key(self.scales._scale_list, scale_id)
+            self._update_actions_enabled()
+            return
+        if choice.action is ScaleMapAction.ASSORTMENT:
+            self._tabs.setCurrentIndex(self._profiles_tab)
+            self._select_key(self._profile_list, str(profile_id))
+            self._update_actions_enabled()
+            return
+        mapping_id = raw_profile.get("mapping")
+        raw_mapping = (
+            self.service.mappings.get(mapping_id)
+            if isinstance(mapping_id, str)
+            else None
+        )
+        source_id = (
+            raw_mapping.get("source") if isinstance(raw_mapping, Mapping) else None
+        ) or raw_profile.get("source")
+        if isinstance(source_id, str) and source_id in self.service.sources:
+            self._tabs.setCurrentIndex(self._source_tab)
+            self._select_key(self.sources._source_list, source_id)
+            self._update_actions_enabled()
+
+    def _run_write_plan(self) -> None:
+        self.scales._run_write_plan()
+
     @property
     def _sources(self):
         return self.service.sources
@@ -3250,6 +2463,7 @@ class SettingsPage(QWidget, FormTools):
                 self.__dict__.get("maintenance"),
                 self.__dict__.get("auth"),
                 self.__dict__.get("sources"),
+                self.__dict__.get("scales"),
             ):
                 if panel is not None and hasattr(panel, name):
                     return getattr(panel, name)
