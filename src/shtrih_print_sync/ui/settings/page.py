@@ -28,9 +28,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMessageBox,
     QPlainTextEdit,
-    QProgressBar,
     QScrollArea,
-    QSpinBox,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -57,14 +55,6 @@ from ...config import (
     publication_address,
     resolve_profile,
     section,
-)
-from ...diagnostic_settings import (
-    LOG_LEVELS,
-    MAX_LOG_MIB,
-    MIN_LOG_MIB,
-    LogSettings,
-    load_log_settings,
-    save_log_settings,
 )
 from ...diagnostics import Trace
 from ...icons import glyph_icon, icon_button
@@ -95,12 +85,8 @@ from ...settings_map import (
     scale_map_entries,
 )
 from ...settings_transfer import export_settings, read_settings_export
-from ...update_preferences import (
-    UpdatePreferences,
-    load_update_preferences,
-    save_update_preferences,
-)
 from .forms import FormTools
+from .maintenance import Maintenance
 from .scale_groups import ScaleGroups
 
 PROFILE_FIELDS = (
@@ -131,6 +117,7 @@ class SettingsPage(QWidget, FormTools):
     release_notes_requested = Signal()
     install_requested = Signal()
     update_preferences_saved = Signal()
+    diagnostics_saved = Signal()
 
     def __init__(self, storage: LocalSettings, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -139,7 +126,6 @@ class SettingsPage(QWidget, FormTools):
             max_workers=1, thread_name_prefix="settings"
         )
         self._job: Future[tuple[Any, str, Exception | None]] | None = None
-        self._last_report = ""
         self._scale_report = ""
         self._show_result: Callable[[Any], None] | None = None
         self._job_error: QLabel | None = None
@@ -165,7 +151,6 @@ class SettingsPage(QWidget, FormTools):
         self._mapping_draft_proposal: dict[str, object] | None = None
         self._mapping_draft_check: tuple[ScaleMapCheckStatus, str, str] | None = None
         self._editing_scale: str | None = None
-        self._auto_install_available = False
         self._status = QLabel()
         self._operation_error = self._error_label()
         self.scale_groups = ScaleGroups(
@@ -176,6 +161,24 @@ class SettingsPage(QWidget, FormTools):
             set_error=self._set_error,
             dialog_parent=self,
         )
+        self.maintenance = Maintenance(
+            set_error=self._set_error,
+            update_actions_enabled=self._update_actions_enabled,
+            mark_form_edited=self._mark_form_edited,
+            edited_forms=self._edited_forms,
+            directory=storage.path.parent,
+            status=self._status,
+        )
+        self.maintenance.update_requested.connect(self.update_requested.emit)
+        self.maintenance.release_requested.connect(self.release_requested.emit)
+        self.maintenance.release_notes_requested.connect(
+            self.release_notes_requested.emit
+        )
+        self.maintenance.install_requested.connect(self.install_requested.emit)
+        self.maintenance.update_preferences_saved.connect(
+            self.update_preferences_saved.emit
+        )
+        self.maintenance.diagnostics_saved.connect(self.diagnostics_saved.emit)
         self._build()
         self._lock()
 
@@ -324,9 +327,13 @@ class SettingsPage(QWidget, FormTools):
             (
                 "Журналы",
                 "Технические журналы",
-                self._build_diagnostics_panel(),
+                self.maintenance._build_diagnostics_panel(),
             ),
-            ("Обновления", "Обновления программы", self._build_updates_panel()),
+            (
+                "Обновления",
+                "Обновления программы",
+                self.maintenance._build_updates_panel(),
+            ),
             ("Перенос", "Перенос настроек", self._build_transfer_panel()),
         ):
             index = self._maintenance_tabs.addTab(self._scrollable_tab(panel), caption)
@@ -1061,241 +1068,6 @@ class SettingsPage(QWidget, FormTools):
         layout.addWidget(self._import_button)
         return panel
 
-    def _build_updates_panel(self) -> QFrame:
-        panel, layout = self._panel("Обновления программы")
-        self._installed_version = QLabel()
-        layout.addWidget(self._installed_version)
-        hint = QLabel(
-            "Фоновая проверка ищет новые версии на GitHub. Установленная программа "
-            "может обновиться и перезапуститься сама: по кнопке или автоматически, "
-            "если включить эту настройку. Для портативной версии доступна страница релиза."
-        )
-        hint.setWordWrap(True)
-        layout.addWidget(hint)
-        self._update_status = QLabel()
-        self._update_status.setWordWrap(True)
-        layout.addWidget(self._update_status)
-        self._update_wait = QLabel()
-        self._update_wait.setWordWrap(True)
-        self._update_wait.setObjectName("subtitle")
-        self._update_wait.hide()
-        layout.addWidget(self._update_wait)
-        self._update_progress = QProgressBar()
-        self._update_progress.setRange(0, 100)
-        self._update_progress.setTextVisible(False)
-        self._update_progress.setFixedHeight(5)
-        self._update_progress.hide()
-        layout.addWidget(self._update_progress)
-
-        self._background_updates = QCheckBox("Проверять обновления в фоне")
-        self._background_updates.setToolTip(
-            "Проверять выпуски при запуске программы и периодически."
-        )
-        self._background_updates.toggled.connect(self._background_updates_toggled)
-        layout.addWidget(self._background_updates)
-
-        self._auto_install = QCheckBox("Устанавливать обновления автоматически")
-        self._auto_install.setToolTip(
-            "Доступно только для установленной версии программы и при включённой "
-            "фоновой проверке обновлений."
-        )
-        self._auto_install.toggled.connect(self._update_preferences_edited)
-        layout.addWidget(self._auto_install)
-
-        self._updates_error = self._error_label()
-        layout.addWidget(self._updates_error)
-
-        preferences_row = QHBoxLayout()
-        preferences_row.addStretch(1)
-        self._updates_save = icon_button("Сохранить", "save", "primaryButton")
-        self._updates_save.clicked.connect(self._save_update_preferences)
-        preferences_row.addWidget(self._updates_save)
-        layout.addLayout(preferences_row)
-
-        row = QHBoxLayout()
-        self._check_update = icon_button("Проверить обновления", "refresh")
-        self._check_update.clicked.connect(self.update_requested.emit)
-        row.addWidget(self._check_update)
-        self._install_update = icon_button("Установить и перезапустить", "export")
-        self._install_update.clicked.connect(self.install_requested.emit)
-        self._install_update.hide()
-        row.addWidget(self._install_update)
-        row.addStretch()
-        layout.addLayout(row)
-
-        row = QHBoxLayout()
-        self._open_release = icon_button("Открыть страницу релизов", "external")
-        self._open_release.clicked.connect(self.release_requested.emit)
-        row.addWidget(self._open_release)
-        self._update_diagnostics = ""
-        self._copy_update_diagnostics = icon_button("Скопировать диагностику", "copy")
-        self._copy_update_diagnostics.setEnabled(False)
-        self._copy_update_diagnostics.clicked.connect(
-            lambda: QApplication.clipboard().setText(self._update_diagnostics)
-        )
-        row.addWidget(self._copy_update_diagnostics)
-        row.addStretch()
-        layout.addLayout(row)
-        self._release_notes = icon_button("Что нового…", "view")
-        self._release_notes.clicked.connect(self.release_notes_requested.emit)
-        self._release_notes.hide()
-        layout.addWidget(self._release_notes)
-        return panel
-
-    def set_installed_version(self, version: str | None) -> None:
-        self._installed_version.setText(f"Текущая версия: {version or 'не определена'}")
-
-    def set_update_status(
-        self, message: str, *, checking: bool = False, percent: int | None = None
-    ) -> None:
-        if self._update_status.text() != message:
-            self._update_status.setText(message)
-        if percent is not None:
-            self._update_progress.setValue(percent)
-        self._update_progress.setVisible(percent is not None)
-        self._check_update.setEnabled(not checking)
-
-    def set_update_diagnostics(self, report: str) -> None:
-        self._update_diagnostics = report
-        self._copy_update_diagnostics.setEnabled(bool(report))
-
-    def set_update_install(self, available: bool, enabled: bool) -> None:
-        self._install_update.setVisible(available)
-        self._install_update.setEnabled(available and enabled)
-
-    def set_update_context(self, message: str, *, notes_available: bool) -> None:
-        self._update_wait.setText(message)
-        self._update_wait.setVisible(bool(message))
-        self._release_notes.setVisible(notes_available)
-
-    def set_can_auto_install(self, available: bool) -> None:
-        self._auto_install_available = bool(available)
-        self._update_actions_enabled()
-
-    def _load_update_preferences(self) -> None:
-        preferences = load_update_preferences(self.storage.path.parent)
-        self._background_updates.setChecked(preferences.background)
-        self._auto_install.setChecked(
-            preferences.auto_install and preferences.background
-        )
-        self._edited_forms.discard("updates")
-        self._set_error(self._updates_error, "")
-        self._update_actions_enabled()
-
-    def _background_updates_toggled(self, checked: bool) -> None:
-        if not checked:
-            self._auto_install.setChecked(False)
-        self._mark_form_edited("updates")
-        self._update_actions_enabled()
-
-    def _update_preferences_edited(self, _checked: bool = False) -> None:
-        self._mark_form_edited("updates")
-        self._update_actions_enabled()
-
-    def _save_update_preferences(self) -> None:
-        background = self._background_updates.isChecked()
-        preferences = UpdatePreferences(
-            background=background,
-            auto_install=background and self._auto_install.isChecked(),
-        )
-        try:
-            save_update_preferences(self.storage.path.parent, preferences)
-        except (OSError, ValueError) as error:
-            self._set_error(self._updates_error, describe_error(error))
-            return
-        if not background:
-            self._auto_install.setChecked(False)
-        self._edited_forms.discard("updates")
-        self._set_error(self._updates_error, "")
-        self._status.setText("Настройки обновлений сохранены.")
-        self._update_actions_enabled()
-        self.update_preferences_saved.emit()
-
-    def _build_diagnostics_panel(self) -> QFrame:
-        panel, layout = self._panel("Технические журналы")
-        hint = QLabel(
-            "Здесь настраиваются технические журналы. Изменения действуют "
-            "со следующей операции; сводки в журнале кассира сохраняются "
-            "при любом уровне. Проверка конкретного устройства: "
-            "«Весы → Диагностика связи…»."
-        )
-        hint.setObjectName("subtitle")
-        hint.setWordWrap(True)
-        layout.addWidget(hint)
-
-        form = self._form()
-        self._log_level = QComboBox()
-        for level in LOG_LEVELS:
-            self._log_level.addItem(level, level)
-        self._log_level.setToolTip(
-            "DEBUG — самые подробные технические записи, INFO — основные "
-            "события, WARNING — предупреждения и ошибки, ERROR — только ошибки."
-        )
-        self._log_level.currentIndexChanged.connect(
-            lambda _index: self._mark_form_edited("diagnostics")
-        )
-        form.addRow("Уровень технических журналов", self._log_level)
-
-        self._log_limit = QSpinBox()
-        self._log_limit.setRange(MIN_LOG_MIB, MAX_LOG_MIB)
-        self._log_limit.setSuffix(" МиБ")
-        self._log_limit.setValue(LogSettings().max_mib)
-        self._log_limit.setToolTip(
-            "Общий предельный размер технических журналов. При превышении "
-            "старые записи удаляются."
-        )
-        self._log_limit.valueChanged.connect(
-            lambda _value: self._mark_form_edited("diagnostics")
-        )
-        form.addRow("Предельный размер журналов", self._log_limit)
-        layout.addLayout(form)
-
-        self._diagnostics_error = self._error_label()
-        layout.addWidget(self._diagnostics_error)
-
-        row = QHBoxLayout()
-        row.addStretch(1)
-        self._diagnostics_save = icon_button(
-            "Сохранить настройки журналов", "save", "primaryButton"
-        )
-        self._diagnostics_save.clicked.connect(self._save_diagnostics)
-        row.addWidget(self._diagnostics_save)
-        layout.addLayout(row)
-
-        self._report_button = icon_button(
-            "Скопировать последний отчёт настроек", "copy"
-        )
-        self._report_button.setEnabled(False)
-        self._report_button.clicked.connect(self._copy_last_report)
-        layout.addWidget(self._report_button)
-        return panel
-
-    def _load_diagnostics(self) -> None:
-        settings = load_log_settings(self.storage.path.parent)
-        self._log_level.setCurrentIndex(self._log_level.findData(settings.level))
-        self._log_limit.setValue(settings.max_mib)
-        self._set_error(self._diagnostics_error, "")
-        self._edited_forms.discard("diagnostics")
-
-    def _save_diagnostics(self) -> None:
-        level = self._log_level.currentData()
-        if level not in LOG_LEVELS:
-            self._set_error(self._diagnostics_error, "Выберите уровень журналов.")
-            return
-        try:
-            settings = LogSettings(level=level, max_mib=self._log_limit.value())
-            save_log_settings(self.storage.path.parent, settings)
-        except (OSError, ValueError) as error:
-            self._set_error(self._diagnostics_error, describe_error(error))
-            return
-        self._set_error(self._diagnostics_error, "")
-        self._edited_forms.discard("diagnostics")
-        self._status.setText("Настройки диагностики сохранены.")
-
-    def _copy_last_report(self) -> None:
-        if self._last_report:
-            QApplication.clipboard().setText(self._last_report)
-
     def _lock(self) -> None:
         self._unlocked = False
         self._auth_password.clear()
@@ -1395,8 +1167,8 @@ class SettingsPage(QWidget, FormTools):
             return describe_error(error)
         self._loaded = True
         self._reset_forms()
-        self._load_diagnostics()
-        self._load_update_preferences()
+        self.maintenance._load_diagnostics()
+        self.maintenance._load_update_preferences()
         self._refresh()
         self._status.setText("")
         return None
@@ -3096,7 +2868,7 @@ class SettingsPage(QWidget, FormTools):
                 )
 
         def show(text: str) -> None:
-            self._scale_report = self._last_report
+            self._scale_report = self.maintenance._last_report
             self._diagnostic_output.setPlainText(text)
             self._diagnostic_copy.setEnabled(bool(self._scale_report))
             self._status.clear()
@@ -3234,12 +3006,12 @@ class SettingsPage(QWidget, FormTools):
             and not self._running
             and (selected_source or not self._source_form.isHidden())
         )
-        self._updates_save.setEnabled(
+        self.maintenance._updates_save.setEnabled(
             self._unlocked and not self._running and "updates" in self._edited_forms
         )
-        self._auto_install.setEnabled(
-            self._auto_install_available
-            and self._background_updates.isChecked()
+        self.maintenance._auto_install.setEnabled(
+            self.maintenance._auto_install_available
+            and self.maintenance._background_updates.isChecked()
             and self._unlocked
             and not self._running
         )
@@ -4232,8 +4004,8 @@ class SettingsPage(QWidget, FormTools):
         self._set_error(self._job_error, "")
         self._on_failure = on_failure
         self._show_result = show
-        self._last_report = ""
-        self._report_button.setEnabled(False)
+        self.maintenance._last_report = ""
+        self.maintenance._report_button.setEnabled(False)
         self._set_running(True)
         try:
             self._job = self._executor.submit(
@@ -4268,8 +4040,10 @@ class SettingsPage(QWidget, FormTools):
         show = self._show_result
         self._show_result = None
         try:
-            result, self._last_report, failure = job.result()
-            self._report_button.setEnabled(bool(self._last_report))
+            result, self.maintenance._last_report, failure = job.result()
+            self.maintenance._report_button.setEnabled(
+                bool(self.maintenance._last_report)
+            )
             if failure is not None:
                 raise failure
         except Timeout:
@@ -4722,6 +4496,26 @@ class SettingsPage(QWidget, FormTools):
         self._executor.shutdown(wait=False, cancel_futures=True)
         super().closeEvent(event)
 
+    def set_installed_version(self, version: str | None) -> None:
+        self.maintenance.set_installed_version(version)
+
+    def set_update_status(
+        self, message: str, *, checking: bool = False, percent: int | None = None
+    ) -> None:
+        self.maintenance.set_update_status(message, checking=checking, percent=percent)
+
+    def set_update_diagnostics(self, report: str) -> None:
+        self.maintenance.set_update_diagnostics(report)
+
+    def set_update_install(self, available: bool, enabled: bool) -> None:
+        self.maintenance.set_update_install(available, enabled)
+
+    def set_update_context(self, message: str, *, notes_available: bool) -> None:
+        self.maintenance.set_update_context(message, notes_available=notes_available)
+
+    def set_can_auto_install(self, available: bool) -> None:
+        self.maintenance.set_can_auto_install(available)
+
     @property
     def _sources(self):
         return self.service.sources
@@ -4773,7 +4567,10 @@ class SettingsPage(QWidget, FormTools):
     def __getattr__(self, name: str) -> Any:
         """Совместимость со старыми обращениями к виджетам через admin.SettingsPage."""
         if name.startswith("_") and not name.startswith("__"):
-            for panel in (self.__dict__.get("scale_groups"),):
+            for panel in (
+                self.__dict__.get("scale_groups"),
+                self.__dict__.get("maintenance"),
+            ):
                 if panel is not None and hasattr(panel, name):
                     return getattr(panel, name)
         raise AttributeError(name)
