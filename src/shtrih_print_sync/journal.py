@@ -2,13 +2,17 @@
 
 import sqlite3
 from collections import Counter
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QCloseEvent, QColor
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
+    QFileDialog,
     QHBoxLayout,
     QLineEdit,
     QPlainTextEdit,
@@ -18,11 +22,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .diagnostics import resolve_reports
+from .diagnostics import MIB, resolve_reports
 from .icons import glyph_icon, icon_button
 from .local import History, HistoryStatus, JournalEntry, JournalRun
 from .operator_widgets import first_line, label, local_time, page_layout, table
 
+CLIPBOARD_LIMIT = 5 * MIB
 OK_COLOR = QColor("#457B6D")
 ERROR_COLOR = QColor("#A84E44")
 PARTIAL_COLOR = QColor("#825C23")
@@ -289,10 +294,59 @@ def _run_text(run: JournalRun) -> str:
     return "\n".join(lines)
 
 
+def _diagnostic_references(run: JournalRun) -> list[str]:
+    return list(
+        dict.fromkeys(
+            ref for entry in run.entries if (ref := entry.diagnostics.strip())
+        )
+    )
+
+
+def _build_report(directory: Path, run: JournalRun) -> bytes:
+    summary = _run_text(run)
+    references = _diagnostic_references(run)
+    reports = []
+    if references:
+        try:
+            resolved = resolve_reports(directory, references)
+        except Exception:
+            reports.append(
+                "Не удалось прочитать техническую диагностику. Сводка сохранена."
+            )
+        else:
+            reports = list(
+                dict.fromkeys(
+                    resolved.get(ref)
+                    or "Отчёт недоступен: срок хранения истёк или файлы диагностики удалены."
+                    for ref in references
+                )
+            )
+    details = (
+        "\n\n".join(reports) or "Технические отчёты для этого запуска не сохранены."
+    )
+    return f"{summary}\n\nДиагностика\n{details}".encode()
+
+
+def _save_report(path: Path, data: bytes) -> None:
+    file = NamedTemporaryFile(dir=path.parent, delete=False)
+    temporary = Path(file.name)
+    try:
+        with file:
+            file.write(data)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 class JournalPage(QWidget):
     def __init__(self, history: History | None):
         super().__init__()
         self.history = history
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="journal")
+        self._report_job: Future[bytes | None] | None = None
+        self._report_timer = QTimer(self)
+        self._report_timer.timeout.connect(self._collect_report)
+        self._closed = False
         self._runs: list[JournalRun] = []
         self._visible_runs: list[JournalRun] = []
         self._selected_run: JournalRun | None = None
@@ -344,6 +398,9 @@ class JournalPage(QWidget):
         )
         self.copy_report.setEnabled(False)
         self.copy_report.clicked.connect(self.copy_diagnostics)
+        self.report_status = label("")
+        self.report_status.setWordWrap(True)
+        side_layout.addWidget(self.report_status)
         side_layout.addWidget(self.copy_report)
         body.addWidget(side)
         body.setStretchFactor(0, 3)
@@ -486,52 +543,75 @@ class JournalPage(QWidget):
             self.copy_report.setEnabled(False)
             return
         text = _run_text(run)
-        if self._diagnostic_references(run):
+        if _diagnostic_references(run):
             text += (
                 "\n\nДиагностика: технические отчёты будут добавлены при копировании."
             )
         self.details.setPlainText(text)
-        self.copy_report.setEnabled(self.history is not None and bool(run.entries))
+        self._update_copy_button()
 
-    @staticmethod
-    def _diagnostic_references(run: JournalRun) -> list[str]:
-        references = []
-        seen = set()
-        for entry in run.entries:
-            stored = entry.diagnostics.strip()
-            if stored and stored not in seen:
-                seen.add(stored)
-                references.append(stored)
-        return references
+    @property
+    def report_busy(self) -> bool:
+        return self._report_job is not None
 
-    def _resolved_reports(self, run: JournalRun) -> list[str]:
-        references = self._diagnostic_references(run)
-        if not references or self.history is None:
-            return []
-        resolved = resolve_reports(self.history.path.parent, references)
-        reports = []
-        seen = set()
-        for reference in references:
-            text = resolved.get(reference, "")
-            if not text:
-                text = (
-                    "Отчёт недоступен: срок хранения истёк "
-                    "или файлы диагностики удалены."
-                )
-            if text not in seen:
-                seen.add(text)
-                reports.append(text)
-        return reports
+    def _update_copy_button(self) -> None:
+        self.copy_report.setEnabled(
+            not self._closed
+            and not self.report_busy
+            and self.history is not None
+            and self._selected_run is not None
+            and bool(self._selected_run.entries)
+        )
 
     def copy_diagnostics(self) -> None:
         run = self._selected_run
-        if run is None or self.history is None:
+        if self._closed or self.report_busy or run is None or self.history is None:
             return
-        report = _run_text(run)
-        reports = self._resolved_reports(run)
-        report += "\n\nДиагностика\n"
-        if reports:
-            report += "\n\n".join(reports)
-        else:
-            report += "Технические отчёты для этого запуска не сохранены."
-        QApplication.clipboard().setText(report)
+        self._report_job = self._executor.submit(
+            _build_report, self.history.path.parent, run
+        )
+        self._update_copy_button()
+        self.report_status.setText("Собираем диагностику…")
+        self._report_timer.start(30)
+
+    def _collect_report(self) -> None:
+        job = self._report_job
+        if job is None or not job.done():
+            return
+        self._report_timer.stop()
+        try:
+            data = job.result()
+            if data is None:
+                status = "Полный отчёт сохранён в файл."
+            elif len(data) <= CLIPBOARD_LIMIT:
+                QApplication.clipboard().setText(data.decode("utf-8"))
+                status = "Диагностика скопирована."
+            else:
+                filename, _ = QFileDialog.getSaveFileName(
+                    self,
+                    "Отчёт больше 5 МиБ. Сохранить полностью?",
+                    "diagnostics.txt",
+                    "Текст (*.txt)",
+                )
+                if self._closed:
+                    return
+                if filename:
+                    self._report_job = self._executor.submit(
+                        _save_report, Path(filename), data
+                    )
+                    self.report_status.setText("Сохраняем полный отчёт…")
+                    self._report_timer.start()
+                    return
+                status = "Сохранение отменено. Буфер обмена не изменён."
+        except Exception:
+            status = "Не удалось подготовить или сохранить отчёт. Повторите попытку."
+        self._report_job = None
+        self.report_status.setText(status)
+        self._update_copy_button()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        self._closed = True
+        self._report_timer.stop()
+        self._report_job = None
+        self._executor.shutdown(wait=False, cancel_futures=True)
+        super().closeEvent(event)

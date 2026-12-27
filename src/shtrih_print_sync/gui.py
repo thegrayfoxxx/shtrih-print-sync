@@ -1918,6 +1918,8 @@ class OperatorWindow(QMainWindow):
             return "выгрузка ждёт подтверждения"
         if self.settings_busy:
             return "выполняется операция в настройках"
+        if self.journal.report_busy:
+            return "готовится диагностический отчёт"
         if self.settings.dirty:
             return "в настройках есть несохранённые изменения"
         if QApplication.activeModalWidget() is not None:
@@ -2011,6 +2013,7 @@ class OperatorWindow(QMainWindow):
             self._background_update_timer.stop()
             self._install_timer.stop()
             self._update_executor.shutdown(wait=False)
+            self.journal.close()
             self.settings.close()
             super().closeEvent(event)
             return

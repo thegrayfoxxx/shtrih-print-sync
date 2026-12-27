@@ -279,6 +279,7 @@ def test_retry_selects_only_failed_scales(
             ("sync", "back", 1),
         ]
         window.journal.copy_report.click()
+        wait_for(window.journal.copy_report.isEnabled)
         report = qt.clipboard().text()
         assert "Повтор" in report and "front" in report and "back" in report
         assert report.count("Отчёт без секретов") == 1
@@ -2694,6 +2695,112 @@ def test_stop_after_current_weights_marks_remaining_unprocessed_and_resumes_fres
         page.hide()
 
 
+@pytest.mark.parametrize("close", [False, True])
+def test_background_report_keeps_original_run(tmp_path, qt, monkeypatch, close):
+    history = History(tmp_path / "journal.sqlite3")
+    history.record("check", Outcome("a", "Первый", True, "Другой"), "a")
+    history.record("check", Outcome("b", "Второй", True, "Выбран", "trace:b"), "b")
+    window = OperatorWindow(LocalSettings(tmp_path), history)
+    journal = window.journal
+    journal.reload()
+    entered, release, finished = Event(), Event(), Event()
+    calls = []
+
+    def resolve(directory, references):
+        calls.append(references)
+        entered.set()
+        release.wait(2)
+        finished.set()
+        return {"trace:b": "Подробный отчёт"}
+
+    monkeypatch.setattr("shtrih_print_sync.journal.resolve_reports", resolve)
+    qt.clipboard().setText("до")
+    try:
+        journal.copy_report.click()
+        wait_for(entered.is_set)
+        assert not finished.is_set()
+        journal.search.setText("Первый")
+        journal.copy_diagnostics()
+        assert not journal.copy_report.isEnabled()
+        assert "Другой" in journal.details.toPlainText()
+        if close:
+            window.discard_and_close()
+        release.set()
+        wait_for(finished.is_set)
+        if close:
+            QTest.qWait(120)
+            assert qt.clipboard().text() == "до"
+        else:
+            wait_for(journal.copy_report.isEnabled)
+            text = qt.clipboard().text()
+            assert (
+                "Выбран" in text and "Подробный отчёт" in text and "Другой" not in text
+            )
+        assert calls == [["trace:b"]]
+    finally:
+        release.set()
+        window.discard_and_close()
+
+
+@pytest.mark.parametrize("choice", ["save", "cancel", "error", "exact"])
+def test_report_limit_in_utf8_bytes(tmp_path, qt, monkeypatch, choice):
+    history = History(tmp_path / "journal.sqlite3")
+    history.record("check", Outcome("key", "Весы", True, "Итог", "Сведения"), "key")
+    journal = JournalPage(history)
+    journal.reload()
+    journal.copy_report.click()
+    wait_for(journal.copy_report.isEnabled)
+    expected = qt.clipboard().text().encode()
+    assert "Сведения".encode() in expected
+    qt.clipboard().setText("до")
+    limit = len(expected) if choice == "exact" else len(expected) - 1
+    monkeypatch.setattr("shtrih_print_sync.journal.CLIPBOARD_LIMIT", limit)
+    target = tmp_path / "report.txt"
+    dialogs = []
+
+    def choose(*args):
+        dialogs.append(args)
+        return (
+            ""
+            if choice == "cancel"
+            else str(tmp_path if choice == "error" else target),
+            "",
+        )
+
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", choose)
+    journal.copy_report.click()
+    wait_for(journal.copy_report.isEnabled)
+    assert len(dialogs) == (0 if choice == "exact" else 1)
+    assert qt.clipboard().text() == (expected.decode() if choice == "exact" else "до")
+    if choice == "save":
+        assert target.read_bytes() == expected
+    else:
+        assert not target.exists()
+    if choice == "error":
+        assert "Не удалось" in journal.report_status.text()
+    journal.close()
+
+
+def test_report_failure_preserves_summary_and_hides_exception(
+    tmp_path, qt, monkeypatch
+):
+    history = History(tmp_path / "journal.sqlite3")
+    history.record("sync", Outcome("key", "Весы", True, "Готово", "trace:test"), "key")
+    journal = JournalPage(history)
+    journal.reload()
+
+    def failed(*args):
+        raise OSError("PRIVATE")
+
+    monkeypatch.setattr("shtrih_print_sync.journal.resolve_reports", failed)
+    journal.copy_report.click()
+    wait_for(journal.copy_report.isEnabled)
+    text = qt.clipboard().text()
+    assert "Готово" in text and "Не удалось прочитать" in text
+    assert "PRIVATE" not in text
+    journal.close()
+
+
 def test_journal_copies_resolved_trace_and_result(
     tmp_path: Path, qt: QApplication
 ) -> None:
@@ -2712,6 +2819,7 @@ def test_journal_copies_resolved_trace_and_result(
     assert stored not in text
     assert journal.copy_report.isEnabled()
     journal.copy_report.click()
+    wait_for(journal.copy_report.isEnabled)
     copied = qt.clipboard().text()
     assert "Метка отчёта" in copied
     assert stored not in copied
@@ -2727,6 +2835,7 @@ def test_journal_keeps_legacy_plain_report(tmp_path: Path, qt: QApplication) -> 
     assert "Итог" in journal.details.toPlainText()
     assert journal.copy_report.isEnabled()
     journal.copy_report.click()
+    wait_for(journal.copy_report.isEnabled)
     copied = qt.clipboard().text()
     assert stored in copied and "Итог" in copied
 
@@ -2753,6 +2862,7 @@ def test_journal_explains_lost_trace_after_rotation(
     assert "Диагностика" in text
     assert journal.copy_report.isEnabled()
     journal.copy_report.click()
+    wait_for(journal.copy_report.isEnabled)
     copied = qt.clipboard().text()
     assert "Итог" in copied and "недоступен" in copied and stored not in copied
 
@@ -2789,6 +2899,7 @@ def test_bad_dates_do_not_hide_history_or_replace_last_success(tmp_path, qt):
             item = journal.entries.item(0, 0)
             assert item is not None and "Дата неизвестна" in item.text()
             journal.copy_report.click()
+            wait_for(journal.copy_report.isEnabled)
             text = qt.clipboard().text()
             assert "Дата неизвестна" in text and needle in text
         assert "Неизвестно (98)" in journal.details.toPlainText()
@@ -2845,6 +2956,7 @@ def test_journal_search_and_filters_include_preparation_failures(
     assert journal.entries.rowCount() == 1
     assert journal.copy_report.isEnabled()
     journal.copy_report.click()
+    wait_for(journal.copy_report.isEnabled)
     report = qt.clipboard().text()
     assert "Прилавок" in report and "Записано" in report
     assert "Склад" in report and "Нет цен для СКЛАДА" in report
