@@ -1,4 +1,5 @@
 import json
+import sys
 import time
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import nullcontext
@@ -14,7 +15,8 @@ from PySide6.QtCore import Qt, QUrl
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
-from shtrih_print_sync.catalog import CatalogResult, Product
+from shtrih_print_sync import cli, jobs
+from shtrih_print_sync.catalog import CatalogIssue, CatalogResult, Product
 from shtrih_print_sync.config import (
     MissingPrice,
     ScaleTransport,
@@ -41,7 +43,11 @@ from shtrih_print_sync.local import History, HistoryStatus, LocalSettings, write
 from shtrih_print_sync.odata import EMPTY_GUID, UNIT_CATALOG
 from shtrih_print_sync.product_groups import ProductGroupFields
 from shtrih_print_sync.profile_discovery import Fields, NamedReference, PublishedSchema
-from shtrih_print_sync.profile_wizard import PricePolicyFields, ProfileWizard
+from shtrih_print_sync.profile_wizard import (
+    CatalogPreview,
+    PricePolicyFields,
+    ProfileWizard,
+)
 from shtrih_print_sync.scale import UploadResult, WritePlanEntry
 from shtrih_print_sync.settings_map import (
     ScaleMapAction,
@@ -2652,6 +2658,179 @@ def test_journal_search_and_filters_include_preparation_failures(
     report = qt.clipboard().text()
     assert "Прилавок" in report and "Записано" in report
     assert "Склад" in report and "Нет цен для СКЛАДА" in report
+
+
+@pytest.fixture
+def mixed_catalog():
+    return CatalogResult(
+        [
+            Product(1, 101, "Сыр", 0),
+            Product(2, 102, "Сок", 0),
+            Product(3, 103, "Чай", 12500),
+        ],
+        ["Без цены"],
+        excluded=("Хлеб",),
+        inactive_exclusions=2,
+        issues=(
+            CatalogIssue(
+                "price_zero_substitution",
+                "Цена",
+                "Цена отсутствует",
+                "Сок",
+                action="warning",
+            ),
+            CatalogIssue(
+                "name_shortened",
+                "Название",
+                "На этикетке: Чай",
+                "Чай весовой",
+                action="warning",
+            ),
+            CatalogIssue(
+                "shelf_life_months_converted",
+                "Срок",
+                "2 мес. → 60 дн.",
+                "Чай",
+                action="warning",
+            ),
+            CatalogIssue(
+                "price_skipped", "Цена", "Нет цены за кг", "Груши", action="skip"
+            ),
+        ),
+    )
+
+
+@pytest.mark.parametrize("offline", [False, True])
+def test_same_catalog_notices_in_preview_plan_exchange_and_journal(
+    tmp_path, monkeypatch, qt, capsys, mixed_catalog, offline
+):
+    storage = LocalSettings(tmp_path)
+    write_json(storage.path, _diagnostics_settings_data())
+    settings = parse_settings(storage.read())
+    history = History(tmp_path / "notices.sqlite3")
+    page = ExchangePage(storage, history)
+    preview = CatalogPreview()
+    catalog = mixed_catalog
+    prepared = {"retail": catalog}
+    checks = [
+        "Явная нулевая цена из 1С: 1",
+        "Подстановка нуля: 1",
+        "Сокращённые названия: 1",
+        "Пересчитан срок годности: 1",
+        "Исключено вручную: 1",
+        "Исключений вне текущего отбора: 2",
+        "Цена отсутствует",
+        "На этикетке: Чай",
+        "2 мес. → 60 дн.",
+        "Нет цены за кг",
+        "Хлеб",
+    ]
+
+    def check(text):
+        for expected in checks:
+            assert expected in text
+        assert "https://" not in text and "secret" not in text
+
+    async def prepare(*args, **kwargs):
+        return prepared
+
+    async def read(*args):
+        return catalog
+
+    def secret(_):
+        if offline:
+            raise ValueError("Нет связи")
+        return "secret"
+
+    monkeypatch.setattr(cli, "load_settings", lambda _: settings)
+    monkeypatch.setattr(cli, "secret", secret)
+    monkeypatch.setattr(cli, "preview_catalog", read)
+    monkeypatch.setattr(jobs, "operation_lock", lambda _: nullcontext())
+    monkeypatch.setattr(jobs, "data_dir", lambda: tmp_path)
+    monkeypatch.setattr(jobs, "prepare_upload", prepare)
+    monkeypatch.setattr(
+        jobs, "upload_scale", lambda *args, **kwargs: UploadResult(3, 0)
+    )
+    monkeypatch.setattr(
+        jobs,
+        "plan_scale",
+        lambda *args, **kwargs: tuple(
+            WritePlanEntry(p, "unchanged") for p in catalog.products
+        ),
+    )
+    try:
+        preview.show_catalog(catalog)
+        check(
+            "\n".join(
+                [
+                    preview.summary.text(),
+                    *(
+                        preview.skipped.item(i).text()
+                        for i in range(preview.skipped.count())
+                    ),
+                    preview.excluded.item(0).text(),
+                ]
+            )
+        )
+        assert preview.skipped.count() == 4
+        page.active_keys = ["front"]
+        assert not page.finish_prepare(prepared, "")
+        page.update_buttons()
+        check(page.write_summary)
+        check(history.recent()[0][-1])
+        (plan,) = jobs.plan_scales(settings, ["front"], cli.secret)
+        assert plan.ok is not offline
+        check(jobs.format_write_plan(plan))
+        page.action = "sync"
+        jobs.run_scales(
+            settings,
+            ["front"],
+            "sync",
+            cli.secret,
+            lambda _: None,
+            page.show_outcome,
+            prepared=prepared,
+        )
+        check(page.details_text["front"])
+        check(history.recent()[0][-1])
+        for command, target in [
+            ("preview", "retail"),
+            ("plan", "front"),
+            ("sync", "front"),
+        ]:
+            monkeypatch.setattr(
+                sys, "argv", ["shtrih-print-sync", "--strict", command, target]
+            )
+            assert cli.main() == (1 if offline and command != "preview" else 3)
+            output = capsys.readouterr()
+            check(output.out + output.err)
+            assert output.err.count("На этикетке: Чай") == 1
+            assert "На этикетке: Чай" not in output.out
+    finally:
+        page.close()
+        page.deleteLater()
+        preview.deleteLater()
+
+
+def test_warnings_do_not_require_confirmation(tmp_path, qt, mixed_catalog):
+    storage = LocalSettings(tmp_path)
+    write_json(storage.path, _diagnostics_settings_data())
+    page = ExchangePage(storage, None)
+    try:
+        page.active_keys = ["front"]
+        catalog = replace(
+            mixed_catalog,
+            skipped=[],
+            issues=tuple(
+                issue for issue in mixed_catalog.issues if issue.action == "warning"
+            ),
+        )
+        assert page.finish_prepare({"retail": catalog}, "")
+        assert "Подстановка нуля: 1" in page.details_text["front"]
+        assert "Предупреждений: 3" in page.details_text["front"]
+    finally:
+        page.close()
+        page.deleteLater()
 
 
 @pytest.mark.parametrize("with_exclusions", [False, True])

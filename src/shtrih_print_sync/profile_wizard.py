@@ -42,6 +42,7 @@ from .odata import (
     has_product_hierarchy,
     unf_price_problem,
 )
+from .presentation.formatting import warning_overview
 from .product_groups import ProductGroupFields
 from .profile_discovery import (
     BOOLEAN,
@@ -355,20 +356,6 @@ class CatalogPreview(QWidget):
         self.tabs.addTab(excluded_page, glyph_icon("remove", "#a84e44"), "Исключено")
         layout.addWidget(self.tabs)
 
-    @staticmethod
-    def _issue_lines(catalog: CatalogResult) -> tuple[list[str], int, int]:
-        skipped = [
-            issue.message() for issue in catalog.issues if issue.action == "skip"
-        ]
-        warnings = [
-            issue.message() for issue in catalog.issues if issue.action == "warning"
-        ]
-        return (
-            [*(skipped or catalog.skipped), *warnings],
-            len(catalog.skipped),
-            len(warnings),
-        )
-
     def show_catalog(self, catalog: CatalogResult) -> None:
         fill_product_table(self.table, catalog.products)
         price_periods = dict(catalog.price_periods)
@@ -377,7 +364,12 @@ class CatalogPreview(QWidget):
                 item = self.table.item(row, 2)
                 if item is not None:
                     item.setToolTip(f"Цена действует с {period}")
-        issue_lines, skipped_count, warning_count = self._issue_lines(catalog)
+        notices = catalog.summary
+        issue_lines = [
+            *notices.skipped,
+            *(issue.message() for issue in notices.warnings),
+        ]
+        skipped_count, warning_count = len(notices.skipped), len(notices.warnings)
         summary = f"К выгрузке: {len(catalog.products)}. Пропущено: {skipped_count}."
         if catalog.excluded:
             summary += f" Исключено вручную: {len(catalog.excluded)}."
@@ -385,13 +377,8 @@ class CatalogPreview(QWidget):
             summary += (
                 f" Исключений вне текущего отбора: {catalog.inactive_exclusions}."
             )
-        if zero_price_count := catalog.zero_price_count:
-            summary += (
-                f" С ценой 0,00 ₽/кг: {zero_price_count}. "
-                "Обычная этикетка для них не печатается, пока стоимость равна нулю."
-            )
-        if warning_count:
-            summary += f" Предупреждений: {warning_count}."
+        if overview := warning_overview(notices):
+            summary += " " + overview
         self.skipped.clear()
         self.skipped.addItems(issue_lines)
         for index, line in enumerate(issue_lines):

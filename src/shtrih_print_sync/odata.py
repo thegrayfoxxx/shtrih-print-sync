@@ -1177,6 +1177,7 @@ def validate_products(
                             display_name,
                             reference,
                             action="skip",
+                            plu=plu,
                         )
                     )
                 elif profile.missing_price is MissingPrice.ZERO and (
@@ -1190,6 +1191,7 @@ def validate_products(
                             display_name,
                             reference,
                             action="warning",
+                            plu=plu,
                         )
                     )
 

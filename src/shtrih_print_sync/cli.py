@@ -19,8 +19,9 @@ from .jobs import (
     run_scales,
     source_error_message,
     source_for_profile,
-    warning_messages,
+    source_label,
 )
+from .presentation.formatting import catalog_notes, warning_lines
 
 
 async def show_metadata(source: Source, entity: str | None) -> None:
@@ -106,21 +107,8 @@ def run(args: argparse.Namespace) -> int:
             rubles, kopecks = divmod(item.price_kopecks, 100)
             print(f"{item.plu}\t{item.code}\t{rubles}.{kopecks:02d}\t{item.name}")
         print(f"Всего: {len(catalog.products)}")
-        if catalog.skipped:
-            print(f"Пропущено товаров: {len(catalog.skipped)}", file=sys.stderr)
-            for item in catalog.skipped:
-                print(item, file=sys.stderr)
-        if catalog.excluded:
-            print(f"Исключено вручную: {len(catalog.excluded)}", file=sys.stderr)
-            for name in catalog.excluded:
-                print(name, file=sys.stderr)
-        if catalog.inactive_exclusions:
-            print(
-                f"Исключений вне текущего отбора: {catalog.inactive_exclusions}",
-                file=sys.stderr,
-            )
-        for warning in warning_messages(catalog.issues):
-            _warning(args.target, warning)
+        if notes := catalog_notes(catalog.summary):
+            _warning(f"{source_label(source, source_id)} · {args.target}", notes)
         return _exit_code(strict=strict, partial=bool(catalog.skipped))
 
     if args.command == "plan":
@@ -131,7 +119,7 @@ def run(args: argparse.Namespace) -> int:
             )
         )
         for result in results:
-            for warning in warning_messages(result.issues):
+            for warning in warning_lines(result.summary):
                 _warning(result.name, warning)
         return _exit_code(
             strict=strict,

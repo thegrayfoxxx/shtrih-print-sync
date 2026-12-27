@@ -1,5 +1,6 @@
 """Подготовка товаров перед обращением к весам."""
 
+from collections import Counter
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Literal
@@ -55,6 +56,7 @@ class CatalogIssue:
     value: str = ""
     action: Literal["block", "skip", "warning"] = "block"
     remedy: str = ""
+    plu: int | None = None
 
     @property
     def category(self) -> Literal["assignment", "price", "product"]:
@@ -95,6 +97,8 @@ class CatalogIssue:
 
     def message(self) -> str:
         identity = f"Товар «{self.product}»" if self.product else "Товар без названия"
+        if self.plu is not None:
+            identity = f"ПЛУ {self.plu} · {identity}"
         if self.product_key:
             identity += f" ({self.product_key})"
         parts = [f"{identity} · {self.field}: {self.reason}"]
@@ -124,6 +128,45 @@ class CatalogValidationError(ValueError):
 
 
 @dataclass(frozen=True)
+class CatalogSummary:
+    """Замечания к одному ассортименту, независимо от числа получателей."""
+
+    skipped: tuple[str, ...]
+    excluded: tuple[str, ...]
+    inactive_exclusions: int
+    warnings: tuple[CatalogIssue, ...]
+    explicit_zeros: int
+    substituted_zeros: int
+    shortened_names: int
+    converted_shelf_lives: int
+
+    @classmethod
+    def build(
+        cls,
+        zero_count: int,
+        skipped: tuple[str, ...],
+        excluded: tuple[str, ...],
+        inactive_exclusions: int,
+        issues: tuple[CatalogIssue, ...],
+    ) -> "CatalogSummary":
+        reasons = tuple(issue.message() for issue in issues if issue.action == "skip")
+        warnings = tuple(issue for issue in issues if issue.action == "warning")
+        counts = Counter(issue.code for issue in warnings)
+        substitutions = counts["price_zero_substitution"]
+        return cls(
+            # У старых результатов может не быть структурированных причин.
+            skipped=reasons if len(reasons) == len(skipped) else skipped,
+            excluded=excluded,
+            inactive_exclusions=inactive_exclusions,
+            warnings=warnings,
+            explicit_zeros=max(0, zero_count - substitutions),
+            substituted_zeros=substitutions,
+            shortened_names=counts["name_shortened"],
+            converted_shelf_lives=counts["shelf_life_months_converted"],
+        )
+
+
+@dataclass(frozen=True)
 class CatalogResult:
     products: list[Product]
     skipped: list[str]
@@ -135,6 +178,16 @@ class CatalogResult:
     @property
     def zero_price_count(self) -> int:
         return sum(product.price_kopecks == 0 for product in self.products)
+
+    @property
+    def summary(self) -> CatalogSummary:
+        return CatalogSummary.build(
+            self.zero_price_count,
+            tuple(self.skipped),
+            self.excluded,
+            self.inactive_exclusions,
+            self.issues,
+        )
 
     def skip_summary(self) -> str:
         if not self.skipped:

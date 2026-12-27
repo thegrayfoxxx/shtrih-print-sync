@@ -1271,6 +1271,9 @@ def test_source_label_prefers_title_then_id_or_default_without_endpoint() -> Non
     assert jobs.source_label(named, "branch") == "Розничная"
     assert jobs.source_label(unnamed, "branch") == "branch"
     assert jobs.source_label(unnamed) == "1С"
+    unsafe = replace(unnamed, title="https://login:secret@example.org/store")
+    assert jobs.source_label(unsafe, "branch") == "branch"
+    assert jobs.source_diagnostic_label(unsafe, "https://example.org/store") == "1С"
     for label in (
         jobs.source_label(named, "branch"),
         jobs.source_label(unnamed, "branch"),
@@ -1356,6 +1359,23 @@ def test_price_policies_preserve_legacy_rules_and_are_independent(
     assert load_price_policies(profile, prices) == expected
 
 
+def test_zero_summary_distinguishes_explicit_and_substituted_price():
+    profile = replace(
+        profile_for_price("inline", upload_zero_price=False),
+        missing_price=MissingPrice.ZERO,
+    )
+    entries: list[tuple[str, odata.Row]] = [
+        ("one", {"PLU": 5, "Code": 12, "Description": "Яблоки", "Price": None}),
+        ("two", {"PLU": 6, "Code": 13, "Description": "Груши", "Price": "0.00"}),
+    ]
+    result = odata.validate_products(profile, entries, {}, {}, set())
+    summary = result.summary
+    assert result.zero_price_count == 2
+    assert summary.explicit_zeros == summary.substituted_zeros == 1
+    (warning,) = summary.warnings
+    assert warning.code == "price_zero_substitution" and warning.plu == 5
+
+
 def test_skip_missing_inline_price_keeps_priced_products() -> None:
     profile = replace(
         profile_for_price("inline", upload_zero_price=False),
@@ -1368,6 +1388,7 @@ def test_skip_missing_inline_price_keeps_priced_products() -> None:
     result = odata.validate_products(profile, entries, {}, {}, set())
     assert result.products == [odata.Product(6, 13, "Груши", 8000)]
     assert result.skipped == ["ПЛУ 5 «Яблоки»: не указана цена за кг"]
+    assert "ПЛУ 5" in result.summary.skipped[0]
 
 
 @pytest.mark.parametrize("source", ["inline", "external"])

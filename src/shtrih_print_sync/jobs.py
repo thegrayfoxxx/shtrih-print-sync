@@ -3,7 +3,7 @@
 import asyncio
 import os
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -14,7 +14,7 @@ from aiohttp import ClientError
 from filelock import FileLock
 from python_1c_odata import Infobase, ODataError
 
-from .catalog import CatalogIssue, CatalogResult
+from .catalog import CatalogIssue, CatalogResult, CatalogSummary
 from .config import DEFAULT_SOURCE_ID, Profile, Settings, Source
 from .diagnostics import Trace, step
 from .odata import (
@@ -26,6 +26,7 @@ from .odata import (
     read_rows,
     resolve_groups,
 )
+from .presentation.formatting import catalog_notes, warning_lines, warning_overview
 from .scale import (
     ScaleError,
     WritePlanEntry,
@@ -76,6 +77,16 @@ class ScalePlanOutcome:
     inactive_exclusions: int = 0
     issues: tuple[CatalogIssue, ...] = ()
     price_periods: tuple[tuple[int, str], ...] = ()
+    zero_price_count: int | None = None
+
+    @property
+    def summary(self) -> CatalogSummary:
+        zeros = self.zero_price_count
+        if zeros is None:
+            zeros = sum(entry.product.price_kopecks == 0 for entry in self.entries)
+        return CatalogSummary.build(
+            zeros, self.skipped, self.excluded, self.inactive_exclusions, self.issues
+        )
 
     @property
     def ok(self) -> bool:
@@ -107,17 +118,22 @@ def open_source(source: Source, get_secret: SecretReader) -> Infobase:
     )
 
 
+def _safe_source_name(text: str) -> bool:
+    return bool(text) and not any(part in text for part in ("://", "@", "\n", "\r"))
+
+
 def source_label(source: Source, source_id: str = DEFAULT_SOURCE_ID) -> str:
     """Безопасное имя источника для сообщений: без адреса публикации и секретов."""
-    if source.title and (title := source.title.strip()):
-        return title
-    if source_id != DEFAULT_SOURCE_ID:
+    if source.title and _safe_source_name(source.title.strip()):
+        return source.title.strip()
+    if source_id != DEFAULT_SOURCE_ID and _safe_source_name(source_id):
         return source_id
     return "1С"
 
 
 def source_diagnostic_label(source: Source, source_id: str) -> str:
-    return f"{source_id} ({source_label(source, source_id)})"
+    label = source_label(source, source_id)
+    return f"{source_id} ({label})" if _safe_source_name(source_id) else label
 
 
 def source_error_message(
@@ -368,6 +384,19 @@ def plan_scales(
                     )
                 )
                 continue
+            plan = ScalePlanOutcome(
+                key,
+                scale.name,
+                skipped=tuple(catalog.skipped),
+                source_title=source_title,
+                assortment_title=assortment_title,
+                price_kind_title=price_kind_title,
+                excluded=catalog.excluded,
+                inactive_exclusions=catalog.inactive_exclusions,
+                issues=catalog.issues,
+                price_periods=catalog.price_periods,
+                zero_price_count=catalog.zero_price_count,
+            )
             with Trace(
                 "План записи", directory, transport=scale.transport.value
             ) as trace:
@@ -382,34 +411,11 @@ def plan_scales(
                         ),
                     )
                 except (OSError, ValueError, ScaleError) as error:
-                    result = ScalePlanOutcome(
-                        key,
-                        scale.name,
-                        error=describe_error(error),
-                        source_title=source_title,
-                        assortment_title=assortment_title,
-                        price_kind_title=price_kind_title,
-                    )
+                    result = replace(plan, error=describe_error(error))
                 else:
-                    result = ScalePlanOutcome(
-                        key,
-                        scale.name,
-                        entries,
-                        tuple(catalog.skipped),
-                        source_title=source_title,
-                        assortment_title=assortment_title,
-                        price_kind_title=price_kind_title,
-                        excluded=catalog.excluded,
-                        inactive_exclusions=catalog.inactive_exclusions,
-                        issues=catalog.issues,
-                        price_periods=catalog.price_periods,
-                    )
+                    result = replace(plan, entries=entries)
             outcomes.append(result)
     return outcomes
-
-
-def warning_messages(issues: Iterable[CatalogIssue]) -> list[str]:
-    return [issue.message() for issue in issues if issue.action == "warning"]
 
 
 def format_write_plan(
@@ -430,11 +436,14 @@ def format_write_plan(
         )
         if part
     )
+    summary = outcome.summary
     if outcome.error:
         lines = [heading]
         if context:
             lines.append(context)
         lines.append(f"План не построен: {outcome.error}")
+        if notes := catalog_notes(summary, include_warnings=include_warnings):
+            lines.extend(("", notes))
         return "\n".join(lines)
 
     titles = {
@@ -478,45 +487,12 @@ def format_write_plan(
     lines.append(
         totals + f" · Пропущено по правилам: {len(outcome.skipped)}" + exclusion_totals
     )
-    if any(entry.product.price_kopecks == 0 for entry in outcome.entries):
-        lines.append("При нулевой стоимости товара обычная этикетка не печатается.")
     if sections["conflict"]:
         lines.append(
             "Сначала устраните конфликты: обычная выгрузка на эти весы остановится до записи."
         )
-    if outcome.skipped:
-        lines.extend(
-            (
-                "",
-                "Пропущенные товары (прежние записи остаются):",
-                *(
-                    [
-                        issue.message()
-                        for issue in outcome.issues
-                        if issue.action == "skip"
-                    ]
-                    or outcome.skipped
-                ),
-            )
-        )
-    if include_warnings and (warnings := warning_messages(outcome.issues)):
-        lines.extend(("", "Замечания к данным 1С:", *warnings))
-    if outcome.excluded:
-        lines.extend(
-            (
-                "",
-                "Исключённые вручную товары (не отправляются на весы):",
-                *outcome.excluded,
-            )
-        )
-    if outcome.inactive_exclusions:
-        lines.extend(
-            (
-                "",
-                f"Исключений вне текущего отбора: {outcome.inactive_exclusions}. "
-                "Они не входят в текущую выборку и не перечисляются.",
-            )
-        )
+    if notes := catalog_notes(summary, include_warnings=include_warnings):
+        lines.extend(("", notes))
     for status in ("conflict", "new", "changed", "unchanged"):
         if sections[status]:
             lines.extend(("", titles[status] + ":", *sections[status]))
@@ -588,7 +564,7 @@ def run_scales(
             )
             title = "Проверка связи" if action == "check" else "Выгрузка на весы"
             partial_result = False
-            warnings: list[str] = []
+            summary = None
             with Trace(title, directory, transport=scale.transport.value) as trace:
                 trace.note(
                     f"Порт весов: {scale.port}. Локальный порт: {scale.local_port or 'авто'}."
@@ -608,6 +584,22 @@ def run_scales(
                             )
                             if isinstance(catalog, str):
                                 raise ValueError(catalog)
+                            summary = catalog.summary
+                            if overview := warning_overview(summary):
+                                trace.note(overview, level="WARNING")
+                            if summary.skipped:
+                                trace.note(
+                                    f"Пропущено товаров: {len(summary.skipped)}.",
+                                    level="WARNING",
+                                )
+                            if summary.excluded:
+                                trace.note(
+                                    f"Исключено вручную товаров: {len(summary.excluded)}."
+                                )
+                            if summary.inactive_exclusions:
+                                trace.note(
+                                    f"Исключений вне текущего отбора: {summary.inactive_exclusions}."
+                                )
                             mode = (
                                 "пакетный" if scale.batch_upload else "последовательный"
                             )
@@ -655,63 +647,18 @@ def run_scales(
                                 message += " Контрольное чтение ПЛУ отключено."
                             if scale.upload_descriptions and not scale.verify_messages:
                                 message += " Контрольное чтение описаний отключено."
-                            if zero_price_count := catalog.zero_price_count:
-                                message += f" Товаров в выгрузке с ценой 0,00 ₽/кг: {zero_price_count}."
                             trace.note(message)
-                            if catalog.skipped:
-                                partial_result = True
-                                trace.note(
-                                    f"Пропущено товаров: {len(catalog.skipped)}.",
-                                    level="WARNING",
-                                )
-                                message += (
-                                    f" Пропущено товаров: {len(catalog.skipped)}. "
-                                    "Ранее записанные данные этих товаров не изменились."
-                                )
-                            if catalog.excluded:
-                                trace.note(
-                                    f"Исключено вручную товаров: "
-                                    f"{len(catalog.excluded)}."
-                                )
-                                message += (
-                                    f" Исключено вручную: {len(catalog.excluded)}. "
-                                    "Эти товары не отправляются на весы; "
-                                    "прежние записи на весах не удаляются."
-                                )
-                            if catalog.inactive_exclusions:
-                                trace.note(
-                                    "Исключений вне текущего отбора: "
-                                    f"{catalog.inactive_exclusions}."
-                                )
-                                message += (
-                                    " Исключений вне текущего отбора: "
-                                    f"{catalog.inactive_exclusions}. "
-                                    "Они не входят в текущую выборку и не перечисляются."
-                                )
-                            if catalog.skipped:
-                                skips = [
-                                    issue.message()
-                                    for issue in catalog.issues
-                                    if issue.action == "skip"
-                                ]
-                                message += "\n\n" + "\n".join(skips or catalog.skipped)
-                            warnings = warning_messages(catalog.issues)
-                            if warnings and on_warning is None:
-                                message += "\n\nЗамечания к данным 1С:\n" + "\n".join(
-                                    warnings
-                                )
-                            if catalog.excluded:
-                                message += (
-                                    "\n\nИсключённые вручную товары:\n"
-                                    + "\n".join(catalog.excluded)
-                                )
+                            partial_result = bool(summary.skipped)
                 except (OSError, ValueError, ScaleError) as error:
                     ok, message = False, describe_error(error)
                 else:
                     ok = True
-            if on_warning is not None:
-                for warning in warnings:
-                    on_warning(scale.name, warning)
+            if summary is not None:
+                if notes := catalog_notes(summary, include_warnings=on_warning is None):
+                    message += "\n\n" + notes
+                if on_warning is not None:
+                    for warning in warning_lines(summary):
+                        on_warning(scale.name, warning)
             on_result(
                 Outcome(
                     key,

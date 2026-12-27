@@ -79,6 +79,7 @@ from .operator_widgets import (
     page_layout,
     table,
 )
+from .presentation.formatting import catalog_notes, warning_lines
 from .update_package import (
     UpdateProgress,
     cleanup_old_installers,
@@ -663,7 +664,9 @@ class ExchangePage(QWidget):
                     f" Исключений вне текущего отбора: {result.inactive_exclusions}."
                 )
             lines.append(line)
-            lines.extend(f"  • {reason}" for reason in result.skipped)
+            summary = result.summary
+            lines.extend(f"  • {reason}" for reason in summary.skipped)
+            lines.extend(f"  • {reason}" for reason in warning_lines(summary))
             if result.excluded:
                 lines.extend(
                     f"  • {name} — исключён вручную" for name in result.excluded
@@ -1127,27 +1130,12 @@ class ExchangePage(QWidget):
                     f"Ассортимент: {profile_title(settings, profile)}.\n"
                     f"Подготовлено товаров: {len(result.products)}."
                 )
-                if result.skipped:
-                    detail += (
-                        f"\n\nПропущено товаров: {len(result.skipped)}\n"
-                        + "\n".join(result.skipped)
-                        + "\nРанее записанные данные пропущенных товаров останутся на весах."
-                    )
                 if result.excluded:
                     message += f" · исключено вручную {len(result.excluded)}"
-                    detail += (
-                        f"\n\nИсключено вручную: {len(result.excluded)}\n"
-                        + "\n".join(result.excluded)
-                        + "\nЭти товары не отправляются на весы; "
-                        "прежние записи на весах не удаляются."
-                    )
                 if result.inactive_exclusions:
                     message += f" · исключений вне отбора {result.inactive_exclusions}"
-                    detail += (
-                        "\n\nИсключений вне текущего отбора: "
-                        f"{result.inactive_exclusions}. "
-                        "Они не входят в текущую выборку и не перечисляются."
-                    )
+                if notes := catalog_notes(result.summary):
+                    detail += "\n\n" + notes
                 self.set_result(
                     key,
                     message,
