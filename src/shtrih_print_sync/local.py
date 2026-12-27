@@ -5,7 +5,7 @@ import hmac
 import json
 import secrets
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -19,6 +19,10 @@ from .config import normalize_sources, parse_settings, section, write_json
 from .jobs import HistoryAction, Outcome
 
 VAULT_SERVICE = "shtrih-print-sync"
+CLEANUP_WARNING = (
+    "Не удалось удалить все неиспользуемые учётные данные Windows. "
+    "Обратитесь к администратору."
+)
 ADMIN_LOCK_TIMEOUT = 1.0
 SETTINGS_LOCK_TIMEOUT = ADMIN_LOCK_TIMEOUT
 RECOVERY_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
@@ -109,7 +113,8 @@ class LocalSettings:
         pending: Mapping[str, str],
         *,
         reviewed_disabled: frozenset[str] = frozenset(),
-    ) -> None:
+    ) -> str | None:
+        """После фиксации вернуть предупреждение, при откате дополнить исходную ошибку."""
         settings = parse_settings(data)
         required = credential_refs(data)
         try:
@@ -153,22 +158,35 @@ class LocalSettings:
                             ) from None
                         created.append(key)
                     write_json(self.path, data)
-                except (OSError, ValueError):
-                    for key in created:
-                        self.remove_secret(key)
+                except (OSError, ValueError) as error:
+                    if not self._remove_secrets(created):
+                        error.add_note(CLEANUP_WARNING)
                     raise
-                for key in previous - required:
-                    self.remove_secret(key)
+                if not self._remove_secrets(previous - required):
+                    return CLEANUP_WARNING
+                return None
         except Timeout:
             raise ValueError(
                 "Не удалось сохранить настройки: настройки заняты другим процессом."
             ) from None
 
-    def remove_secret(self, key: str) -> None:
-        try:
-            self.vault.delete_password(f"{VAULT_SERVICE}:{key}", "local")
-        except Exception:
-            pass
+    def _remove_secrets(self, keys: Iterable[str]) -> bool:
+        """Только под блокировкой настроек, пока ссылки гарантированно свободны."""
+        complete = True
+        for key in keys:
+            service = f"{VAULT_SERVICE}:{key}"
+            try:
+                self.vault.delete_password(service, "local")
+            except Exception:
+                # Отсутствие записи уже соответствует требуемому результату.
+                try:
+                    missing = self.vault.get_password(service, "local") is None
+                except Exception:
+                    # Отказ чтения не позволяет подтвердить удаление.
+                    missing = False
+                if not missing:
+                    complete = False
+        return complete
 
     def _admin_lock(self) -> FileLock:
         return FileLock(

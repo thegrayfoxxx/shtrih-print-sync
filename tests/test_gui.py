@@ -2002,8 +2002,12 @@ def test_admin_repairs_disabled_scale_from_old_export(tmp_path, monkeypatch, qt)
         window.discard_and_close()
 
 
+@pytest.mark.parametrize("cleanup_error", [False, True])
 def test_admin_multi_source_import_requires_all_credentials_and_cancel_keeps_config(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qt: QApplication
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    qt: QApplication,
+    cleanup_error: bool,
 ) -> None:
     secrets = {
         "shtrih-print-sync:user": "old-user",
@@ -2118,6 +2122,16 @@ def test_admin_multi_source_import_requires_all_credentials_and_cancel_keeps_con
             return True
 
         monkeypatch.setattr(page, "_secret_dialog", confirm)
+        warnings = []
+        monkeypatch.setattr(
+            QMessageBox, "warning", lambda _, title, text: warnings.append(text)
+        )
+        if cleanup_error:
+
+            def refuse_delete(*args):
+                raise RuntimeError("PRIVATE")
+
+            monkeypatch.setattr(storage.vault, "delete_password", refuse_delete)
         page._import_button.click()
         raw = storage.read()
         assert "source" not in raw
@@ -2191,14 +2205,13 @@ def test_admin_multi_source_import_requires_all_credentials_and_cancel_keeps_con
         assert storage.check_admin_password("test-password")
         assert page._tabs.currentIndex() == page._source_tab
         assert page._source_list.count() == 2
-        assert (
-            not {
-                "shtrih-print-sync:user",
-                "shtrih-print-sync:password",
-                "shtrih-print-sync:front",
-            }
-            & secrets.keys()
-        )
+        if cleanup_error:
+            (warning,) = warnings
+            assert "сохранены" in warning and "удалить" in warning
+            assert "PRIVATE" not in warning and "old-password" not in warning
+            assert original_secrets.items() <= secrets.items()
+        else:
+            assert not warnings and not original_secrets.keys() & secrets.keys()
     finally:
         window.discard_and_close()
 

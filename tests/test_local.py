@@ -148,6 +148,79 @@ def test_credential_rotation_keeps_previous_config_on_failure(
     assert "old secret" not in vault.values.values()
 
 
+@pytest.mark.parametrize("failure", ["second", "json", "cleanup", "absent"])
+def test_secret_cleanup_preserves_commit_or_original_failure(
+    tmp_path, monkeypatch, failure
+):
+    vault = Vault()
+    monkeypatch.setattr("shtrih_print_sync.local.WinVaultKeyring", lambda: vault)
+    storage = LocalSettings(tmp_path)
+
+    def config(prefix):
+        return {
+            "source": {
+                "url": "https://example.com/base",
+                "username_env": prefix + "_user",
+                "password_env": prefix + "_pass",
+            },
+            "profiles": {},
+            "scales": {},
+        }
+
+    original = config("previous")
+    storage.save(original, {"previous_user": "login", "previous_pass": "password"})
+    previous = vault.values.copy()
+    pending = {"fresh_user": "new-login", "fresh_pass": "new-password"}
+    writes = []
+    deleted = []
+
+    def write(service, username, value):
+        writes.append(service)
+        if failure == "second" and len(writes) == 2:
+            raise RuntimeError("PRIVATE")
+        vault.values[service] = value
+
+    def delete(service, username):
+        deleted.append(service)
+        if len(deleted) == 1 and failure != "absent":
+            raise RuntimeError("PRIVATE")
+        del vault.values[service]
+
+    def reject_json(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(vault, "set_password", write)
+    monkeypatch.setattr(vault, "delete_password", delete)
+    if failure == "json":
+        monkeypatch.setattr("shtrih_print_sync.local.write_json", reject_json)
+    if failure in ("second", "json"):
+        with pytest.raises(
+            (OSError, ValueError), match="disk full|Не удалось сохранить"
+        ) as caught:
+            storage.save(config("fresh"), pending)
+        assert storage.read() == original
+        assert previous.items() <= vault.values.items()
+        assert set(deleted) == set(writes[:1] if failure == "second" else writes)
+        (warning,) = caught.value.__notes__
+    else:
+        if failure == "absent":
+            vault.values.clear()
+        warning = storage.save(config("fresh"), pending)
+        assert storage.read() == config("fresh")
+        assert storage.get_secret("fresh_pass") == "new-password"
+        if failure == "absent":
+            assert not warning
+            return
+        assert set(deleted) == set(previous)
+        # Повторное использование ссылки не должно вызвать отложенное удаление.
+        storage.save(original, {deleted[1].split(":")[1]: "restored"})
+        assert storage.get_secret(deleted[0].split(":")[1])
+    assert warning and "удалить" in warning
+    assert all(
+        marker not in warning for marker in ("PRIVATE", "fresh", "previous", "password")
+    )
+
+
 def test_credential_refs_support_legacy_canonical_and_empty_formats() -> None:
     scale = {"password_env": "scale_password"}
     assert credential_refs(

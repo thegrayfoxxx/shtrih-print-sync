@@ -79,7 +79,7 @@ from .jobs import (
     plan_scales,
     preview_catalog,
 )
-from .local import LocalSettings
+from .local import CLEANUP_WARNING, LocalSettings
 from .mapping_editor import MappingEditorDialog, sample_mapping
 from .odata import UNF_PRICES
 from .profile_discovery import PublishedSchema, discover_schema
@@ -4645,9 +4645,14 @@ class SettingsPage(QWidget):
         }
         data.update(changes)
         storage_data = deepcopy(data)
-        self.storage.save(
-            storage_data, self._pending, reviewed_disabled=reviewed_disabled
-        )
+        try:
+            warning = self.storage.save(
+                storage_data, self._pending, reviewed_disabled=reviewed_disabled
+            )
+        except (OSError, ValueError) as error:
+            if CLEANUP_WARNING in getattr(error, "__notes__", ()):
+                QMessageBox.warning(self, "Откат настроек", CLEANUP_WARNING)
+            raise
         old_sources = self._sources
         old_mappings = self._mappings
         old_profiles = self._profiles
@@ -4764,6 +4769,10 @@ class SettingsPage(QWidget):
         self._scales = new_scales
         self._scale_groups = new_groups
         self._pending.clear()
+        if warning:
+            QMessageBox.warning(
+                self, "Учётные данные", f"Настройки сохранены. {warning}"
+            )
 
     def _saved(self, message: str) -> None:
         self._refresh()
