@@ -32,5 +32,8 @@ build = ["pyinstaller>=6,<7"]
 requires = ["uv_build>=0.13,<0.14"]
 build-backend = "uv_build"
 
+[tool.pytest.ini_options]
+markers = ["udp: exchange with a fresh loopback emulator over UDP"]
+
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F", "I", "UP", "B"]

@@ -231,11 +231,17 @@ uv run --locked ty check
 uv run --locked pytest
 ```
 
-Для проверки обмена запустите `uv run --locked shtrih-print-emulator`.
+Для автоматической проверки обмена выполните
+`uv run --isolated --locked python scripts/check_udp.py`. Команда запускает свой
+пустой эмулятор на временном порту, читает вместимость ПЛУ, выполняет UDP-тесты
+из `tests/test_scale.py` и `tests/test_multisource_e2e.py` и останавливает эмулятор.
+Эта проверка обязательна в CI и перед подписью манифеста обновления.
+
+Для ручной проверки запустите `uv run --locked shtrih-print-emulator`.
 По умолчанию пустой экземпляр слушает `127.0.0.1:1111`. В другом терминале задайте
 его порт через `SHTRIH_TEST_EMULATOR_PORT` и выполните
-`uv run --locked pytest tests/test_scale.py`. Тест записывает контрольные товары
-в ПЛУ 1 и 2. Для прогона через официальный драйвер в Windows задайте также
+`uv run --locked pytest tests/test_scale.py`. Тесты записывают контрольные товары,
+поэтому используйте только пустой эмулятор. Для прогона через официальный драйвер в Windows задайте также
 `SHTRIH_TEST_DRIVER=1`. Если нужен фиксированный локальный порт, задайте
 `SHTRIH_TEST_LOCAL_PORT`.
 

@@ -17,6 +17,9 @@ permissions:
   contents: read
 
 jobs:
+  udp:
+    uses: ./.github/workflows/udp.yml
+
   build:
     name: Build Windows x64 artifacts
     runs-on: windows-latest
@@ -258,7 +261,7 @@ jobs:
   sign:
     name: Sign self-update manifest
     if: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
-    needs: [build, upgrade]
+    needs: [build, upgrade, udp]
     runs-on: ubuntu-latest
     permissions:
       contents: read

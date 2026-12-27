@@ -290,6 +290,7 @@ def test_unf_prices_without_period(tmp_path: Path, monkeypatch, mode: str) -> No
 
 
 @requires_emulator
+@pytest.mark.udp
 def test_unf_skip_preserves_existing_plu(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(jobs, "operation_lock", lambda _name: nullcontext())
     port = int(os.environ["SHTRIH_TEST_EMULATOR_PORT"])
@@ -318,6 +319,7 @@ def test_unf_skip_preserves_existing_plu(tmp_path: Path, monkeypatch) -> None:
 
 
 @requires_emulator
+@pytest.mark.udp
 def test_exchange_rule_strict_then_assigned(tmp_path: Path, monkeypatch) -> None:
     port = int(os.environ["SHTRIH_TEST_EMULATOR_PORT"])
     monkeypatch.setattr(jobs, "operation_lock", lambda _name: nullcontext())
@@ -509,6 +511,7 @@ def test_changed_page_blocks_only_affected_profile(tmp_path: Path, monkeypatch) 
 
 
 @requires_emulator
+@pytest.mark.udp
 def test_sources_isolate_profiles_and_continue_after_one_source_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -653,6 +656,7 @@ def test_sources_isolate_profiles_and_continue_after_one_source_fails(
 
 
 @requires_emulator
+@pytest.mark.udp
 @pytest.mark.parametrize("missing_sku", [False, True], ids=["excluded", "missing-sku"])
 def test_omitted_product_does_not_change_existing_plu(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing_sku: bool

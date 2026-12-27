@@ -6,6 +6,9 @@ permissions:
   contents: read
 
 jobs:
+  udp:
+    uses: ./.github/workflows/udp.yml
+
   check:
     strategy:
       matrix:

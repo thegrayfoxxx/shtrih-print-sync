@@ -26,7 +26,7 @@ requires_emulator = pytest.mark.skipif(
 emulator_transports = pytest.mark.parametrize(
     "transport",
     [
-        ScaleTransport.UDP,
+        pytest.param(ScaleTransport.UDP, marks=pytest.mark.udp),
         pytest.param(
             ScaleTransport.DRIVER,
             marks=pytest.mark.skipif(
@@ -232,6 +232,7 @@ def test_shelf_life_and_descriptions_on_emulator(
 
 
 @requires_emulator
+@pytest.mark.udp
 @pytest.mark.parametrize("batch", [False, True])
 def test_stop_after_current_scale_on_udp_emulator(tmp_path: Path, batch: bool) -> None:
     current = Scale(
@@ -298,6 +299,7 @@ def test_stop_after_current_scale_on_udp_emulator(tmp_path: Path, batch: bool) -
 
 
 @requires_emulator
+@pytest.mark.udp
 def test_debug_report_keeps_all_plu_reads_on_emulator(tmp_path: Path) -> None:
     data = tmp_path / "data"
     save_log_settings(data, LogSettings(level="DEBUG", max_mib=50))
