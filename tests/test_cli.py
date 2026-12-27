@@ -106,6 +106,14 @@ def test_strict_plan_conflict_overrides_skips(monkeypatch):
     assert cli.main() == 1
 
 
+def test_example_config_loads_without_connections():
+    settings = cli.load_settings(
+        Path(__file__).resolve().parents[1] / "config.example.toml"
+    )
+    assert list(settings.scales) == ["counter"]
+    assert settings.scales["counter"].profile == "retail"
+
+
 def test_cli_warns_about_disabled_scale_without_contacting_it(
     tmp_path, monkeypatch, capsys
 ):
