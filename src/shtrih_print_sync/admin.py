@@ -276,7 +276,19 @@ class SettingsPage(QWidget):
         )
         editor.addWidget(self._tabs, 1)
         self._operation_error = self._error_label()
-        editor.addWidget(self._operation_error)
+        self._operation_error.setAlignment(
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop
+        )
+        self._operation_error_area = QScrollArea()
+        self._operation_error_area.setObjectName("operationErrorArea")
+        self._operation_error_area.setWidgetResizable(True)
+        self._operation_error_area.setFrameShape(QFrame.Shape.NoFrame)
+        self._operation_error_area.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self._operation_error_area.setWidget(self._operation_error)
+        self._operation_error_area.hide()
+        editor.addWidget(self._operation_error_area)
         footer = QHBoxLayout()
         self._status = QLabel()
         self._status.setTextFormat(Qt.TextFormat.PlainText)
@@ -671,6 +683,7 @@ class SettingsPage(QWidget):
         self._profile_price_policies = PricePolicyFields()
         for policy in (
             self._profile_price_policies.missing,
+            self._profile_price_policies.missing_sku,
             self._profile_price_policies.wrong_unit,
         ):
             policy.currentIndexChanged.connect(
@@ -679,6 +692,7 @@ class SettingsPage(QWidget):
         self._profile_price_policies.allow_zero.toggled.connect(
             lambda _checked: self._mark_form_edited("profile")
         )
+        form.addRow(QLabel("Правила выгрузки"))
         form.addRow(self._profile_price_policies)
         form.addRow(
             self._form_buttons(
@@ -889,6 +903,15 @@ class SettingsPage(QWidget):
         self._scale_fast_load_warning.hide()
         self._scale_fast_load.toggled.connect(self._scale_fast_load_warning.setVisible)
         writing_layout.addWidget(self._scale_fast_load_warning)
+        self._scale_upload_shelf_life = QCheckBox("Выгружать срок годности")
+        self._scale_upload_shelf_life.setToolTip(
+            "Если выключено или 1С не вернула срок, у существующих ПЛУ "
+            "срок годности на весах сохраняется."
+        )
+        self._scale_upload_shelf_life.toggled.connect(
+            lambda _checked: self._mark_form_edited("scale")
+        )
+        writing_layout.addWidget(self._scale_upload_shelf_life)
         self._scale_upload_descriptions = QCheckBox("Выгружать описания товаров")
         self._scale_upload_descriptions.setToolTip(
             "Требуется раскладка с сообщениями. Приложение использует номер ПЛУ "
@@ -2607,6 +2630,7 @@ class SettingsPage(QWidget):
             and mapping.get("source") == source_id
         ):
             self._profile_price_policies.show_units(False)
+            self._profile_price_policies.show_sku(False)
             return
         try:
             resolved = resolve_profile(
@@ -2618,6 +2642,10 @@ class SettingsPage(QWidget):
         if not isinstance(prices, Mapping):
             prices = {}
         self._profile_price_policies.show_units(prices.get("entity") == UNF_PRICES)
+        self._profile_price_policies.show_sku(
+            resolved.get("code_source") == "unf_sku"
+            and not resolved.get("exchange_rule")
+        )
 
     def _profile_source_changed(self) -> None:
         self._mark_form_edited("profile")
@@ -3011,6 +3039,7 @@ class SettingsPage(QWidget):
             "lookup_new_plu_only": False,
             "udp_read_retries": DEFAULT_UDP_READ_RETRIES,
             "upload_descriptions": False,
+            "upload_shelf_life": True,
             "verify_item_code": True,
             "verify_plu": True,
             "verify_messages": True,
@@ -3038,6 +3067,9 @@ class SettingsPage(QWidget):
         self._scale_fast_load_warning.setVisible(self._scale_fast_load.isChecked())
         self._scale_upload_descriptions.setChecked(
             values.get("upload_descriptions") is True
+        )
+        self._scale_upload_shelf_life.setChecked(
+            values.get("upload_shelf_life", True) is True
         )
         self._scale_lookup_new_only.setChecked(values["lookup_new_plu_only"] is True)
         verify_item_code = values.get("verify_item_code", True) is True
@@ -3141,6 +3173,7 @@ class SettingsPage(QWidget):
                 "verify_messages": self._scale_verify_messages.isChecked(),
                 "udp_read_retries": self._scale_udp_read_retries.currentData(),
                 "upload_descriptions": self._scale_upload_descriptions.isChecked(),
+                "upload_shelf_life": self._scale_upload_shelf_life.isChecked(),
                 "password_env": self._secret_ref(password, old.get("password_env")),
             }
             self._persist(scales={**self._scales, name: entry})
@@ -3907,6 +3940,7 @@ class SettingsPage(QWidget):
         )
         fields = [
             "missing_price",
+            "missing_sku",
             "upload_zero_price",
             "allow_zero_price",
             "long_names",
@@ -5083,10 +5117,22 @@ class SettingsPage(QWidget):
         self._set_error(self._password_error, "")
         self._status.setText("Пароль настроек изменён.")
 
-    @staticmethod
-    def _set_error(label: QLabel, text: str) -> None:
+    def _set_error(self, label: QLabel, text: str) -> None:
         label.setText(text)
         label.setVisible(bool(text))
+        area = getattr(self, "_operation_error_area", None)
+        if area is not None and label is getattr(self, "_operation_error", None):
+            if text:
+                lines = max(
+                    text.count("\n") + 1,
+                    (len(text) + 79) // 80,
+                    1,
+                )
+                area.setFixedHeight(min(180, max(32, lines * 20 + 12)))
+                area.show()
+                area.verticalScrollBar().setValue(0)
+            else:
+                area.hide()
 
     def closeEvent(self, event) -> None:
         self._timer.stop()

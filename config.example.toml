@@ -33,6 +33,9 @@ plu = "ПЛУ"
 code = "КодДляЭтикетки"
 name = "Description"
 price = "ЦенаЗаКг"
+# description_field = "ОписаниеДляЭтикетки" # false — не читать описание
+# shelf_life_field = "СрокХранения" # false — не читать срок
+# shelf_life_unit = "days" # days или months; вместо этого можно задать shelf_life_unit_field
 # Если цена публикуется отдельным набором, удалите price выше,
 # раскомментируйте product_key и технический блок цен ниже.
 # product_key = "Ref_Key"
@@ -57,6 +60,7 @@ filter = "Весовой eq true and DeletionMark eq false"
 # product_groups = ["00000000-0000-0000-0000-000000000003"] # группы иерархического справочника
 # include_subgroups = true # включить вложенные группы
 # missing_price = "stop" # stop — остановить, skip — пропустить товар
+# missing_sku = "stop" # stop или skip; только для сопоставлений, где ПЛУ и код берутся из SKU
 # allow_zero_price = true # принять только ноль, явно указанный в 1С
 #
 # Для отдельного набора цен отбор и правила задаются здесь, в ассортименте,
@@ -80,5 +84,6 @@ profile = "retail"
 # verify_plu = true # сверять ПЛУ после записи
 # verify_messages = true # сверять описания после записи
 # udp_read_retries = 1 # 0–5 дополнительных попыток на запрос предварительной проверки по UDP
-# upload_descriptions = false # УНФ: «Описание» в выделенное сообщение с номером ПЛУ
+# upload_descriptions = false # записать описание в выделенное сообщение с номером ПЛУ
+# upload_shelf_life = true # false — оставить прежний срок на существующих ПЛУ
 # enabled = true

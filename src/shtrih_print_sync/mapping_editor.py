@@ -42,7 +42,17 @@ from PySide6.QtWidgets import (
 )
 from python_1c_odata import Infobase
 
-from .config import MAPPING_PRICE_FIELDS, MAPPING_TECHNICAL_FIELDS
+from .config import (
+    MAPPING_PRICE_FIELDS,
+    MAPPING_TECHNICAL_FIELDS,
+    UNF_DESCRIPTION_FIELD,
+    UNF_SHELF_LIFE_FIELD,
+    UNF_SHELF_LIFE_UNIT_FIELD,
+    load_label_mapping,
+)
+from .config import (
+    SHELF_LIFE_UNITS as SHELF_LIFE_UNIT_VALUES,
+)
 from .icons import icon_button
 from .odata import UNF_CATALOG, UNF_PRICES, UNF_SKU
 from .profile_discovery import (
@@ -74,6 +84,42 @@ PRICE_REGISTER_NOTE = (
     "Отдельная выборка строк регистра: без ассортимента нельзя проверить "
     "соответствие товару и выбранный вид цены."
 )
+UNF_DEFAULT_DESCRIPTION_FIELD = UNF_DESCRIPTION_FIELD
+UNF_DEFAULT_SHELF_LIFE_FIELD = UNF_SHELF_LIFE_FIELD
+UNF_DEFAULT_SHELF_LIFE_UNIT_FIELD = UNF_SHELF_LIFE_UNIT_FIELD
+SHELF_LIFE_UNITS = tuple(sorted(SHELF_LIFE_UNIT_VALUES))
+OPTIONAL_MAPPING_FIELDS = frozenset(
+    {
+        "description_field",
+        "shelf_life_field",
+        "shelf_life_unit_field",
+        "shelf_life_unit",
+    }
+)
+_DESCRIPTION_ROLE = "описание товара"
+_SHELF_LIFE_ROLE = "срок годности"
+_SHELF_LIFE_UNIT_ROLE = "единица срока годности"
+_DESCRIPTION_SUGGESTIONS = (
+    "Комментарий",
+    "Описание",
+    "ОписаниеТовара",
+    "Description",
+)
+_SHELF_LIFE_SUGGESTIONS = (
+    "СрокГодности",
+    "СрокГодностиДней",
+    "СрокДней",
+    "ShelfLife",
+    "ShelfLifeDays",
+)
+_SHELF_LIFE_UNIT_SUGGESTIONS = (
+    "ЕдиницаИзмеренияСрокаГодности",
+    "ЕдиницаСрока",
+    "ЕдиницаИзмеренияСрокаГодности_Key",
+    "ShelfLifeUnit",
+)
+_SHELF_LIFE_FIELD_TYPES = NUMBER_OR_TEXT
+_SHELF_LIFE_UNIT_TYPES = TEXT
 
 _ENTITY_TITLES = {
     UNF_CATALOG: "Номенклатура",
@@ -123,6 +169,8 @@ def _set_field_options(
     role: str,
     types: frozenset[str],
     current: str = "",
+    *,
+    preferred_names: Sequence[str] = (),
 ) -> None:
     options = sorted(name for name, kind in fields.items() if kind in types)
     with QSignalBlocker(combo):
@@ -132,12 +180,19 @@ def _set_field_options(
             combo.addItem(name, name)
         preferred = _text(current)
         if preferred and preferred not in options:
-            combo.addItem(f"{preferred} — нет в источнике", preferred)
+            if preferred in fields:
+                combo.addItem(
+                    f"{preferred} — неподходящий тип {fields[preferred]}", preferred
+                )
+            else:
+                combo.addItem(f"{preferred} — нет в источнике", preferred)
             combo.setCurrentIndex(combo.count() - 1)
         elif preferred:
             combo.setCurrentIndex(combo.findData(preferred))
         else:
-            suggested = unambiguous(ROLE_FIELDS[role], options)
+            suggested = unambiguous(
+                tuple(preferred_names) or ROLE_FIELDS[role], options
+            )
             combo.setCurrentIndex(combo.findData(suggested) if suggested else 0)
 
 
@@ -209,6 +264,146 @@ def _role_problem(
     if kind not in allowed:
         return f"Поле «{field}» для роли «{role}» имеет неподходящий тип {kind}."
     return ""
+
+
+@dataclass(frozen=True)
+class _OptionalSettings:
+    description_mode: str = "auto"
+    description_field: str = ""
+    shelf_life_mode: str = "auto"
+    shelf_life_field: str = ""
+    shelf_life_unit_mode: str = ""
+    shelf_life_unit_field: str = ""
+    shelf_life_unit: str = ""
+
+
+def _parse_optional_settings(
+    mapping: Mapping[str, object], problems: list[str]
+) -> _OptionalSettings:
+    try:
+        settings = load_label_mapping(mapping)
+    except ValueError as error:
+        problems.append(str(error))
+        return _OptionalSettings()
+
+    def mode(value: str | bool | None) -> str:
+        if value is None:
+            return "auto"
+        return "disabled" if value is False else "custom"
+
+    return _OptionalSettings(
+        description_mode=mode(settings.description),
+        description_field=_text(settings.description),
+        shelf_life_mode=mode(settings.shelf_life),
+        shelf_life_field=_text(settings.shelf_life),
+        shelf_life_unit_mode="field"
+        if settings.unit_field
+        else "fixed"
+        if settings.unit
+        else "",
+        shelf_life_unit_field=settings.unit_field or "",
+        shelf_life_unit=settings.unit or "",
+    )
+
+
+def _optional_catalog_problems(
+    fields: Fields, entity: str, settings: _OptionalSettings
+) -> list[str]:
+    problems: list[str] = []
+    if settings.description_mode == "custom":
+        if problem := _role_problem(
+            fields,
+            entity,
+            settings.description_field,
+            _DESCRIPTION_ROLE,
+            TEXT,
+        ):
+            problems.append(problem)
+    elif settings.description_mode == "auto" and entity == UNF_CATALOG:
+        field = UNF_DEFAULT_DESCRIPTION_FIELD
+        if field in fields and fields[field] not in TEXT:
+            problems.append(
+                f"Поле УНФ «{field}» для роли «{_DESCRIPTION_ROLE}» имеет "
+                f"неподходящий тип {fields[field]}."
+            )
+
+    if settings.shelf_life_mode == "custom":
+        if problem := _role_problem(
+            fields,
+            entity,
+            settings.shelf_life_field,
+            _SHELF_LIFE_ROLE,
+            _SHELF_LIFE_FIELD_TYPES,
+        ):
+            problems.append(problem)
+        if settings.shelf_life_unit_mode == "field":
+            if problem := _role_problem(
+                fields,
+                entity,
+                settings.shelf_life_unit_field,
+                _SHELF_LIFE_UNIT_ROLE,
+                _SHELF_LIFE_UNIT_TYPES,
+            ):
+                problems.append(problem)
+    elif settings.shelf_life_mode == "auto" and entity == UNF_CATALOG:
+        field = UNF_DEFAULT_SHELF_LIFE_FIELD
+        unit = UNF_DEFAULT_SHELF_LIFE_UNIT_FIELD
+        if field in fields and unit in fields:
+            if fields[field] not in _SHELF_LIFE_FIELD_TYPES:
+                problems.append(
+                    f"Поле УНФ «{field}» для роли «{_SHELF_LIFE_ROLE}» имеет "
+                    f"неподходящий тип {fields[field]}."
+                )
+            if fields[unit] not in _SHELF_LIFE_UNIT_TYPES:
+                problems.append(
+                    f"Поле УНФ «{unit}» для роли «{_SHELF_LIFE_UNIT_ROLE}» имеет "
+                    f"неподходящий тип {fields[unit]}."
+                )
+    return problems
+
+
+def _optional_catalog_fields(
+    fields: Fields, entity: str, settings: _OptionalSettings
+) -> tuple[str, ...]:
+    """Поля для выборки образца с учётом режимов auto/disabled/custom."""
+    selected: list[str] = []
+    if settings.description_mode == "custom":
+        if settings.description_field:
+            selected.append(settings.description_field)
+    elif settings.description_mode == "auto" and entity == UNF_CATALOG:
+        if UNF_DEFAULT_DESCRIPTION_FIELD in fields:
+            selected.append(UNF_DEFAULT_DESCRIPTION_FIELD)
+
+    if settings.shelf_life_mode == "custom":
+        if settings.shelf_life_field:
+            selected.append(settings.shelf_life_field)
+        if settings.shelf_life_unit_mode == "field" and settings.shelf_life_unit_field:
+            selected.append(settings.shelf_life_unit_field)
+    elif settings.shelf_life_mode == "auto" and entity == UNF_CATALOG:
+        defaults = (
+            UNF_DEFAULT_SHELF_LIFE_FIELD,
+            UNF_DEFAULT_SHELF_LIFE_UNIT_FIELD,
+        )
+        if all(field in fields for field in defaults):
+            selected.extend(defaults)
+    return tuple(selected)
+
+
+def _optional_canonical(settings: _OptionalSettings) -> dict[str, object]:
+    result: dict[str, object] = {}
+    if settings.description_mode == "disabled":
+        result["description_field"] = False
+    elif settings.description_mode == "custom":
+        result["description_field"] = settings.description_field
+    if settings.shelf_life_mode == "disabled":
+        result["shelf_life_field"] = False
+    elif settings.shelf_life_mode == "custom":
+        result["shelf_life_field"] = settings.shelf_life_field
+        if settings.shelf_life_unit_mode == "field":
+            result["shelf_life_unit_field"] = settings.shelf_life_unit_field
+        elif settings.shelf_life_unit_mode == "fixed":
+            result["shelf_life_unit"] = settings.shelf_life_unit
+    return result
 
 
 def _mode_problems(
@@ -381,6 +576,10 @@ def _problems_for_mapping(
         elif not price:
             problems.append("Выберите поле цены в товаре.")
 
+    optional = _parse_optional_settings(mapping, problems)
+    if fields:
+        problems.extend(_optional_catalog_problems(fields, entity, optional))
+
     technical: dict[str, object] = {}
     if entity:
         technical["entity"] = entity
@@ -399,12 +598,21 @@ def _problems_for_mapping(
         technical["code_source"] = code_source
     if exchange_rule:
         technical["exchange_rule"] = exchange_rule
+    technical.update(_optional_canonical(optional))
     if prices is not None:
         technical["prices"] = prices_canon
 
     canonical: dict[str, object] = {"source": source, "title": title}
     for field in MAPPING_TECHNICAL_FIELDS:
         if field in technical:
+            canonical[field] = technical[field]
+    for field in (
+        "description_field",
+        "shelf_life_field",
+        "shelf_life_unit_field",
+        "shelf_life_unit",
+    ):
+        if field in technical and field not in canonical:
             canonical[field] = technical[field]
     if "prices" in technical:
         canonical["prices"] = {
@@ -603,6 +811,7 @@ async def sample_mapping(
         prices = prices_raw
 
     problems: list[str] = []
+    optional = _parse_optional_settings(mapping, problems)
     if not entity:
         problems.append("В сопоставлении не указан справочник товаров (entity).")
     if not name:
@@ -652,6 +861,7 @@ async def sample_mapping(
 
     catalog_fields, catalog_keys = await _entity_metadata(infobase, entity)
     problems = _sample_problems(catalog_fields, entity, catalog_checks)
+    problems.extend(_optional_catalog_problems(catalog_fields, entity, optional))
 
     register = ""
     register_fields: Fields = {}
@@ -675,11 +885,17 @@ async def sample_mapping(
 
     mapped_catalog_fields: list[str] = []
     for field in MAPPING_TECHNICAL_FIELDS:
-        if field in {"entity", "code_source", "exchange_rule"}:
+        if (
+            field
+            in {"entity", "code_source", "exchange_rule"} | OPTIONAL_MAPPING_FIELDS
+        ):
             continue
         value = _sample_text(mapping, field)
         if value and value not in mapped_catalog_fields:
             mapped_catalog_fields.append(value)
+    for field in _optional_catalog_fields(catalog_fields, entity, optional):
+        if field not in mapped_catalog_fields:
+            mapped_catalog_fields.append(field)
     catalog_rows = await _sample_rows(
         infobase,
         entity,
@@ -862,6 +1078,62 @@ class MappingEditorDialog(QDialog):
         goods_layout.addLayout(self._catalog_form)
         body.addWidget(goods_group)
 
+        optional_group = QGroupBox("Описание и срок годности")
+        optional_layout = QVBoxLayout(optional_group)
+        optional_layout.setContentsMargins(10, 10, 10, 10)
+        optional_layout.setSpacing(6)
+        self._description_form = _form()
+        self.description_mode = QComboBox()
+        self.description_mode.addItem("Автоматически (правила УНФ)", "auto")
+        self.description_mode.addItem("Не читать (явно отключено)", "disabled")
+        self.description_mode.addItem("Поле источника", "custom")
+        self.description_mode.setAccessibleName("Режим чтения описания товара")
+        self._description_form.addRow("Описание товара", self.description_mode)
+        self.description_field = QComboBox()
+        self.description_field.setAccessibleName("Поле описания товара")
+        self._description_form.addRow("Поле описания", self.description_field)
+        self.description_hint = QLabel()
+        self.description_hint.setObjectName("subtitle")
+        self.description_hint.setTextFormat(Qt.TextFormat.PlainText)
+        self.description_hint.setWordWrap(True)
+        self._description_form.addRow(self.description_hint)
+        optional_layout.addLayout(self._description_form)
+
+        self._shelf_life_form = _form()
+        self.shelf_life_mode = QComboBox()
+        self.shelf_life_mode.addItem("Автоматически (правила УНФ)", "auto")
+        self.shelf_life_mode.addItem("Не читать (явно отключено)", "disabled")
+        self.shelf_life_mode.addItem("Поле источника", "custom")
+        self.shelf_life_mode.setAccessibleName("Режим чтения срока годности")
+        self._shelf_life_form.addRow("Срок годности", self.shelf_life_mode)
+        self.shelf_life_field = QComboBox()
+        self.shelf_life_field.setAccessibleName("Поле срока годности")
+        self._shelf_life_form.addRow("Поле срока годности", self.shelf_life_field)
+        self.shelf_life_unit_mode = QComboBox()
+        self.shelf_life_unit_mode.addItem("Не выбрано", "")
+        self.shelf_life_unit_mode.addItem("Поле единицы в источнике", "field")
+        self.shelf_life_unit_mode.addItem("Фиксированная единица", "fixed")
+        self.shelf_life_unit_mode.setAccessibleName(
+            "Способ определения единицы срока годности"
+        )
+        self._shelf_life_form.addRow(
+            "Единица срока годности", self.shelf_life_unit_mode
+        )
+        self.shelf_life_unit_field = QComboBox()
+        self.shelf_life_unit_field.setAccessibleName("Поле единицы срока годности")
+        self._shelf_life_form.addRow("Поле единицы", self.shelf_life_unit_field)
+        self.shelf_life_unit = QComboBox()
+        self._set_shelf_life_unit_options(self.shelf_life_unit, "")
+        self.shelf_life_unit.setAccessibleName("Фиксированная единица срока годности")
+        self._shelf_life_form.addRow("Фиксированная единица", self.shelf_life_unit)
+        self.shelf_life_hint = QLabel()
+        self.shelf_life_hint.setObjectName("subtitle")
+        self.shelf_life_hint.setTextFormat(Qt.TextFormat.PlainText)
+        self.shelf_life_hint.setWordWrap(True)
+        self._shelf_life_form.addRow(self.shelf_life_hint)
+        optional_layout.addLayout(self._shelf_life_form)
+        body.addWidget(optional_group)
+
         price_group = QGroupBox("Цена за кг")
         price_layout = QVBoxLayout(price_group)
         price_layout.setContentsMargins(10, 10, 10, 10)
@@ -950,6 +1222,17 @@ class MappingEditorDialog(QDialog):
         self.price_mode.currentIndexChanged.connect(self._mode_changed)
         self.use_sku.toggled.connect(self._sku_changed)
         self.title_edit.textChanged.connect(self._changed)
+        self.description_mode.currentIndexChanged.connect(
+            self._description_mode_changed
+        )
+        self.description_field.currentIndexChanged.connect(self._changed)
+        self.shelf_life_mode.currentIndexChanged.connect(self._shelf_life_mode_changed)
+        self.shelf_life_field.currentIndexChanged.connect(self._changed)
+        self.shelf_life_unit_mode.currentIndexChanged.connect(
+            self._shelf_life_unit_mode_changed
+        )
+        self.shelf_life_unit_field.currentIndexChanged.connect(self._changed)
+        self.shelf_life_unit.currentIndexChanged.connect(self._changed)
         for combo in (
             *self.goods.values(),
             self.product_key,
@@ -970,12 +1253,17 @@ class MappingEditorDialog(QDialog):
         self.title_edit.setText(title or self.source_title)
         self.exchange_rule.setText(self._legacy_rule)
         self.price_mode.setCurrentIndex(1 if self._has_prices else 0)
+        self._load_optional_modes()
         entity = _text(self._existing.get("entity"))
         _set_entity_options(self.catalog, self.schema.catalogs, entity)
         _populate_current = {
             role: _text(self._existing.get(role))
             for role in ("name", "plu", "code", "price", "product_key")
         }
+        for key in ("description_field", "shelf_life_field", "shelf_life_unit_field"):
+            raw = self._existing.get(key)
+            if isinstance(raw, str):
+                _populate_current[key] = raw
         sku_checked = self._existing_sku if self._existing else None
         self._populate_catalog_fields(_populate_current, sku_checked=sku_checked)
         register = _text(self._existing_prices.get("entity"))
@@ -994,6 +1282,99 @@ class MappingEditorDialog(QDialog):
             else None
         )
         self._populate_register_fields(register_current)
+
+    def _set_shelf_life_unit_options(self, combo: QComboBox, current: str = "") -> None:
+        with QSignalBlocker(combo):
+            combo.clear()
+            combo.addItem("Дни (days)", "days")
+            combo.addItem("Месяцы (months)", "months")
+            preferred = _text(current)
+            if preferred and preferred not in SHELF_LIFE_UNITS:
+                combo.addItem(f"{preferred} — недопустимо", preferred)
+                combo.setCurrentIndex(combo.count() - 1)
+            elif preferred:
+                combo.setCurrentIndex(combo.findData(preferred))
+            else:
+                combo.setCurrentIndex(0)
+
+    def _load_optional_modes(self) -> None:
+        self._shelf_unit_conflict: tuple[str, str] | None = None
+        existing = self._existing
+
+        def mode_value(key: str) -> str:
+            if key not in existing:
+                return "auto"
+            value = existing[key]
+            if value is False:
+                return "disabled"
+            if isinstance(value, str):
+                return "custom"
+            return "auto"
+
+        description_mode = mode_value("description_field")
+        shelf_life_mode = mode_value("shelf_life_field")
+        with QSignalBlocker(self.description_mode):
+            self.description_mode.setCurrentIndex(
+                max(self.description_mode.findData(description_mode), 0)
+            )
+        with QSignalBlocker(self.shelf_life_mode):
+            self.shelf_life_mode.setCurrentIndex(
+                max(self.shelf_life_mode.findData(shelf_life_mode), 0)
+            )
+
+        unit_index = self.shelf_life_unit_mode.findData("")
+        if shelf_life_mode == "custom":
+            has_unit_field = "shelf_life_unit_field" in existing
+            has_fixed_unit = "shelf_life_unit" in existing
+            if has_unit_field and has_fixed_unit:
+                raw_field = existing.get("shelf_life_unit_field")
+                raw_fixed = existing.get("shelf_life_unit")
+                self._shelf_unit_conflict = (
+                    _text(raw_field),
+                    _text(raw_fixed),
+                )
+                self.shelf_life_unit_mode.addItem(
+                    "Заданы оба варианта — выберите один", "conflict"
+                )
+                unit_index = self.shelf_life_unit_mode.findData("conflict")
+            elif has_unit_field:
+                unit_index = self.shelf_life_unit_mode.findData("field")
+            elif has_fixed_unit:
+                unit_index = self.shelf_life_unit_mode.findData("fixed")
+                raw_fixed = existing.get("shelf_life_unit")
+                self._set_shelf_life_unit_options(
+                    self.shelf_life_unit,
+                    raw_fixed if isinstance(raw_fixed, str) else "",
+                )
+        with QSignalBlocker(self.shelf_life_unit_mode):
+            self.shelf_life_unit_mode.setCurrentIndex(max(unit_index, 0))
+
+    def _populate_optional_fields(self, values: Mapping[str, str]) -> None:
+        fields = self.schema.catalogs.get(_selected(self.catalog), {})
+        _set_field_options(
+            self.description_field,
+            fields,
+            "name",
+            TEXT,
+            values.get("description_field", ""),
+            preferred_names=_DESCRIPTION_SUGGESTIONS,
+        )
+        _set_field_options(
+            self.shelf_life_field,
+            fields,
+            "name",
+            _SHELF_LIFE_FIELD_TYPES,
+            values.get("shelf_life_field", ""),
+            preferred_names=_SHELF_LIFE_SUGGESTIONS,
+        )
+        _set_field_options(
+            self.shelf_life_unit_field,
+            fields,
+            "name",
+            _SHELF_LIFE_UNIT_TYPES,
+            values.get("shelf_life_unit_field", ""),
+            preferred_names=_SHELF_LIFE_UNIT_SUGGESTIONS,
+        )
 
     def _populate_catalog_fields(
         self,
@@ -1034,6 +1415,7 @@ class MappingEditorDialog(QDialog):
             LINK,
             values.get("product_key", ""),
         )
+        self._populate_optional_fields(values)
         can_use_sku = self._can_use_sku()
         if self._legacy_rule:
             target_sku = False
@@ -1109,6 +1491,183 @@ class MappingEditorDialog(QDialog):
             return
         self._changed()
 
+    def _description_mode_changed(self) -> None:
+        if self._loading:
+            return
+        self._changed()
+
+    def _shelf_life_mode_changed(self) -> None:
+        if self._loading:
+            return
+        if _selected(self.shelf_life_mode) == "custom" and not _selected(
+            self.shelf_life_unit_mode
+        ):
+            fields = self._catalog_fields()
+            if fields.get(UNF_DEFAULT_SHELF_LIFE_UNIT_FIELD) in _SHELF_LIFE_UNIT_TYPES:
+                with QSignalBlocker(self.shelf_life_unit_mode):
+                    self.shelf_life_unit_mode.setCurrentIndex(
+                        self.shelf_life_unit_mode.findData("field")
+                    )
+                if not _selected(self.shelf_life_unit_field):
+                    index = self.shelf_life_unit_field.findData(
+                        UNF_DEFAULT_SHELF_LIFE_UNIT_FIELD
+                    )
+                    if index >= 0:
+                        with QSignalBlocker(self.shelf_life_unit_field):
+                            self.shelf_life_unit_field.setCurrentIndex(index)
+            else:
+                with QSignalBlocker(self.shelf_life_unit_mode):
+                    self.shelf_life_unit_mode.setCurrentIndex(
+                        self.shelf_life_unit_mode.findData("fixed")
+                    )
+                if _selected(self.shelf_life_unit) not in SHELF_LIFE_UNITS:
+                    with QSignalBlocker(self.shelf_life_unit):
+                        self.shelf_life_unit.setCurrentIndex(0)
+        self._changed()
+
+    def _shelf_life_unit_mode_changed(self) -> None:
+        if self._loading:
+            return
+        unit_mode = _selected(self.shelf_life_unit_mode)
+        if unit_mode != "conflict":
+            self._shelf_unit_conflict = None
+        if (
+            unit_mode == "fixed"
+            and _selected(self.shelf_life_unit) not in SHELF_LIFE_UNITS
+        ):
+            with QSignalBlocker(self.shelf_life_unit):
+                self.shelf_life_unit.setCurrentIndex(0)
+        self._changed()
+
+    def _catalog_fields(self) -> Fields:
+        return self.schema.catalogs.get(_selected(self.catalog), {})
+
+    def _description_hint_text(self) -> str:
+        fields = self._catalog_fields()
+        mode = _selected(self.description_mode)
+        if mode == "disabled":
+            return "Описание товара не читается: чтение явно отключено."
+        if mode == "auto":
+            if _selected(self.catalog) != UNF_CATALOG:
+                return (
+                    "Автоматически описание не читается: для выбранного "
+                    "справочника нет поля УНФ по умолчанию."
+                )
+            field = UNF_DEFAULT_DESCRIPTION_FIELD
+            if field not in fields:
+                return (
+                    f"Поле УНФ «{field}» отсутствует в метаданных источника — "
+                    "описание автоматически не читается."
+                )
+            if fields[field] not in TEXT:
+                return (
+                    f"Поле УНФ «{field}» имеет неподходящий тип {fields[field]} — "
+                    "описание не будет прочитано."
+                )
+            return f"Автоматически читается поле УНФ «{field}»."
+        if mode == "custom":
+            field = _selected(self.description_field)
+            if not field:
+                return "Выберите поле описания товара в источнике."
+            if field not in fields:
+                return f"Поле «{field}» отсутствует в метаданных источника."
+            if fields[field] not in TEXT:
+                return (
+                    f"Поле «{field}» имеет неподходящий тип {fields[field]} "
+                    "для описания товара."
+                )
+            return f"Описание товара читается из поля «{field}»."
+        return ""
+
+    def _shelf_life_hint_text(self) -> str:
+        fields = self._catalog_fields()
+        mode = _selected(self.shelf_life_mode)
+        if mode == "disabled":
+            return "Срок годности не читается: чтение явно отключено."
+        if mode == "auto":
+            if _selected(self.catalog) != UNF_CATALOG:
+                return (
+                    "Автоматически срок годности не читается: для выбранного "
+                    "справочника нет полей УНФ по умолчанию."
+                )
+            field = UNF_DEFAULT_SHELF_LIFE_FIELD
+            unit = UNF_DEFAULT_SHELF_LIFE_UNIT_FIELD
+            if field not in fields and unit not in fields:
+                return (
+                    f"Поля УНФ «{field}» и «{unit}» отсутствуют в метаданных "
+                    "источника — срок годности автоматически не читается."
+                )
+            if field not in fields:
+                return (
+                    f"Поле УНФ «{field}» отсутствует в метаданных источника — "
+                    "срок годности автоматически не читается."
+                )
+            if unit not in fields:
+                return (
+                    f"Поле УНФ «{unit}» отсутствует в метаданных источника — "
+                    "срок годности автоматически не читается."
+                )
+            if fields[field] not in _SHELF_LIFE_FIELD_TYPES:
+                return (
+                    f"Поле УНФ «{field}» имеет неподходящий тип {fields[field]} — "
+                    "срок годности не будет прочитан."
+                )
+            if fields[unit] not in _SHELF_LIFE_UNIT_TYPES:
+                return (
+                    f"Поле УНФ «{unit}» имеет неподходящий тип {fields[unit]} — "
+                    "срок годности не будет прочитан."
+                )
+            return f"Автоматически читаются поля УНФ «{field}» и «{unit}»."
+        if mode == "custom":
+            field = _selected(self.shelf_life_field)
+            if not field:
+                return "Выберите поле срока годности в источнике."
+            if field not in fields:
+                return f"Поле «{field}» отсутствует в метаданных источника."
+            if fields[field] not in _SHELF_LIFE_FIELD_TYPES:
+                return (
+                    f"Поле «{field}» имеет неподходящий тип {fields[field]} "
+                    "для срока годности."
+                )
+            unit_mode = _selected(self.shelf_life_unit_mode)
+            if unit_mode == "field":
+                unit_field = _selected(self.shelf_life_unit_field)
+                if not unit_field:
+                    return "Выберите поле единицы срока годности в источнике."
+                if unit_field not in fields:
+                    return (
+                        f"Поле единицы «{unit_field}» отсутствует в метаданных "
+                        "источника."
+                    )
+                if fields[unit_field] not in _SHELF_LIFE_UNIT_TYPES:
+                    return (
+                        f"Поле единицы «{unit_field}» имеет неподходящий тип "
+                        f"{fields[unit_field]}."
+                    )
+                return (
+                    f"Срок годности читается из поля «{field}», единица — "
+                    f"из поля «{unit_field}»."
+                )
+            if unit_mode == "fixed":
+                unit = _selected(self.shelf_life_unit)
+                if unit not in SHELF_LIFE_UNITS:
+                    return "Выберите фиксированную единицу: дни или месяцы."
+                label = "дни" if unit == "days" else "месяцы"
+                return (
+                    f"Срок годности читается из поля «{field}», единица "
+                    f"фиксированная: {label}."
+                )
+            if unit_mode == "conflict":
+                return (
+                    "В сохранённом сопоставлении заданы оба варианта единицы — "
+                    "выберите один."
+                )
+            return (
+                "Выберите единицу срока годности: поле источника или "
+                "фиксированную единицу."
+            )
+        return ""
+
     def _changed(self, *_args: object) -> None:
         if self._loading:
             return
@@ -1145,6 +1704,31 @@ class MappingEditorDialog(QDialog):
         self.sku_hint.setText(hint)
         self.sku_hint.setVisible(show_hint)
         self._catalog_form.setRowVisible(self.product_key, legacy or sku or separate)
+
+        description_mode = _selected(self.description_mode)
+        self._description_form.setRowVisible(
+            self.description_field, description_mode == "custom"
+        )
+        description_hint = self._description_hint_text()
+        self.description_hint.setText(description_hint)
+        self.description_hint.setVisible(bool(description_hint))
+
+        shelf_life_mode = _selected(self.shelf_life_mode)
+        show_shelf_life = shelf_life_mode == "custom"
+        unit_mode = _selected(self.shelf_life_unit_mode)
+        self._shelf_life_form.setRowVisible(self.shelf_life_field, show_shelf_life)
+        self._shelf_life_form.setRowVisible(self.shelf_life_unit_mode, show_shelf_life)
+        self._shelf_life_form.setRowVisible(
+            self.shelf_life_unit_field,
+            show_shelf_life and unit_mode == "field",
+        )
+        self._shelf_life_form.setRowVisible(
+            self.shelf_life_unit,
+            show_shelf_life and unit_mode == "fixed",
+        )
+        shelf_life_hint = self._shelf_life_hint_text()
+        self.shelf_life_hint.setText(shelf_life_hint)
+        self.shelf_life_hint.setVisible(bool(shelf_life_hint))
 
     def _raw_mapping(self) -> dict[str, object]:
         mapping: dict[str, object] = {
@@ -1188,6 +1772,25 @@ class MappingEditorDialog(QDialog):
         else:
             if value := _selected(self.inline_price):
                 mapping["price"] = value
+        description_mode = _selected(self.description_mode)
+        if description_mode == "disabled":
+            mapping["description_field"] = False
+        elif description_mode == "custom":
+            mapping["description_field"] = _selected(self.description_field)
+        shelf_life_mode = _selected(self.shelf_life_mode)
+        if shelf_life_mode == "disabled":
+            mapping["shelf_life_field"] = False
+        elif shelf_life_mode == "custom":
+            mapping["shelf_life_field"] = _selected(self.shelf_life_field)
+            unit_mode = _selected(self.shelf_life_unit_mode)
+            if unit_mode == "field":
+                mapping["shelf_life_unit_field"] = _selected(self.shelf_life_unit_field)
+            elif unit_mode == "fixed":
+                mapping["shelf_life_unit"] = _selected(self.shelf_life_unit)
+            elif unit_mode == "conflict" and self._shelf_unit_conflict is not None:
+                field_unit, fixed_unit = self._shelf_unit_conflict
+                mapping["shelf_life_unit_field"] = field_unit
+                mapping["shelf_life_unit"] = fixed_unit
         return mapping
 
     def proposal(self) -> dict[str, object]:

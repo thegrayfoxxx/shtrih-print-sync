@@ -9,6 +9,7 @@ from shtrih_print_sync.config import (
     DEFAULT_SOURCE_ID,
     MAPPING_TECHNICAL_FIELDS,
     MissingPrice,
+    MissingSku,
     bind_profile,
     load_profile,
     normalize_mappings,
@@ -642,3 +643,302 @@ def test_empty_sources_still_reject_dangling_profiles_and_scales() -> None:
         parse_settings(settings({}, scales={"front": scale()}))
     with pytest.raises(ValueError, match="mappings"):
         parse_settings(settings({}, mappings=[]))
+
+
+def test_missing_sku_defaults_to_stop_and_accepts_skip() -> None:
+    assert load_profile(inline_profile()).missing_sku is MissingSku.STOP
+    assert (
+        load_profile(inline_profile(missing_sku=" stop ")).missing_sku
+        is MissingSku.STOP
+    )
+    assert (
+        load_profile(inline_profile(missing_sku="skip")).missing_sku is MissingSku.SKIP
+    )
+    data = settings({"retail": inline_profile(source="main", missing_sku="skip")})
+
+    parsed = parse_settings(data)
+
+    assert parsed.profiles["retail"].missing_sku is MissingSku.SKIP
+    normalized = normalize_mappings(data)
+    assert profile_entry(normalized, "retail")["missing_sku"] == "skip"
+    assert "missing_sku" not in mapping_entry(normalized, "retail")
+
+
+@pytest.mark.parametrize("value", ["zero", "", "   ", True, 1, None])
+def test_missing_sku_rejects_unknown_values(value: object) -> None:
+    with pytest.raises(ValueError, match="missing_sku"):
+        load_profile(inline_profile(missing_sku=value))
+
+
+def test_explicit_description_and_shelf_life_fields_move_to_mapping() -> None:
+    draft = inline_profile(
+        source="main",
+        title="Витрина",
+        description_field="ОписаниеДляЭтикетки",
+        shelf_life_field="СрокХранения",
+        shelf_life_unit="months",
+        missing_sku="skip",
+    )
+    data = settings({"retail": draft})
+
+    normalized = normalize_mappings(data)
+
+    mapping = mapping_entry(normalized, "retail")
+    profile = profile_entry(normalized, "retail")
+    assert mapping["description_field"] == "ОписаниеДляЭтикетки"
+    assert mapping["shelf_life_field"] == "СрокХранения"
+    assert mapping["shelf_life_unit"] == "months"
+    assert "shelf_life_unit_field" not in mapping
+    for field in (
+        "description_field",
+        "shelf_life_field",
+        "shelf_life_unit_field",
+        "shelf_life_unit",
+    ):
+        assert field not in profile
+    assert profile["missing_sku"] == "skip"
+
+    resolved = resolve_profile(profile, section(normalized["mappings"], "mappings"))
+    loaded = load_profile(resolved)
+    assert loaded.description_field == "ОписаниеДляЭтикетки"
+    assert loaded.description_field_required is True
+    assert loaded.shelf_life_field == "СрокХранения"
+    assert loaded.shelf_life_field_required is True
+    assert loaded.shelf_life_unit_field is None
+    assert loaded.shelf_life_unit == "months"
+    assert loaded.missing_sku is MissingSku.SKIP
+
+
+def test_legacy_unf_profile_resolves_optional_unf_defaults() -> None:
+    legacy = load_profile(
+        inline_profile(
+            entity="Catalog_Номенклатура",
+            source="main",
+            filter="IsWeighted eq true",
+        )
+    )
+
+    assert legacy.description_field == "Комментарий"
+    assert legacy.description_field_required is False
+    assert legacy.shelf_life_field == "СрокГодности"
+    assert legacy.shelf_life_unit_field == "ЕдиницаИзмеренияСрокаГодности"
+    assert legacy.shelf_life_unit is None
+    assert legacy.shelf_life_field_required is False
+    assert legacy.missing_sku is MissingSku.STOP
+
+    parsed = parse_settings(
+        settings(
+            {
+                "retail": inline_profile(
+                    entity="Catalog_Номенклатура",
+                    source="main",
+                )
+            }
+        )
+    )
+    profile = parsed.profiles["retail"]
+    assert profile.description_field == "Комментарий"
+    assert profile.shelf_life_field == "СрокГодности"
+    assert profile.shelf_life_unit_field == "ЕдиницаИзмеренияСрокаГодности"
+    assert profile.description_field_required is False
+    assert profile.shelf_life_field_required is False
+
+
+def test_non_unf_profile_without_explicit_fields_does_not_read_them() -> None:
+    profile = load_profile(inline_profile(source="main"))
+
+    assert profile.description_field is None
+    assert profile.description_field_required is False
+    assert profile.shelf_life_field is None
+    assert profile.shelf_life_unit_field is None
+    assert profile.shelf_life_unit is None
+    assert profile.shelf_life_field_required is False
+
+
+def test_explicit_unf_names_stay_required_and_false_disables_reading() -> None:
+    explicit = load_profile(
+        inline_profile(
+            entity="Catalog_Номенклатура",
+            source="main",
+            description_field="Комментарий",
+            shelf_life_field="СрокГодности",
+            shelf_life_unit_field="ЕдиницаИзмеренияСрокаГодности",
+        )
+    )
+    assert explicit.description_field == "Комментарий"
+    assert explicit.description_field_required is True
+    assert explicit.shelf_life_field == "СрокГодности"
+    assert explicit.shelf_life_unit_field == "ЕдиницаИзмеренияСрокаГодности"
+    assert explicit.shelf_life_field_required is True
+
+    disabled = load_profile(
+        inline_profile(
+            entity="Catalog_Номенклатура",
+            source="main",
+            description_field=False,
+            shelf_life_field=False,
+        )
+    )
+    assert disabled.description_field is None
+    assert disabled.description_field_required is False
+    assert disabled.shelf_life_field is None
+    assert disabled.shelf_life_unit_field is None
+    assert disabled.shelf_life_unit is None
+    assert disabled.shelf_life_field_required is False
+
+
+@pytest.mark.parametrize(
+    ("options", "unit_field", "unit"),
+    [
+        ({"shelf_life_unit_field": "  ЕдиницаСрока  "}, "ЕдиницаСрока", None),
+        ({"shelf_life_unit": "days"}, None, "days"),
+        ({"shelf_life_unit": " months "}, None, "months"),
+    ],
+)
+def test_custom_shelf_life_field_accepts_exactly_one_unit_source(
+    options: dict[str, object], unit_field: str | None, unit: str | None
+) -> None:
+    profile = load_profile(
+        inline_profile(source="main", shelf_life_field="СрокХранения", **options)
+    )
+
+    assert profile.shelf_life_field == "СрокХранения"
+    assert profile.shelf_life_field_required is True
+    assert profile.shelf_life_unit_field == unit_field
+    assert profile.shelf_life_unit == unit
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        ({"shelf_life_field": "СрокХранения"}, "ровно одну"),
+        (
+            {
+                "shelf_life_field": "СрокХранения",
+                "shelf_life_unit_field": "Единица",
+                "shelf_life_unit": "days",
+            },
+            "ровно одну",
+        ),
+        ({"shelf_life_field": False, "shelf_life_unit": "days"}, "только вместе"),
+        (
+            {"shelf_life_field": False, "shelf_life_unit_field": "Единица"},
+            "только вместе",
+        ),
+        ({"shelf_life_unit": "days"}, "только вместе"),
+        ({"shelf_life_unit_field": "Единица"}, "только вместе"),
+        ({"shelf_life_field": "Срок", "shelf_life_unit": "weeks"}, "days и months"),
+        (
+            {"shelf_life_field": "Срок", "shelf_life_unit_field": False},
+            "shelf_life_unit_field",
+        ),
+        ({"description_field": True}, "description_field"),
+        ({"description_field": ""}, "description_field"),
+        ({"description_field": "не поле!"}, "description_field"),
+        ({"shelf_life_field": True}, "shelf_life_field"),
+        ({"shelf_life_field": 5}, "shelf_life_field"),
+        (
+            {"shelf_life_field": "Срок", "shelf_life_unit_field": " "},
+            "shelf_life_unit_field",
+        ),
+    ],
+)
+def test_invalid_description_and_shelf_life_settings_are_rejected(
+    extra: dict[str, object], message: str
+) -> None:
+    profile = inline_profile(source="main", **extra)
+    with pytest.raises(ValueError, match=message):
+        load_profile(profile)
+    with pytest.raises(ValueError, match=message):
+        parse_settings(settings({"retail": profile}))
+
+
+def test_new_mapping_fields_are_source_scoped_and_keep_explicit_choices() -> None:
+    data = settings(
+        {
+            "inherited": external_profile(source="main", entity="Catalog_Номенклатура"),
+            "disabled": external_profile(
+                source="main",
+                entity="Catalog_Номенклатура",
+                description_field=False,
+            ),
+            "explicit": external_profile(
+                source="main",
+                entity="Catalog_Номенклатура",
+                description_field="Комментарий",
+            ),
+            "custom": external_profile(
+                source="main",
+                entity="Catalog_Номенклатура",
+                shelf_life_field="СрокХранения",
+                shelf_life_unit="days",
+            ),
+        }
+    )
+
+    normalized = normalize_mappings(data)
+
+    mappings = section(normalized["mappings"], "mappings")
+    assert set(mappings) == {"custom", "disabled", "explicit", "inherited"}
+    assert "description_field" not in section(mappings["inherited"], "inherited")
+    assert section(mappings["disabled"], "disabled")["description_field"] is False
+    assert (
+        section(mappings["explicit"], "explicit")["description_field"] == "Комментарий"
+    )
+    custom = section(mappings["custom"], "custom")
+    assert custom["shelf_life_field"] == "СрокХранения"
+    assert custom["shelf_life_unit"] == "days"
+    for profile_id in ("custom", "disabled", "explicit", "inherited"):
+        profile = profile_entry(normalized, profile_id)
+        assert profile["mapping"] == profile_id
+        assert not any(
+            field in profile
+            for field in (
+                "description_field",
+                "shelf_life_field",
+                "shelf_life_unit_field",
+                "shelf_life_unit",
+            )
+        )
+    assert normalize_mappings(normalized) == normalized
+
+    parsed = parse_settings(data)
+    assert parsed.profiles["inherited"].description_field == "Комментарий"
+    assert parsed.profiles["inherited"].description_field_required is False
+    assert parsed.profiles["inherited"].shelf_life_field == "СрокГодности"
+    assert parsed.profiles["disabled"].description_field is None
+    assert parsed.profiles["disabled"].shelf_life_field == "СрокГодности"
+    assert parsed.profiles["explicit"].description_field == "Комментарий"
+    assert parsed.profiles["explicit"].description_field_required is True
+    assert parsed.profiles["custom"].shelf_life_field_required is True
+    assert parsed.profiles["custom"].shelf_life_unit == "days"
+
+
+def test_bind_profile_strips_new_mapping_fields_but_keeps_missing_sku() -> None:
+    draft = inline_profile(
+        source="main",
+        description_field=False,
+        shelf_life_field="СрокХранения",
+        shelf_life_unit="days",
+        missing_sku="skip",
+    )
+
+    profile = bind_profile(draft, "map-1")
+
+    for field in (
+        "description_field",
+        "shelf_life_field",
+        "shelf_life_unit_field",
+        "shelf_life_unit",
+    ):
+        assert field not in profile
+        assert field in MAPPING_TECHNICAL_FIELDS
+    assert profile["missing_sku"] == "skip"
+
+
+def test_mapping_rejects_invalid_shelf_life_dependency_from_canonical_data() -> None:
+    data = settings(
+        {"retail": inline_profile(source="main", shelf_life_field="СрокХранения")}
+    )
+    with pytest.raises(ValueError, match="Сопоставление «retail».*ровно одну"):
+        parse_settings(data)

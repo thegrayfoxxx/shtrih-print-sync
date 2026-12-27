@@ -17,6 +17,7 @@ from shtrih_print_sync.mapping_editor import (
     MappingSampleSection,
     format_mapping_sample,
     sample_mapping,
+    validate_mapping,
 )
 from shtrih_print_sync.odata import UNF_CATALOG, UNF_PRICES, UNF_SKU
 from shtrih_print_sync.profile_discovery import PublishedSchema
@@ -39,6 +40,16 @@ PRICE_FIELDS = {
     "Period": "Edm.DateTime",
     "Номенклатура_Key": "Edm.Guid",
     "Цена": "Edm.Decimal",
+}
+OPTIONAL_CATALOG_FIELDS = {
+    **CATALOG_FIELDS,
+    "Комментарий": "Edm.String",
+    "ОписаниеТовара": "Edm.String",
+    "СрокГодности": "Edm.Int32",
+    "СрокДней": "Edm.Decimal",
+    "ЕдиницаИзмеренияСрокаГодности": "Edm.String",
+    "ЕдиницаСрока": "Edm.String",
+    "Дата": "Edm.DateTime",
 }
 
 
@@ -73,6 +84,30 @@ def sku_schema() -> PublishedSchema:
         {UNF_CATALOG: dict(CATALOG_FIELDS)},
         {UNF_SKU: dict(SKU_FIELDS)},
     )
+
+
+def optional_schema(
+    entity: str = "Catalog_Номенклатура",
+    fields: dict[str, str] | None = None,
+) -> PublishedSchema:
+    return PublishedSchema(
+        {entity: dict(fields if fields is not None else OPTIONAL_CATALOG_FIELDS)},
+        {},
+    )
+
+
+def optional_mapping(**extra: object) -> dict[str, object]:
+    mapping: dict[str, object] = {
+        "source": "shop",
+        "title": "Описание",
+        "entity": "Catalog_Номенклатура",
+        "plu": "PLU",
+        "code": "КодДляЭтикетки",
+        "name": "Description",
+        "price": "ЦенаЗаКг",
+    }
+    mapping.update(extra)
+    return mapping
 
 
 class FakeInfobase:
@@ -129,6 +164,25 @@ class FakeInfobase:
             assert all(field in raw for field in fields)
             rows.append(raw)
         return {"value": rows}
+
+
+class OptionalFakeInfobase(FakeInfobase):
+    def __init__(self) -> None:
+        super().__init__()
+        self.metadata["Catalog_Номенклатура"] = dict(OPTIONAL_CATALOG_FIELDS)
+        for row in self.rows["Catalog_Номенклатура"]:
+            plu = row["PLU"]
+            row.update(
+                {
+                    "Комментарий": f"Описание {plu}",
+                    "ОписаниеТовара": f"Текст {plu}",
+                    "СрокГодности": 30,
+                    "СрокДней": "45",
+                    "ЕдиницаИзмеренияСрокаГодности": "День",
+                    "ЕдиницаСрока": "days",
+                    "Дата": "2026-12-01T00:00:00",
+                }
+            )
 
 
 def separate_mapping() -> dict[str, object]:
@@ -576,3 +630,545 @@ def test_check_fields_host_error_is_inline(qt: QApplication) -> None:
         assert "Ошибка проверки полей: Нет связи с 1С" in dialog.sample_error.text()
     finally:
         dialog.deleteLater()
+
+
+def test_optional_controls_auto_load_preserves_missing_and_reopens(
+    qt: QApplication,
+) -> None:
+    existing = optional_mapping()
+    dialog = MappingEditorDialog(
+        optional_schema(), "shop", "Основная 1С", mapping=existing
+    )
+    try:
+        assert dialog.description_mode.currentData() == "auto"
+        assert dialog.shelf_life_mode.currentData() == "auto"
+        assert dialog.description_field.isHidden()
+        assert dialog.shelf_life_field.isHidden()
+        assert (
+            "Автоматически читается поле УНФ «Комментарий»."
+            in dialog.description_hint.text()
+        )
+        assert (
+            "Автоматически читаются поля УНФ «СрокГодности» и "
+            "«ЕдиницаИзмеренияСрокаГодности»."
+        ) in dialog.shelf_life_hint.text()
+        assert dialog.proposal() == existing
+
+        dialog.title_edit.setText("Изменено без новых ключей")
+        dialog.accept()
+        accepted = dialog.accepted_mapping
+        assert accepted is not None
+        assert accepted["title"] == "Изменено без новых ключей"
+        assert not (
+            {
+                "description_field",
+                "shelf_life_field",
+                "shelf_life_unit_field",
+                "shelf_life_unit",
+            }
+            & set(accepted)
+        )
+    finally:
+        dialog.deleteLater()
+
+    reopened = MappingEditorDialog(
+        optional_schema(), "shop", "Основная 1С", mapping=accepted
+    )
+    try:
+        assert reopened.description_mode.currentData() == "auto"
+        assert reopened.shelf_life_mode.currentData() == "auto"
+        assert reopened.proposal() == accepted
+    finally:
+        reopened.deleteLater()
+
+
+def test_optional_controls_non_unf_auto_does_not_read_defaults(
+    qt: QApplication,
+) -> None:
+    existing = optional_mapping(entity="Catalog_Товары")
+    dialog = MappingEditorDialog(
+        optional_schema("Catalog_Товары"), "shop", "Основная 1С", mapping=existing
+    )
+    try:
+        assert dialog.description_mode.currentData() == "auto"
+        assert dialog.shelf_life_mode.currentData() == "auto"
+        assert "нет поля УНФ" in dialog.description_hint.text()
+        assert "нет полей УНФ" in dialog.shelf_life_hint.text()
+        assert dialog.proposal() == existing
+    finally:
+        dialog.deleteLater()
+
+
+def test_optional_controls_load_disabled_and_custom_and_reopen(
+    qt: QApplication,
+) -> None:
+    disabled = optional_mapping(
+        description_field=False,
+        shelf_life_field=False,
+    )
+    dialog = MappingEditorDialog(
+        optional_schema(), "shop", "Основная 1С", mapping=disabled
+    )
+    try:
+        assert dialog.description_mode.currentData() == "disabled"
+        assert dialog.shelf_life_mode.currentData() == "disabled"
+        assert dialog.description_field.isHidden()
+        assert dialog.shelf_life_field.isHidden()
+        assert "явно отключено" in dialog.description_hint.text()
+        assert "явно отключено" in dialog.shelf_life_hint.text()
+        assert dialog.proposal() == disabled
+    finally:
+        dialog.deleteLater()
+
+    custom_unit = optional_mapping(
+        description_field="ОписаниеТовара",
+        shelf_life_field="СрокДней",
+        shelf_life_unit_field="ЕдиницаСрока",
+    )
+    dialog = MappingEditorDialog(
+        optional_schema(), "shop", "Основная 1С", mapping=custom_unit
+    )
+    try:
+        assert dialog.description_mode.currentData() == "custom"
+        assert dialog.shelf_life_mode.currentData() == "custom"
+        assert dialog.description_field.currentData() == "ОписаниеТовара"
+        assert dialog.shelf_life_field.currentData() == "СрокДней"
+        assert dialog.shelf_life_unit_mode.currentData() == "field"
+        assert dialog.shelf_life_unit_field.currentData() == "ЕдиницаСрока"
+        assert not dialog.description_field.isHidden()
+        assert not dialog.shelf_life_field.isHidden()
+        assert not dialog.shelf_life_unit_field.isHidden()
+        assert dialog.shelf_life_unit.isHidden()
+        assert "ОписаниеТовара" in dialog.description_hint.text()
+        assert "СрокДней" in dialog.shelf_life_hint.text()
+        assert "ЕдиницаСрока" in dialog.shelf_life_hint.text()
+        assert dialog.proposal() == custom_unit
+        dialog.accept()
+        accepted = dialog.accepted_mapping
+        assert accepted is not None
+    finally:
+        dialog.deleteLater()
+
+    reopened = MappingEditorDialog(
+        optional_schema(), "shop", "Основная 1С", mapping=accepted
+    )
+    try:
+        assert reopened.description_mode.currentData() == "custom"
+        assert reopened.description_field.currentData() == "ОписаниеТовара"
+        assert reopened.shelf_life_mode.currentData() == "custom"
+        assert reopened.shelf_life_field.currentData() == "СрокДней"
+        assert reopened.shelf_life_unit_mode.currentData() == "field"
+        assert reopened.shelf_life_unit_field.currentData() == "ЕдиницаСрока"
+        assert reopened.proposal() == accepted
+    finally:
+        reopened.deleteLater()
+
+    fixed_unit = optional_mapping(
+        description_field=False,
+        shelf_life_field="СрокДней",
+        shelf_life_unit="months",
+    )
+    dialog = MappingEditorDialog(
+        optional_schema(), "shop", "Основная 1С", mapping=fixed_unit
+    )
+    try:
+        assert dialog.description_mode.currentData() == "disabled"
+        assert dialog.shelf_life_mode.currentData() == "custom"
+        assert dialog.shelf_life_unit_mode.currentData() == "fixed"
+        assert dialog.shelf_life_unit.currentData() == "months"
+        assert not dialog.shelf_life_unit.isHidden()
+        assert dialog.shelf_life_unit_field.isHidden()
+        assert "месяцы" in dialog.shelf_life_hint.text()
+        assert dialog.proposal() == fixed_unit
+    finally:
+        dialog.deleteLater()
+
+
+def test_optional_controls_select_modes_and_metadata_aware_options(
+    qt: QApplication,
+) -> None:
+    dialog = MappingEditorDialog(optional_schema(), "shop", "Описание")
+    try:
+        description_values = {
+            dialog.description_field.itemData(index)
+            for index in range(dialog.description_field.count())
+        }
+        assert "ОписаниеТовара" in description_values
+        assert "Комментарий" in description_values
+        assert "PLU" not in description_values
+        assert "Дата" not in description_values
+        assert "СрокДней" not in description_values
+
+        shelf_values = {
+            dialog.shelf_life_field.itemData(index)
+            for index in range(dialog.shelf_life_field.count())
+        }
+        assert "СрокГодности" in shelf_values
+        assert "СрокДней" in shelf_values
+        assert "Дата" not in shelf_values
+        assert "Ref_Key" not in shelf_values
+
+        unit_values = {
+            dialog.shelf_life_unit_field.itemData(index)
+            for index in range(dialog.shelf_life_unit_field.count())
+        }
+        assert "ЕдиницаИзмеренияСрокаГодности" in unit_values
+        assert "ЕдиницаСрока" in unit_values
+        assert "СрокДней" not in unit_values
+        assert "PLU" not in unit_values
+        assert "Дата" not in unit_values
+
+        for combo in (
+            dialog.description_mode,
+            dialog.description_field,
+            dialog.shelf_life_mode,
+            dialog.shelf_life_field,
+            dialog.shelf_life_unit_mode,
+            dialog.shelf_life_unit_field,
+            dialog.shelf_life_unit,
+        ):
+            assert combo.accessibleName()
+
+        dialog.description_mode.setCurrentIndex(
+            dialog.description_mode.findData("disabled")
+        )
+        assert dialog.description_field.isHidden()
+        assert dialog.proposal()["description_field"] is False
+        assert "shelf_life_field" not in dialog.proposal()
+
+        dialog.description_mode.setCurrentIndex(
+            dialog.description_mode.findData("custom")
+        )
+        assert not dialog.description_field.isHidden()
+        dialog.description_field.setCurrentIndex(
+            dialog.description_field.findData("ОписаниеТовара")
+        )
+        assert dialog.proposal()["description_field"] == "ОписаниеТовара"
+
+        dialog.description_mode.setCurrentIndex(
+            dialog.description_mode.findData("auto")
+        )
+        assert "description_field" not in dialog.proposal()
+
+        dialog.shelf_life_mode.setCurrentIndex(
+            dialog.shelf_life_mode.findData("custom")
+        )
+        assert not dialog.shelf_life_field.isHidden()
+        assert not dialog.shelf_life_unit_mode.isHidden()
+        assert dialog.shelf_life_unit_mode.currentData() == "field"
+        assert (
+            dialog.shelf_life_unit_field.currentData()
+            == "ЕдиницаИзмеренияСрокаГодности"
+        )
+        dialog.shelf_life_field.setCurrentIndex(
+            dialog.shelf_life_field.findData("СрокДней")
+        )
+        assert dialog.proposal() == optional_mapping(
+            shelf_life_field="СрокДней",
+            shelf_life_unit_field="ЕдиницаИзмеренияСрокаГодности",
+        )
+
+        dialog.shelf_life_unit_mode.setCurrentIndex(
+            dialog.shelf_life_unit_mode.findData("fixed")
+        )
+        assert dialog.shelf_life_unit_field.isHidden()
+        assert not dialog.shelf_life_unit.isHidden()
+        assert dialog.shelf_life_unit.currentData() == "days"
+        dialog.shelf_life_unit.setCurrentIndex(
+            dialog.shelf_life_unit.findData("months")
+        )
+        assert dialog.proposal() == optional_mapping(
+            shelf_life_field="СрокДней",
+            shelf_life_unit="months",
+        )
+
+        dialog.shelf_life_unit_mode.setCurrentIndex(
+            dialog.shelf_life_unit_mode.findData("field")
+        )
+        dialog.shelf_life_unit_field.setCurrentIndex(
+            dialog.shelf_life_unit_field.findData("ЕдиницаСрока")
+        )
+        assert dialog.proposal() == optional_mapping(
+            shelf_life_field="СрокДней",
+            shelf_life_unit_field="ЕдиницаСрока",
+        )
+
+        dialog.shelf_life_mode.setCurrentIndex(
+            dialog.shelf_life_mode.findData("disabled")
+        )
+        assert dialog.shelf_life_field.isHidden()
+        assert dialog.shelf_life_unit_mode.isHidden()
+        assert dialog.proposal() == optional_mapping(shelf_life_field=False)
+        assert "shelf_life_unit_field" not in dialog.proposal()
+        assert "shelf_life_unit" not in dialog.proposal()
+
+        dialog.shelf_life_mode.setCurrentIndex(dialog.shelf_life_mode.findData("auto"))
+        assert "shelf_life_field" not in dialog.proposal()
+    finally:
+        dialog.deleteLater()
+
+
+def test_optional_missing_custom_field_is_explained_and_can_be_reselected(
+    qt: QApplication,
+) -> None:
+    existing = optional_mapping(
+        description_field="НетОписания",
+        shelf_life_field="НетСрока",
+        shelf_life_unit_field="НетЕдиницы",
+    )
+    dialog = MappingEditorDialog(
+        optional_schema(), "shop", "Основная 1С", mapping=existing
+    )
+    try:
+        assert dialog.description_field.currentData() == "НетОписания"
+        assert "нет в источнике" in dialog.description_field.currentText()
+        assert dialog.shelf_life_field.currentData() == "НетСрока"
+        assert "нет в источнике" in dialog.shelf_life_field.currentText()
+        assert dialog.shelf_life_unit_field.currentData() == "НетЕдиницы"
+        assert "нет в источнике" in dialog.shelf_life_unit_field.currentText()
+        assert "отсутствует" in dialog.description_hint.text()
+        assert "отсутствует" in dialog.shelf_life_hint.text()
+        assert not dialog.error.isHidden()
+        assert "отсутствует" in dialog.error.text()
+        with pytest.raises(ValueError, match="отсутствует"):
+            dialog.proposal()
+        dialog.accept()
+        assert dialog.result() != QDialog.DialogCode.Accepted
+        assert dialog.accepted_mapping is None
+
+        dialog.description_field.setCurrentIndex(
+            dialog.description_field.findData("ОписаниеТовара")
+        )
+        dialog.shelf_life_field.setCurrentIndex(
+            dialog.shelf_life_field.findData("СрокДней")
+        )
+        dialog.shelf_life_unit_field.setCurrentIndex(
+            dialog.shelf_life_unit_field.findData("ЕдиницаСрока")
+        )
+        assert dialog.error.isHidden()
+        assert (
+            dialog.description_hint.text()
+            == "Описание товара читается из поля «ОписаниеТовара»."
+        )
+        dialog.accept()
+        accepted = dialog.accepted_mapping
+        assert accepted is not None
+        assert accepted["description_field"] == "ОписаниеТовара"
+        assert accepted["shelf_life_field"] == "СрокДней"
+        assert accepted["shelf_life_unit_field"] == "ЕдиницаСрока"
+    finally:
+        dialog.deleteLater()
+
+    wrong_type = MappingEditorDialog(
+        optional_schema(),
+        "shop",
+        "Основная 1С",
+        mapping=optional_mapping(description_field="PLU"),
+    )
+    try:
+        assert "неподходящий тип" in wrong_type.description_field.currentText()
+        assert "неподходящий тип" in wrong_type.description_hint.text()
+        with pytest.raises(ValueError, match="неподходящий тип"):
+            wrong_type.proposal()
+    finally:
+        wrong_type.deleteLater()
+
+
+def test_validate_mapping_optional_description_and_shelf_life_contract(
+    qt: QApplication,
+) -> None:
+    schema = optional_schema()
+    base = optional_mapping()
+    assert validate_mapping(base, schema) == base
+    assert validate_mapping(base, catalog_schema()) == base
+
+    custom = optional_mapping(
+        description_field="ОписаниеТовара",
+        shelf_life_field="СрокДней",
+        shelf_life_unit_field="ЕдиницаСрока",
+    )
+    assert validate_mapping(custom, schema) == custom
+    fixed = optional_mapping(
+        shelf_life_field="СрокДней",
+        shelf_life_unit="days",
+    )
+    assert validate_mapping(fixed, schema) == fixed
+    disabled = optional_mapping(
+        description_field=False,
+        shelf_life_field=False,
+    )
+    assert validate_mapping(disabled, schema) == disabled
+
+    with pytest.raises(ValueError, match="ровно одну"):
+        validate_mapping(optional_mapping(shelf_life_field="СрокДней"), schema)
+    with pytest.raises(ValueError, match="ровно одну"):
+        validate_mapping(
+            optional_mapping(
+                shelf_life_field="СрокДней",
+                shelf_life_unit_field="ЕдиницаСрока",
+                shelf_life_unit="days",
+            ),
+            schema,
+        )
+    with pytest.raises(ValueError, match="только вместе"):
+        validate_mapping(optional_mapping(shelf_life_unit="days"), schema)
+    with pytest.raises(ValueError, match="days и months"):
+        validate_mapping(
+            optional_mapping(shelf_life_field="СрокДней", shelf_life_unit="weeks"),
+            schema,
+        )
+    with pytest.raises(ValueError, match="false"):
+        validate_mapping(optional_mapping(description_field=True), schema)
+    with pytest.raises(ValueError, match="неподходящий тип"):
+        validate_mapping(optional_mapping(description_field="PLU"), schema)
+    with pytest.raises(ValueError, match="неподходящий тип"):
+        validate_mapping(
+            optional_mapping(shelf_life_field="Дата", shelf_life_unit="days"),
+            schema,
+        )
+    with pytest.raises(ValueError, match="неподходящий тип"):
+        validate_mapping(
+            optional_mapping(
+                shelf_life_field="СрокДней",
+                shelf_life_unit_field="СрокДней",
+            ),
+            schema,
+        )
+    with pytest.raises(ValueError, match="неподходящий тип"):
+        validate_mapping(
+            base,
+            optional_schema(fields={**CATALOG_FIELDS, "Комментарий": "Edm.Int32"}),
+        )
+
+
+def test_optional_editor_output_matches_config_mapping_format(
+    qt: QApplication,
+) -> None:
+    dialog = MappingEditorDialog(optional_schema(), "shop", "Основная 1С")
+    try:
+        dialog.description_mode.setCurrentIndex(
+            dialog.description_mode.findData("custom")
+        )
+        dialog.description_field.setCurrentIndex(
+            dialog.description_field.findData("ОписаниеТовара")
+        )
+        dialog.shelf_life_mode.setCurrentIndex(
+            dialog.shelf_life_mode.findData("custom")
+        )
+        dialog.shelf_life_field.setCurrentIndex(
+            dialog.shelf_life_field.findData("СрокДней")
+        )
+        dialog.shelf_life_unit_mode.setCurrentIndex(
+            dialog.shelf_life_unit_mode.findData("fixed")
+        )
+        dialog.shelf_life_unit.setCurrentIndex(
+            dialog.shelf_life_unit.findData("months")
+        )
+        proposal = dialog.proposal()
+    finally:
+        dialog.deleteLater()
+    normalized = normalize_mappings(
+        {
+            "sources": {
+                "shop": {
+                    "url": "https://example.com/shop",
+                    "username_env": "SHOP_USER",
+                    "password_env": "SHOP_PASSWORD",
+                }
+            },
+            "mappings": {"optional": proposal},
+            "profiles": {},
+        }
+    )
+    assert normalized["mappings"] == {"optional": proposal}
+
+
+def test_sample_mapping_reads_optional_fields_auto_disabled_custom(
+    qt: QApplication,
+) -> None:
+    base_fields = ("PLU", "КодДляЭтикетки", "Description", "ЦенаЗаКг")
+    infobase = OptionalFakeInfobase()
+    sample = asyncio.run(sample_mapping(cast(Infobase, infobase), optional_mapping()))
+    section = sample.main
+    assert section is not None
+    assert section.fields == (
+        *base_fields,
+        "Комментарий",
+        "СрокГодности",
+        "ЕдиницаИзмеренияСрокаГодности",
+    )
+    assert section.rows[0]["Комментарий"] == "Описание 101"
+    assert section.rows[0]["СрокГодности"] == 30
+    assert section.rows[0]["ЕдиницаИзмеренияСрокаГодности"] == "День"
+    assert set(infobase.get_calls[0]["select"]) >= {
+        "Комментарий",
+        "СрокГодности",
+        "ЕдиницаИзмеренияСрокаГодности",
+    }
+
+    infobase = FakeInfobase()
+    sample = asyncio.run(
+        sample_mapping(
+            cast(Infobase, infobase),
+            optional_mapping(description_field=False, shelf_life_field=False),
+        )
+    )
+    section = sample.main
+    assert section is not None
+    assert section.fields == base_fields
+    assert not (
+        {
+            "Комментарий",
+            "СрокГодности",
+            "ЕдиницаИзмеренияСрокаГодности",
+            "ОписаниеТовара",
+            "СрокДней",
+            "ЕдиницаСрока",
+        }
+        & set(infobase.get_calls[0]["select"])
+    )
+
+    infobase = OptionalFakeInfobase()
+    sample = asyncio.run(
+        sample_mapping(
+            cast(Infobase, infobase),
+            optional_mapping(
+                description_field="ОписаниеТовара",
+                shelf_life_field="СрокДней",
+                shelf_life_unit_field="ЕдиницаСрока",
+            ),
+        )
+    )
+    section = sample.main
+    assert section is not None
+    assert section.fields == (
+        *base_fields,
+        "ОписаниеТовара",
+        "СрокДней",
+        "ЕдиницаСрока",
+    )
+    assert section.rows[0]["ОписаниеТовара"] == "Текст 101"
+    assert section.rows[0]["СрокДней"] == "45"
+    assert section.rows[0]["ЕдиницаСрока"] == "days"
+
+    infobase = OptionalFakeInfobase()
+    sample = asyncio.run(
+        sample_mapping(
+            cast(Infobase, infobase),
+            optional_mapping(shelf_life_field="СрокДней", shelf_life_unit="months"),
+        )
+    )
+    section = sample.main
+    assert section is not None
+    assert section.fields == (*base_fields, "Комментарий", "СрокДней")
+    assert "ЕдиницаСрока" not in infobase.get_calls[0]["select"]
+
+    infobase = OptionalFakeInfobase()
+    with pytest.raises(ValueError, match="отсутствует"):
+        asyncio.run(
+            sample_mapping(
+                cast(Infobase, infobase),
+                optional_mapping(description_field="НетПоля"),
+            )
+        )
+    assert infobase.get_calls == []

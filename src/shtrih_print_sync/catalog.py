@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
+from typing import Literal
 
 LABEL_LINE_LENGTH = 28
 LABEL_NAME_LENGTH = 2 * LABEL_LINE_LENGTH
@@ -19,11 +20,54 @@ class Product:
 
 
 @dataclass(frozen=True)
+class CatalogIssue:
+    code: str
+    field: str
+    reason: str
+    product: str
+    product_key: str = ""
+    value: str = ""
+    action: Literal["block", "skip", "warning"] = "block"
+    remedy: str = ""
+
+    def message(self) -> str:
+        identity = f"Товар «{self.product}»" if self.product else "Товар без названия"
+        if self.product_key:
+            identity += f" ({self.product_key})"
+        parts = [f"{identity} · {self.field}: {self.reason}"]
+        if self.value:
+            parts.append(f"Получено: {self.value}.")
+        if self.remedy:
+            parts.append(self.remedy)
+        return " ".join(parts)
+
+
+class CatalogValidationError(ValueError):
+    def __init__(
+        self, total: int, issues: list[CatalogIssue], *, summary: str = ""
+    ) -> None:
+        self.issues = tuple(issues)
+        blocked = sum(issue.action == "block" for issue in issues)
+        skipped = sum(issue.action == "skip" for issue in issues)
+        counts = f"Проверено товаров: {total}. Ошибок: {blocked}. Пропусков по правилам: {skipped}."
+        lines = [summary, counts] if summary else [counts]
+        actions = {
+            "block": "Блокирует",
+            "skip": "Пропуск по правилу",
+            "warning": "Замечание",
+        }
+        lines.extend(f"{actions[issue.action]}: {issue.message()}" for issue in issues)
+        super().__init__("\n".join(lines))
+
+
+@dataclass(frozen=True)
 class CatalogResult:
     products: list[Product]
     skipped: list[str]
     excluded: tuple[str, ...] = ()
     inactive_exclusions: int = 0
+    issues: tuple[CatalogIssue, ...] = ()
+    price_periods: tuple[tuple[int, str], ...] = ()
 
     @property
     def zero_price_count(self) -> int:

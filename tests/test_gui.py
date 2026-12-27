@@ -63,7 +63,8 @@ from shtrih_print_sync.updates import (
 def qt() -> Iterator[QApplication]:
     with pytest.MonkeyPatch.context() as environment:
         environment.setenv("QT_QPA_PLATFORM", "offscreen")
-        app = QApplication([])
+        existing = QApplication.instance()
+        app = existing if isinstance(existing, QApplication) else QApplication([])
         initialize_style(app)
         yield app
 
@@ -658,6 +659,80 @@ def test_group_editor_keeps_saved_selection_until_user_removes_stale_group(
         assert directory.selection() == ((), False)
     finally:
         directory.deleteLater()
+
+
+def test_sku_rule_is_visible_and_persisted_for_a_bound_sku_mapping(
+    qt: QApplication,
+) -> None:
+    entity = "Catalog_Номенклатура"
+    register = "InformationRegister_КодыТоваровSKU"
+    schema = PublishedSchema(
+        {
+            entity: {
+                "Ref_Key": "Edm.Guid",
+                "Description": "Edm.String",
+                "IsWeighted": "Edm.Boolean",
+                "Price": "Edm.Decimal",
+                "LabelText": "Edm.String",
+            }
+        },
+        {
+            register: {
+                "SKU": "Edm.Int32",
+                "Номенклатура_Key": "Edm.Guid",
+                "Характеристика_Key": "Edm.Guid",
+                "Партия_Key": "Edm.Guid",
+            }
+        },
+    )
+    existing: dict[str, object] = {
+        "entity": entity,
+        "source": "shop",
+        "mapping": "sku_mapping",
+        "name": "Description",
+        "price": "Price",
+        "product_key": "Ref_Key",
+        "code_source": "unf_sku",
+        "description_field": "LabelText",
+        "filter": "IsWeighted eq true",
+    }
+    wizard = ProfileWizard()
+    wizard.show()
+    try:
+        wizard.begin(schema, "Фрукты", existing=existing, fixed_mapping=True)
+        rule = wizard.price_policies.missing_sku
+        assert rule.isVisible() and rule.currentData() == "stop"
+        rule.setCurrentIndex(rule.findData("skip"))
+        assert wizard.has_changes
+        _, draft = wizard.proposal()
+        assert draft["missing_sku"] == "skip"
+        assert draft["description_field"] == "LabelText"
+    finally:
+        wizard.deleteLater()
+
+
+def test_long_catalog_report_is_scrollable_without_blocking_navigation(
+    tmp_path: Path, qt: QApplication
+) -> None:
+    storage = LocalSettings(tmp_path)
+    storage.set_admin_password("test-password")
+    window = OperatorWindow(storage, None)
+    window.show()
+    try:
+        window.nav_buttons[2].click()
+        page = window.settings
+        page._auth_password.setText("test-password")
+        page._auth_button.click()
+        report = "\n".join(f"Товар №{index}: не найден SKU." for index in range(40))
+        page._show_read_error(report)
+        qt.processEvents()
+        assert page._operation_error.text() == report
+        assert page._operation_error_area.verticalScrollBar().maximum() > 0
+        assert page._tabs.isEnabled()
+        page._set_error(page._operation_error, "")
+        assert page._operation_error_area.isHidden()
+    finally:
+        window.discard_and_close()
 
 
 def test_profile_wizard_fixed_mapping_preserves_mapping_and_business_edits(
@@ -1602,7 +1677,7 @@ def test_admin_transfer_applies_only_after_credentials_and_confirmation(
         page._export_button.click()
         payload = exchange_file.read_text(encoding="utf-8")
         exported = json.loads(payload)
-        assert exported["version"] == 4
+        assert exported["version"] == 5
         assert "source" not in exported and set(exported["sources"]) == {"default"}
         assert "mappings" in exported
         exported_profile = exported["profiles"]["retail"]

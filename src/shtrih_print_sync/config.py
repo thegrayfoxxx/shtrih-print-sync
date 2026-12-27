@@ -18,6 +18,11 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from .catalog import bounded_integer
 
 DEFAULT_SOURCE_ID = "default"
+UNF_CATALOG_ENTITY = "Catalog_Номенклатура"
+UNF_DESCRIPTION_FIELD = "Комментарий"
+UNF_SHELF_LIFE_FIELD = "СрокГодности"
+UNF_SHELF_LIFE_UNIT_FIELD = "ЕдиницаИзмеренияСрокаГодности"
+SHELF_LIFE_UNITS = frozenset({"days", "months"})
 MAPPING_TECHNICAL_FIELDS = (
     "entity",
     "plu",
@@ -27,6 +32,10 @@ MAPPING_TECHNICAL_FIELDS = (
     "product_key",
     "code_source",
     "exchange_rule",
+    "description_field",
+    "shelf_life_field",
+    "shelf_life_unit_field",
+    "shelf_life_unit",
 )
 MAPPING_PRICE_FIELDS = ("entity", "product_key", "value", "period")
 
@@ -68,6 +77,11 @@ class MissingPrice(StrEnum):
     ZERO = "zero"
 
 
+class MissingSku(StrEnum):
+    STOP = "stop"
+    SKIP = "skip"
+
+
 @dataclass(frozen=True)
 class Profile:
     entity: str
@@ -91,6 +105,13 @@ class Profile:
     allow_zero_price: bool = False
     product_groups: tuple[str, ...] = ()
     include_subgroups: bool = False
+    missing_sku: MissingSku = MissingSku.STOP
+    description_field: str | None = None
+    shelf_life_field: str | None = None
+    shelf_life_unit_field: str | None = None
+    shelf_life_unit: str | None = None
+    description_field_required: bool = False
+    shelf_life_field_required: bool = False
 
 
 class ScaleTransport(StrEnum):
@@ -120,6 +141,7 @@ class Scale:
     verify_item_code: bool = True
     verify_plu: bool = True
     verify_messages: bool = True
+    upload_shelf_life: bool = True
 
 
 @dataclass(frozen=True)
@@ -159,6 +181,71 @@ def identifier(table: Mapping[str, object], key: str) -> str:
             f"«{key}»: ожидается имя ресурса, поля или переменной окружения."
         )
     return value
+
+
+def _optional_odata_field(table: Mapping[str, object], key: str) -> str | bool | None:
+    """Имя поля OData, false для явного отключения или отсутствие настройки."""
+    if key not in table:
+        return None
+    value = table[key]
+    if value is False:
+        return False
+    if (
+        not isinstance(value, str)
+        or not value.strip()
+        or not value.strip().isidentifier()
+    ):
+        raise ValueError(f"«{key}»: ожидается имя поля OData или false.")
+    return value.strip()
+
+
+def _odata_field_name(table: Mapping[str, object], key: str) -> str | None:
+    if key not in table:
+        return None
+    value = table[key]
+    if (
+        not isinstance(value, str)
+        or not value.strip()
+        or not value.strip().isidentifier()
+    ):
+        raise ValueError(f"«{key}»: ожидается имя поля OData.")
+    return value.strip()
+
+
+def _fixed_shelf_life_unit(table: Mapping[str, object]) -> str | None:
+    if "shelf_life_unit" not in table:
+        return None
+    value = table["shelf_life_unit"]
+    if not isinstance(value, str) or value.strip() not in SHELF_LIFE_UNITS:
+        raise ValueError("Для настройки «shelf_life_unit» допустимы days и months.")
+    return value.strip()
+
+
+@dataclass(frozen=True)
+class LabelMapping:
+    description: str | bool | None
+    shelf_life: str | bool | None
+    unit_field: str | None
+    unit: str | None
+
+
+def load_label_mapping(table: Mapping[str, object]) -> LabelMapping:
+    description = _optional_odata_field(table, "description_field")
+    shelf_life = _optional_odata_field(table, "shelf_life_field")
+    unit_field = _odata_field_name(table, "shelf_life_unit_field")
+    unit = _fixed_shelf_life_unit(table)
+    if isinstance(shelf_life, str):
+        if (unit_field is None) == (unit is None):
+            raise ValueError(
+                "Для настройки «shelf_life_field» укажите ровно одну единицу "
+                "срока годности: поле «shelf_life_unit_field» или «shelf_life_unit»."
+            )
+    elif unit_field is not None or unit is not None:
+        raise ValueError(
+            "Настройки «shelf_life_unit_field» и «shelf_life_unit» допустимы "
+            "только вместе с явно указанным полем «shelf_life_field»."
+        )
+    return LabelMapping(description, shelf_life, unit_field, unit)
 
 
 def section(value: object, label: str) -> dict[str, object]:
@@ -733,8 +820,30 @@ def load_profile(table: Mapping[str, object]) -> Profile:
         )
     else:
         price = identifier(table, "price")
+    entity = identifier(table, "entity")
+    missing_sku = MissingSku.STOP
+    if "missing_sku" in table:
+        try:
+            missing_sku = MissingSku(required(table, "missing_sku"))
+        except ValueError:
+            raise ValueError(
+                "Для настройки «missing_sku» допустимы stop и skip."
+            ) from None
+
+    label = load_label_mapping(table)
+    description_field = (
+        label.description if isinstance(label.description, str) else None
+    )
+    shelf_life_field = label.shelf_life if isinstance(label.shelf_life, str) else None
+    shelf_life_unit_field = label.unit_field
+    if entity == UNF_CATALOG_ENTITY and label.description is None:
+        description_field = UNF_DESCRIPTION_FIELD
+    if entity == UNF_CATALOG_ENTITY and label.shelf_life is None:
+        shelf_life_field = UNF_SHELF_LIFE_FIELD
+        shelf_life_unit_field = UNF_SHELF_LIFE_UNIT_FIELD
+
     return Profile(
-        identifier(table, "entity"),
+        entity,
         required(table, "filter"),
         None if exchange_rule or sku_as_plu else identifier(table, "plu"),
         None if exchange_rule or sku_as_plu else identifier(table, "code"),
@@ -755,6 +864,13 @@ def load_profile(table: Mapping[str, object]) -> Profile:
         allow_zero_price=allow_zero_price,
         product_groups=product_groups,
         include_subgroups=include_subgroups,
+        missing_sku=missing_sku,
+        description_field=description_field,
+        shelf_life_field=shelf_life_field,
+        shelf_life_unit_field=shelf_life_unit_field,
+        shelf_life_unit=label.unit,
+        description_field_required=isinstance(label.description, str),
+        shelf_life_field_required=isinstance(label.shelf_life, str),
     )
 
 
@@ -830,6 +946,11 @@ def parse_settings(data: Mapping[str, object]) -> Settings:
         if not isinstance(upload_descriptions, bool):
             raise ValueError(
                 f"Весы «{key}»: upload_descriptions должно быть true или false."
+            )
+        upload_shelf_life = scale.get("upload_shelf_life", True)
+        if not isinstance(upload_shelf_life, bool):
+            raise ValueError(
+                f"Весы «{key}»: upload_shelf_life должно быть true или false."
             )
         lookup_new_plu_only = scale.get("lookup_new_plu_only", False)
         if not isinstance(lookup_new_plu_only, bool):
@@ -908,6 +1029,7 @@ def parse_settings(data: Mapping[str, object]) -> Settings:
             lookup_new_plu_only=lookup_new_plu_only,
             udp_read_retries=udp_read_retries,
             upload_descriptions=upload_descriptions,
+            upload_shelf_life=upload_shelf_life,
             verify_item_code=verify_item_code,
             verify_plu=verify_plu,
             verify_messages=verify_messages,

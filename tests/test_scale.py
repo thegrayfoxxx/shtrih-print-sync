@@ -184,15 +184,28 @@ def test_shelf_life_and_descriptions_on_emulator(
         assert client.read_message_line(plu, 2).text == "Условия хранения"
     assert upload(scale, "30", [detailed]) == UploadResult(1, 0)
 
+    shelf_disabled = replace(scale, upload_shelf_life=False)
+    changed_life = replace(detailed, shelf_life_days=90)
+    (plan,) = plan_scale(shelf_disabled, "30", [changed_life])
+    assert plan.status == "unchanged" and "оставить 60 дн." in plan.reason
+    assert upload(shelf_disabled, "30", [changed_life]) == UploadResult(1, 0)
+
     shorter = replace(detailed, description="Состав")
     (plan,) = plan_scale(scale, "30", [shorter])
-    assert plan.status == "changed" and plan.reason == "описание"
+    assert plan.status == "changed" and plan.reason == "описание: обновить"
     assert upload(scale, "30", [shorter]) == UploadResult(1, 1)
     with open_scale(scale, "30") as client:
         assert client.read_message_line(plu, 1).text == "Состав"
         assert client.read_message_line(plu, 2).text == ""
 
     cleared = replace(product, shelf_life_days=0, description="")
+    (plan,) = plan_scale(
+        scale, "30", [replace(detailed, shelf_life_days=None, description=None)]
+    )
+    assert "срок годности: оставить 60 дн." in plan.reason
+    assert "описание: оставить прежнее" in plan.reason
+    (plan,) = plan_scale(scale, "30", [cleared])
+    assert "описание: очистить" in plan.reason
     assert upload(scale, "30", [cleared]) == UploadResult(1, 1)
     assert upload(scale, "30", [cleared]) == UploadResult(1, 0)
     with open_scale(scale, "30") as client:

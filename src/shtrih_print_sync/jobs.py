@@ -14,7 +14,7 @@ from aiohttp import ClientError
 from filelock import FileLock
 from python_1c_odata import Infobase, ODataError
 
-from .catalog import CatalogResult
+from .catalog import CatalogIssue, CatalogResult
 from .config import DEFAULT_SOURCE_ID, Profile, Settings, Source
 from .diagnostics import Trace, step
 from .odata import (
@@ -74,6 +74,8 @@ class ScalePlanOutcome:
     price_kind_title: str = ""
     excluded: tuple[str, ...] = ()
     inactive_exclusions: int = 0
+    issues: tuple[CatalogIssue, ...] = ()
+    price_periods: tuple[tuple[int, str], ...] = ()
 
     @property
     def ok(self) -> bool:
@@ -399,6 +401,8 @@ def plan_scales(
                         price_kind_title=price_kind_title,
                         excluded=catalog.excluded,
                         inactive_exclusions=catalog.inactive_exclusions,
+                        issues=catalog.issues,
+                        price_periods=catalog.price_periods,
                     )
             outcomes.append(result)
     return outcomes
@@ -434,6 +438,7 @@ def format_write_plan(outcome: ScalePlanOutcome) -> str:
         "conflict": "Конфликты",
     }
     sections: dict[str, list[str]] = {status: [] for status in titles}
+    price_periods = dict(outcome.price_periods)
     for entry in outcome.entries:
         product = entry.product
         line = f"ПЛУ {product.plu} · код {product.code} · {product.name}"
@@ -445,6 +450,8 @@ def format_write_plan(outcome: ScalePlanOutcome) -> str:
             ):
                 price = f"{_plan_price(entry.previous_price)} → {price}"
             line += f" · {price} ₽/кг"
+            if period := price_periods.get(product.plu):
+                line += f" · цена действует с {period}"
         if entry.reason:
             line += f" · {entry.reason}"
         sections[entry.status].append(line)
@@ -473,8 +480,24 @@ def format_write_plan(outcome: ScalePlanOutcome) -> str:
         )
     if outcome.skipped:
         lines.extend(
-            ("", "Пропущенные товары (прежние записи остаются):", *outcome.skipped)
+            (
+                "",
+                "Пропущенные товары (прежние записи остаются):",
+                *(
+                    [
+                        issue.message()
+                        for issue in outcome.issues
+                        if issue.action == "skip"
+                    ]
+                    or outcome.skipped
+                ),
+            )
         )
+    warnings = [
+        issue.message() for issue in outcome.issues if issue.action == "warning"
+    ]
+    if warnings:
+        lines.extend(("", "Замечания к данным 1С:", *warnings))
     if outcome.excluded:
         lines.extend(
             (
@@ -662,7 +685,21 @@ def run_scales(
                                     "Они не входят в текущую выборку и не перечисляются."
                                 )
                             if catalog.skipped:
-                                message += "\n\n" + "\n".join(catalog.skipped)
+                                skips = [
+                                    issue.message()
+                                    for issue in catalog.issues
+                                    if issue.action == "skip"
+                                ]
+                                message += "\n\n" + "\n".join(skips or catalog.skipped)
+                            warnings = [
+                                issue.message()
+                                for issue in catalog.issues
+                                if issue.action == "warning"
+                            ]
+                            if warnings:
+                                message += "\n\nЗамечания к данным 1С:\n" + "\n".join(
+                                    warnings
+                                )
                             if catalog.excluded:
                                 message += (
                                     "\n\nИсключённые вручную товары:\n"

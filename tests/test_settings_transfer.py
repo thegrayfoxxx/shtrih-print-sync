@@ -4,12 +4,14 @@ from typing import Any, cast
 
 import pytest
 
-from shtrih_print_sync.config import parse_settings
+from shtrih_print_sync.config import MissingSku, parse_settings
 from shtrih_print_sync.settings_transfer import (
     DEFAULT_SOURCE_ID,
     EXPORT_VERSION,
     LEGACY_EXPORT_VERSION,
+    MAPPING_V5_EXPORT_VERSION,
     PREVIOUS_EXPORT_VERSION,
+    PROFILE_V4_EXPORT_VERSION,
     SCALE_PASSWORD_REF,
     SOURCE_PASSWORD_REF,
     SOURCE_USERNAME_REF,
@@ -211,13 +213,14 @@ def legacy_v1_settings_data() -> dict[str, Any]:
     return data
 
 
-def test_export_is_v4_canonical_with_mappings_and_sanitized(tmp_path: Path) -> None:
+def test_export_is_v5_canonical_with_mappings_and_sanitized(tmp_path: Path) -> None:
     path = tmp_path / "settings-export.json"
     export_settings(settings_data(), path)
 
     raw = json.loads(path.read_text(encoding="utf-8"))
     assert raw["version"] == EXPORT_VERSION
-    assert EXPORT_VERSION == 4
+    assert EXPORT_VERSION == MAPPING_V5_EXPORT_VERSION == 5
+    assert PROFILE_V4_EXPORT_VERSION == 4
     assert set(raw) == {
         "version",
         "sources",
@@ -803,6 +806,11 @@ def _put(data: dict[str, Any], path: tuple[str, ...], value: object) -> None:
         (("profiles", "retail", "price_kind_title"), ["Розничная"]),
         (("profiles", "retail", "selected_products"), [[PRODUCT_1]]),
         (("profiles", "retail", "selected_products"), [42]),
+        (("profiles", "retail", "missing_sku"), ["skip"]),
+        (("mappings", "retail_mapping", "description_field"), True),
+        (("mappings", "retail_mapping", "shelf_life_field"), {"nested": "Срок"}),
+        (("mappings", "retail_mapping", "shelf_life_unit_field"), False),
+        (("mappings", "retail_mapping", "shelf_life_unit"), True),
         (("profiles", "priced", "prices", "filter"), ["PriceType eq 'Retail'"]),
         (("profiles", "priced", "prices", "wrong_unit_price"), {"value": "stop"}),
         (("scales", "archive", "host"), {"nested": "127.0.0.2"}),
@@ -840,6 +848,11 @@ def test_export_rejects_nested_or_wrongly_typed_allowlisted_values(
         (("profiles", "retail", "filter"), {"nested": "IsWeighted eq true"}),
         (("profiles", "retail", "price_kind_title"), ["Розничная"]),
         (("profiles", "retail", "selected_products"), [[PRODUCT_1]]),
+        (("profiles", "retail", "missing_sku"), ["skip"]),
+        (("mappings", "retail_mapping", "description_field"), True),
+        (("mappings", "retail_mapping", "shelf_life_field"), {"nested": "Срок"}),
+        (("mappings", "retail_mapping", "shelf_life_unit_field"), False),
+        (("mappings", "retail_mapping", "shelf_life_unit"), True),
         (("profiles", "priced", "prices", "filter"), ["PriceType eq 'Retail'"]),
         (("profiles", "priced", "prices", "missing_kg_price"), {"value": "skip"}),
         # Отключённые весы не проверяются parse_settings, поэтому форма полей
@@ -955,3 +968,193 @@ def test_export_and_read_do_not_touch_local_settings(tmp_path: Path) -> None:
     read_settings_export(export_path)
 
     assert local.read_text(encoding="utf-8") == '{"local":"must stay"}'
+
+
+def test_v5_roundtrip_preserves_missing_sku_and_mapping_read_fields(
+    tmp_path: Path,
+) -> None:
+    data = settings_data()
+    data["mappings"]["retail_mapping"].update(
+        {
+            "description_field": "Описание",
+            "shelf_life_field": "СрокХранения",
+            "shelf_life_unit": "months",
+        }
+    )
+    data["mappings"]["priced_mapping"].update(
+        {
+            "description_field": False,
+            "shelf_life_field": "СрокХранения",
+            "shelf_life_unit_field": "ЕдиницаСрока",
+        }
+    )
+    data["profiles"]["retail"]["missing_sku"] = "skip"
+    data["profiles"]["priced"]["missing_sku"] = "stop"
+    data["scales"]["counter"]["upload_shelf_life"] = False
+
+    exported = tmp_path / "exported-v5.json"
+    reexported = tmp_path / "reexported-v5.json"
+    export_settings(data, exported)
+
+    raw = json.loads(exported.read_text(encoding="utf-8"))
+    assert raw["version"] == 5
+    assert raw["mappings"]["retail_mapping"]["description_field"] == "Описание"
+    assert raw["mappings"]["retail_mapping"]["shelf_life_field"] == "СрокХранения"
+    assert raw["mappings"]["retail_mapping"]["shelf_life_unit"] == "months"
+    assert "shelf_life_unit_field" not in raw["mappings"]["retail_mapping"]
+    priced_mapping = raw["mappings"]["priced_mapping"]
+    assert priced_mapping["description_field"] is False
+    assert priced_mapping["shelf_life_field"] == "СрокХранения"
+    assert priced_mapping["shelf_life_unit_field"] == "ЕдиницаСрока"
+    assert "shelf_life_unit" not in priced_mapping
+    assert raw["profiles"]["retail"]["missing_sku"] == "skip"
+    assert raw["profiles"]["priced"]["missing_sku"] == "stop"
+
+    imported = cast(dict[str, Any], read_settings_export(exported))
+    assert imported["mappings"] == raw["mappings"]
+    assert imported["profiles"]["retail"]["missing_sku"] == "skip"
+    assert imported["profiles"]["priced"]["missing_sku"] == "stop"
+    parsed = parse_settings(imported)
+    assert not parsed.scales["counter"].upload_shelf_life
+    retail = parsed.profiles["retail"]
+    assert retail.missing_sku is MissingSku.SKIP
+    assert retail.description_field == "Описание"
+    assert retail.description_field_required is True
+    assert retail.shelf_life_field == "СрокХранения"
+    assert retail.shelf_life_field_required is True
+    assert retail.shelf_life_unit == "months"
+    assert retail.shelf_life_unit_field is None
+    priced = parsed.profiles["priced"]
+    assert priced.missing_sku is MissingSku.STOP
+    assert priced.description_field is None
+    assert priced.description_field_required is False
+    assert priced.shelf_life_field == "СрокХранения"
+    assert priced.shelf_life_unit_field == "ЕдиницаСрока"
+    assert priced.shelf_life_unit is None
+
+    export_settings(imported, reexported)
+    assert json.loads(reexported.read_text(encoding="utf-8")) == raw
+
+
+def test_read_v4_export_imports_with_legacy_unf_defaults_and_reexports_v5(
+    tmp_path: Path,
+) -> None:
+    data = settings_data()
+    data["mappings"]["retail_mapping"]["entity"] = "Catalog_Номенклатура"
+    retail = data["profiles"]["retail"]
+    retail.pop("selected_products")
+    retail.update(
+        {
+            "excluded_products": [PRODUCT_1],
+            "allow_zero_price": True,
+            "product_groups": [PRODUCT_2],
+            "include_subgroups": True,
+        }
+    )
+    path = tmp_path / "v4-export.json"
+    path.write_text(json.dumps({"version": 4, **data}), encoding="utf-8")
+
+    imported = cast(dict[str, Any], read_settings_export(path))
+
+    assert "missing_sku" not in imported["profiles"]["retail"]
+    assert "description_field" not in imported["mappings"]["retail_mapping"]
+    assert "shelf_life_field" not in imported["mappings"]["retail_mapping"]
+    parsed = parse_settings(imported)
+    profile = parsed.profiles["retail"]
+    assert profile.missing_sku is MissingSku.STOP
+    assert profile.description_field == "Комментарий"
+    assert profile.description_field_required is False
+    assert profile.shelf_life_field == "СрокГодности"
+    assert profile.shelf_life_unit_field == "ЕдиницаИзмеренияСрокаГодности"
+    assert profile.shelf_life_field_required is False
+    assert profile.excluded_products == (PRODUCT_1,)
+    assert profile.allow_zero_price is True
+    assert profile.product_groups == (PRODUCT_2,)
+    assert profile.include_subgroups is True
+
+    exported = tmp_path / "reexported.json"
+    export_settings(imported, exported)
+    raw = json.loads(exported.read_text(encoding="utf-8"))
+    assert raw["version"] == 5
+    assert "missing_sku" not in raw["profiles"]["retail"]
+    assert "description_field" not in raw["mappings"]["retail_mapping"]
+
+
+@pytest.mark.parametrize("version", [3, 4])
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda data: data["profiles"]["retail"].__setitem__("missing_sku", "skip"),
+        lambda data: data["mappings"]["retail_mapping"].__setitem__(
+            "description_field", "Описание"
+        ),
+        lambda data: data["mappings"]["retail_mapping"].update(
+            {"description_field": False}
+        ),
+        lambda data: data["mappings"]["retail_mapping"].update(
+            {"shelf_life_field": "СрокХранения", "shelf_life_unit": "days"}
+        ),
+        lambda data: data["mappings"]["retail_mapping"].update(
+            {
+                "shelf_life_field": "СрокХранения",
+                "shelf_life_unit_field": "ЕдиницаСрока",
+            }
+        ),
+    ],
+)
+def test_older_exports_reject_v5_fields_requiring_version_5(
+    tmp_path: Path, version: int, mutate: Any
+) -> None:
+    path = tmp_path / "old-version.json"
+    data = settings_data()
+    mutate(data)
+    path.write_text(json.dumps({"version": version, **data}), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="версии 5"):
+        read_settings_export(path)
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_v1_and_v2_reject_v5_fields_instead_of_migrating_silently(
+    tmp_path: Path, version: int
+) -> None:
+    path = tmp_path / "legacy-v5-field.json"
+    if version == 1:
+        data = legacy_v1_settings_data()
+        data["profiles"]["retail"]["missing_sku"] = "skip"
+    else:
+        data = old_v2_settings_data()
+        data["profiles"]["retail"]["description_field"] = "Описание"
+    path.write_text(json.dumps({"version": version, **data}), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="версии 5"):
+        read_settings_export(path)
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda data: data["profiles"]["retail"].__setitem__("missing_sku", "zero"),
+        lambda data: data["mappings"]["retail_mapping"].__setitem__(
+            "shelf_life_field", "СрокХранения"
+        ),
+        lambda data: data["mappings"]["retail_mapping"].update(
+            {
+                "shelf_life_field": "СрокХранения",
+                "shelf_life_unit": "days",
+                "shelf_life_unit_field": "ЕдиницаСрока",
+            }
+        ),
+    ],
+)
+def test_export_rejects_invalid_v5_settings_atomically(
+    tmp_path: Path, mutate: Any
+) -> None:
+    path = tmp_path / "must-not-exist.json"
+    data = settings_data()
+    mutate(data)
+
+    with pytest.raises(ValueError):
+        export_settings(data, path)
+
+    assert not path.exists()

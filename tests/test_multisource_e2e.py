@@ -8,14 +8,15 @@ from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 import pytest
 from shtrih_print_sdk import DeviceError, ExtendedPlu
 
 from shtrih_print_sync import jobs
 from shtrih_print_sync.catalog import Product
-from shtrih_print_sync.config import load_settings
+from shtrih_print_sync.config import MissingSku, load_settings
+from shtrih_print_sync.odata import EMPTY_GUID, UNF_SKU
 from shtrih_print_sync.scale import check_scale, open_scale
 
 requires_emulator = pytest.mark.skipif(
@@ -88,7 +89,11 @@ def basic_credentials(header: str | None) -> tuple[str, str]:
 
 @contextmanager
 def odata_source(
-    products: list[dict[str, object]], *, username: str, password: str
+    products: list[dict[str, object]],
+    *,
+    username: str,
+    password: str,
+    sku_rows: list[dict[str, object]] | None = None,
 ) -> Generator[ODataFixture]:
     state = ODataFixture(username, password, products)
 
@@ -104,11 +109,29 @@ def odata_source(
                 return
             if url.path.endswith("/$metadata"):
                 body = METADATA
-            elif url.path.endswith("/$count"):
-                body = str(len(state.products))
+                if sku_rows is not None:
+                    body = body.replace(
+                        "</Schema>",
+                        f"""
+  <EntityType Name="Sku">
+    <Key><PropertyRef Name="SKU"/></Key>
+    <Property Name="SKU" Type="Edm.Int32"/>
+    <Property Name="Номенклатура_Key" Type="Edm.Guid"/>
+    <Property Name="Характеристика_Key" Type="Edm.Guid"/>
+    <Property Name="Партия_Key" Type="Edm.Guid"/>
+  </EntityType>
+  <EntitySet Name="{UNF_SKU}" EntityType="Sku"/>
+</Schema>""",
+                    )
             else:
+                path = unquote(url.path).split("/")
+                is_count = path[-1] == "$count"
+                entity = path[-2] if is_count else path[-1]
+                rows = (sku_rows or []) if entity == UNF_SKU else state.products
                 skip = int(parse_qs(url.query).get("$skip", ["0"])[0])
-                body = json.dumps({"value": state.products[skip:]})
+                body = (
+                    str(len(rows)) if is_count else json.dumps({"value": rows[skip:]})
+                )
             data = body.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Length", str(len(data)))
@@ -341,11 +364,12 @@ def test_sources_isolate_profiles_and_continue_after_one_source_fails(
 
 
 @requires_emulator
-def test_excluded_product_does_not_change_existing_plu(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("missing_sku", [False, True], ids=["excluded", "missing-sku"])
+def test_omitted_product_does_not_change_existing_plu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing_sku: bool
 ) -> None:
     emulator_port = int(os.environ["SHTRIH_TEST_EMULATOR_PORT"])
-    included_plu = 73
+    included_plu = 75 if missing_sku else 73
     excluded_plu = 74
     excluded_code = 7401
     included: dict[str, object] = {**SHOP_PRODUCT, "PLU": included_plu, "Code": 7301}
@@ -361,18 +385,50 @@ def test_excluded_product_does_not_change_existing_plu(
     }
     monkeypatch.setattr(jobs, "operation_lock", lambda _name: nullcontext())
 
+    sku_rows = (
+        [
+            {
+                "SKU": included_plu,
+                "Номенклатура_Key": included["Ref_Key"],
+                "Характеристика_Key": EMPTY_GUID,
+                "Партия_Key": EMPTY_GUID,
+            }
+        ]
+        if missing_sku
+        else None
+    )
     with odata_source(
-        [included, excluded], username="shop-user", password="shop-password"
+        [included, excluded],
+        username="shop-user",
+        password="shop-password",
+        sku_rows=sku_rows,
     ) as shop:
         config_path = tmp_path / "config.toml"
         write_multisource_config(
             config_path, shop=shop, warehouse=shop, emulator_port=emulator_port
         )
         settings = load_settings(config_path)
-        settings.profiles["shop_fruits"] = replace(
-            settings.profiles["shop_fruits"],
-            excluded_products=(str(excluded["Ref_Key"]),),
-        )
+        base = settings.profiles["shop_fruits"]
+        if missing_sku:
+            profile = replace(
+                base, sku_as_plu=True, plu=None, code=None, product_key="Ref_Key"
+            )
+            settings.profiles["shop_fruits"] = profile
+            blocked = asyncio.run(
+                jobs.prepare_upload(settings, ["counter"], secrets.__getitem__)
+            )["shop_fruits"]
+            assert (
+                isinstance(blocked, str)
+                and "Груши" in blocked
+                and "Не найден SKU" in blocked
+            )
+            settings.profiles["shop_fruits"] = replace(
+                profile, missing_sku=MissingSku.SKIP
+            )
+        else:
+            settings.profiles["shop_fruits"] = replace(
+                base, excluded_products=(str(excluded["Ref_Key"]),)
+            )
         counter = settings.scales["counter"]
         sentinel = ExtendedPlu(
             number=excluded_plu,
@@ -388,8 +444,12 @@ def test_excluded_product_does_not_change_existing_plu(
         )
         catalog = prepared["shop_fruits"]
         assert not isinstance(catalog, str), catalog
-        assert catalog.excluded == ("Груши",)
-        assert not catalog.skipped
+        if missing_sku:
+            assert not catalog.excluded
+            assert len(catalog.skipped) == 1 and "Груши" in catalog.skipped[0]
+        else:
+            assert catalog.excluded == ("Груши",)
+            assert not catalog.skipped
 
         outcomes: list[jobs.Outcome] = []
         jobs.run_scales(
@@ -404,7 +464,9 @@ def test_excluded_product_does_not_change_existing_plu(
         )
 
         (outcome,) = outcomes
-        assert outcome.ok and not outcome.partial, outcome.message
+        assert outcome.ok and outcome.partial is missing_sku, outcome.message
+        if missing_sku:
+            assert "Не найден SKU" in outcome.message
         with open_scale(counter, "30") as client:
             assert client.read_extended_plu(included_plu).price_minor == GOOD_PRICE
             retained = client.read_extended_plu(excluded_plu)

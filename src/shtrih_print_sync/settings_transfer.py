@@ -1,14 +1,15 @@
 """Перенос настроек между кассами без паролей и служебных данных.
 
-Файл экспорта — обычный JSON с полем ``version``. Текущий формат (версия 4)
+Файл экспорта — обычный JSON с полем ``version``. Текущий формат (версия 5)
 хранит источники 1С в разделе ``sources``, технические соответствия полей 1С в
 разделе ``mappings`` и бизнес-ассортименты в ``profiles``. Каждый профиль явно
 ссылается на источник (``profile.source``) и соответствие
 (``profile.mapping``), причём источник профиля совпадает с источником
-соответствия. Версия 4 добавляет правила отбора и цен, которых не было в
-версии 3. При импорте принимаются также форматы версий 1 и 2: одиночный
-``source`` версии 1 становится источником ``default``, а старые профили с
-техническими полями переносятся в ``mappings`` штатной миграцией конфигурации.
+соответствия. Версия 4 добавила правила отбора и цен, версия 5 — политику
+отсутствующего SKU и поля описания и срока годности в сопоставлениях.
+При импорте принимаются также форматы версий 1–4: одиночный ``source``
+версии 1 становится источником ``default``, а старые профили с техническими
+полями переносятся в ``mappings`` штатной миграцией конфигурации.
 
 В файле нет значений учётных данных и ссылок на Credential Manager: поля
 ``username_env`` и ``password_env`` в него не записываются.
@@ -38,8 +39,10 @@ from .config import (  # noqa: F401 - DEFAULT_SOURCE_ID реэкспортиру
     write_json,
 )
 
-EXPORT_VERSION = 4
+EXPORT_VERSION = 5
 MAPPING_EXPORT_VERSION = 3
+PROFILE_V4_EXPORT_VERSION = 4
+MAPPING_V5_EXPORT_VERSION = 5
 PREVIOUS_EXPORT_VERSION = 2
 LEGACY_EXPORT_VERSION = 1
 
@@ -55,6 +58,10 @@ SCALE_PASSWORD_REF = "settings_export_scale_password"
 
 def _string(value: object) -> bool:
     return isinstance(value, str)
+
+
+def _string_or_false(value: object) -> bool:
+    return isinstance(value, str) or value is False
 
 
 def _boolean(value: object) -> bool:
@@ -96,6 +103,12 @@ SOURCE_SCHEMA: Schema = {
     "url": (_string, "строкой"),
     "timezone": (_string, "строкой"),
 }
+MAPPING_V5_FIELDS: Schema = {
+    "description_field": (_string_or_false, "строкой или false"),
+    "shelf_life_field": (_string_or_false, "строкой или false"),
+    "shelf_life_unit_field": (_string, "строкой"),
+    "shelf_life_unit": (_string, "строкой"),
+}
 MAPPING_SCHEMA: Schema = {
     "source": (_string, "строкой"),
     "title": (_string, "строкой"),
@@ -107,6 +120,7 @@ MAPPING_SCHEMA: Schema = {
     "product_key": (_string, "строкой"),
     "code_source": (_string, "строкой"),
     "exchange_rule": (_string, "строкой"),
+    **MAPPING_V5_FIELDS,
 }
 MAPPING_PRICES_SCHEMA: Schema = {
     "entity": (_string, "строкой"),
@@ -120,6 +134,9 @@ PROFILE_V4_FIELDS: Schema = {
     "product_groups": (_string_list, "списком строк"),
     "include_subgroups": (_boolean, "true или false"),
 }
+PROFILE_V5_FIELDS: Schema = {
+    "missing_sku": (_string, "строкой"),
+}
 PROFILE_SCHEMA: Schema = {
     "source": (_string, "строкой"),
     "mapping": (_string, "строкой"),
@@ -131,6 +148,7 @@ PROFILE_SCHEMA: Schema = {
     "missing_price": (_string, "строкой"),
     "price_kind_title": (_string, "строкой"),
     **PROFILE_V4_FIELDS,
+    **PROFILE_V5_FIELDS,
 }
 PROFILE_PRICES_SCHEMA: Schema = {
     "filter": (_string, "строкой"),
@@ -149,6 +167,7 @@ SCALE_SCHEMA: Schema = {
     "batch_upload": (_boolean, "true или false"),
     "fast_load": (_boolean, "true или false"),
     "upload_descriptions": (_boolean, "true или false"),
+    "upload_shelf_life": (_boolean, "true или false"),
     "lookup_new_plu_only": (_boolean, "true или false"),
     "verify_item_code": (_boolean, "true или false"),
     "verify_plu": (_boolean, "true или false"),
@@ -170,6 +189,7 @@ MAPPING_TECHNICAL_PROFILE_FIELDS = frozenset(
         "product_key",
         "code_source",
         "exchange_rule",
+        *MAPPING_V5_FIELDS,
     }
 )
 MAPPING_TECHNICAL_PRICE_FIELDS = frozenset({"entity", "product_key", "value", "period"})
@@ -228,8 +248,19 @@ def _sanitized_source(value: object, key: str) -> dict[str, object]:
     return result
 
 
-def _sanitized_mapping(value: object, key: str) -> dict[str, object]:
+def _sanitized_mapping(
+    value: object, key: str, version: int | None
+) -> dict[str, object]:
     mapping = _mapping(value, f"mappings.{key}")
+    if (
+        version is not None
+        and version < MAPPING_V5_EXPORT_VERSION
+        and MAPPING_V5_FIELDS.keys() & mapping.keys()
+    ):
+        raise ValueError(
+            f"Файл настроек: поля соответствия «{key}» требуют формата "
+            f"экспорта версии {MAPPING_V5_EXPORT_VERSION}."
+        )
     result = _allowed(mapping, MAPPING_SCHEMA, f"mappings.{key}")
     if "prices" in mapping:
         prices = _mapping(mapping["prices"], f"mappings.{key}.prices")
@@ -245,11 +276,21 @@ def _sanitized_profile(
     profile = _mapping(value, key)
     if (
         version is not None
-        and version < EXPORT_VERSION
+        and version < PROFILE_V4_EXPORT_VERSION
         and PROFILE_V4_FIELDS.keys() & profile.keys()
     ):
         raise ValueError(
-            f"Настройки ассортимента «{key}» требуют формата экспорта версии 4."
+            f"Настройки ассортимента «{key}» требуют формата экспорта версии "
+            f"{PROFILE_V4_EXPORT_VERSION}."
+        )
+    if (
+        version is not None
+        and version < MAPPING_V5_EXPORT_VERSION
+        and PROFILE_V5_FIELDS.keys() & profile.keys()
+    ):
+        raise ValueError(
+            f"Настройки ассортимента «{key}» требуют формата экспорта версии "
+            f"{MAPPING_V5_EXPORT_VERSION}."
         )
     result = _allowed(profile, PROFILE_SCHEMA, f"profiles.{key}")
     if "prices" in profile:
@@ -260,8 +301,17 @@ def _sanitized_profile(
     return result
 
 
-def _sanitized_scale(value: object, key: str) -> dict[str, object]:
-    return _allowed(_mapping(value, key), SCALE_SCHEMA, f"scales.{key}")
+def _sanitized_scale(value: object, key: str, version: int | None) -> dict[str, object]:
+    scale = _mapping(value, key)
+    if (
+        version is not None
+        and version < MAPPING_V5_EXPORT_VERSION
+        and "upload_shelf_life" in scale
+    ):
+        raise ValueError(
+            f"Настройки срока годности весов «{key}» требуют формата версии 5."
+        )
+    return _allowed(scale, SCALE_SCHEMA, f"scales.{key}")
 
 
 def _sanitized_group(value: object, key: str) -> dict[str, object]:
@@ -412,7 +462,11 @@ def _normalize(data: Mapping[str, object], version: int | None) -> dict[str, obj
         _require_explicit_profile_sources(data)
         legacy = _without_legacy_mapping_fields(data)
         return normalize_mappings(normalize_sources(legacy))
-    if version in {MAPPING_EXPORT_VERSION, EXPORT_VERSION}:
+    if version in {
+        MAPPING_EXPORT_VERSION,
+        PROFILE_V4_EXPORT_VERSION,
+        EXPORT_VERSION,
+    }:
         _validate_canonical_shape(data)
         return normalize_mappings(normalize_sources(data))
     # Экспорт текущего формата проверяет ссылки явно, чтобы не дать
@@ -437,7 +491,8 @@ def _sanitized_settings(
 
     raw_mappings = _mapping(normalized.get("mappings"), "mappings")
     mappings = {
-        key: _sanitized_mapping(value, key) for key, value in raw_mappings.items()
+        key: _sanitized_mapping(value, key, version)
+        for key, value in raw_mappings.items()
     }
 
     raw_profiles = _mapping(normalized.get("profiles"), "profiles")
@@ -452,7 +507,9 @@ def _sanitized_settings(
         "sources": sources,
         "mappings": mappings,
         "profiles": profiles,
-        "scales": {key: _sanitized_scale(value, key) for key, value in scales.items()},
+        "scales": {
+            key: _sanitized_scale(value, key, version) for key, value in scales.items()
+        },
         "scale_groups": {
             key: _sanitized_group(value, key) for key, value in groups.items()
         },
@@ -504,7 +561,7 @@ def read_settings_export(path: Path) -> dict[str, object]:
     ссылками ``source`` и ``mapping``, а также ``scales`` с
     ``SCALE_PASSWORD_REF``. Перед атомарным сохранением замените каждую
     заглушку каждого источника и весов на реальную уникальную ссылку и
-    запросите соответствующие секреты. Файлы версий 1–3 поддерживаются.
+    запросите соответствующие секреты. Файлы версий 1–4 поддерживаются.
     Локальные настройки функция не изменяет.
     """
     try:
@@ -524,6 +581,7 @@ def read_settings_export(path: Path) -> dict[str, object]:
         LEGACY_EXPORT_VERSION,
         PREVIOUS_EXPORT_VERSION,
         MAPPING_EXPORT_VERSION,
+        PROFILE_V4_EXPORT_VERSION,
         EXPORT_VERSION,
     }:
         raise ValueError("Файл настроек: неподдерживаемая версия экспорта.")

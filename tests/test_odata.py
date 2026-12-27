@@ -250,9 +250,9 @@ def test_unf_rule_loads_assigned_plu_sku_and_latest_price(monkeypatch, price_iss
     infobase = Infobase("http://127.0.0.1", "test", "u", "p")
     errors = {
         "missing": "Яблоки.*Не найдена цена",
-        "unit": "не за килограмм.*Яблоки",
+        "unit": "Яблоки.*не за килограмм",
         "tie": "несколько цен",
-        "skip_all": "Нет товаров с ценой за кг.*Пропущено товаров: 1",
+        "skip_all": "После проверок не осталось товаров.*Пропущено товаров: 2",
     }
     if price_issue in errors:
         message = errors[price_issue]
@@ -264,7 +264,7 @@ def test_unf_rule_loads_assigned_plu_sku_and_latest_price(monkeypatch, price_iss
         reason = (
             "цена указана не за килограмм"
             if price_issue == "skip_unit"
-            else "не найдена цена по выбранному виду и отбору"
+            else "не найдена цена по выбранному виду и отбору — опубликована только будущая цена"
         )
         assert result.skipped == [f"ПЛУ 7 «Яблоки»: {reason}"]
     else:
@@ -281,6 +281,10 @@ def test_unf_rule_loads_assigned_plu_sku_and_latest_price(monkeypatch, price_iss
             )
         ]
         assert result.skipped == ["«Груши»: нет назначения ПЛУ в правиле УНФ."]
+        assert result.price_periods == ((7, "2020-12-31T21:00:00+00:00"),)
+        assert any(
+            issue.code == "shelf_life_months_converted" for issue in result.issues
+        )
 
 
 @pytest.mark.parametrize("base_sku_count", [0, 1, 2])
@@ -368,6 +372,70 @@ def test_saved_product_selection_is_applied_before_validation(monkeypatch, found
             asyncio.run(read_catalog(infobase, profile))
 
 
+def test_sku_report_distinguishes_missing_variants_and_ambiguous(monkeypatch):
+    keys = [str(UUID(int=n)) for n in range(1, 6)]
+    names = ("Без SKU", "С характеристикой", "Два SKU", "Готовый", "Исключённый")
+    cards = [
+        {
+            "Ref_Key": key,
+            "Description": name,
+            "Price": None if key == keys[0] else "8.00",
+        }
+        for key, name in zip(keys, names, strict=True)
+    ]
+
+    def sku(key, value, variant=odata.EMPTY_GUID):
+        return {
+            "SKU": value,
+            "Номенклатура_Key": key,
+            "Характеристика_Key": variant,
+            "Партия_Key": odata.EMPTY_GUID,
+        }
+
+    register = [
+        sku(keys[1], 12, keys[1]),
+        sku(keys[2], 13),
+        sku(keys[2], 14),
+        sku(keys[3], 15),
+    ]
+
+    async def read_rows(infobase, entity, fields, condition, *, optional_fields=()):
+        if entity == odata.UNF_SKU:
+            assert keys[4] not in condition
+            return register
+        return cards
+
+    monkeypatch.setattr(odata, "read_rows", read_rows)
+    profile = load_profile(
+        {
+            "entity": odata.UNF_CATALOG,
+            "filter": "IsWeighted eq true",
+            "name": "Description",
+            "price": "Price",
+            "code_source": "unf_sku",
+            "product_key": "Ref_Key",
+            "missing_sku": "skip",
+            "excluded_products": [keys[4]],
+        }
+    )
+    infobase = Infobase("http://127.0.0.1", "test", "u", "p")
+    with pytest.raises(odata.CatalogValidationError) as error:
+        asyncio.run(read_catalog(infobase, profile))
+    assert {
+        (issue.product, issue.code, issue.action) for issue in error.value.issues
+    } == {
+        (names[0], "sku_missing", "skip"),
+        (names[1], "sku_variant_only", "skip"),
+        (names[2], "sku_ambiguous", "block"),
+    }
+
+    register.pop(2)
+    result = asyncio.run(read_catalog(infobase, profile))
+    assert [product.plu for product in result.products] == [13, 15]
+    assert len(result.skipped) == 2
+    assert result.excluded == (names[4],)
+
+
 def test_exclusions_are_not_validated_or_counted_as_skips(monkeypatch):
     excluded = "00000000-0000-0000-0000-0000000000ab"
     inactive = str(UUID(int=2))
@@ -407,6 +475,49 @@ def test_exclusions_are_not_validated_or_counted_as_skips(monkeypatch):
     assert result.skipped == []
     assert result.excluded == ("Исключённый товар",)
     assert result.inactive_exclusions == 1
+
+
+def test_optional_label_fields_keep_missing_distinct_from_explicit_clear():
+    profile = load_profile(
+        {
+            "entity": "Catalog_Goods",
+            "filter": "IsWeighted eq true",
+            "plu": "PLU",
+            "code": "Code",
+            "name": "Description",
+            "price": "Price",
+            "description_field": "LabelText",
+            "shelf_life_field": "ShelfLife",
+            "shelf_life_unit": "months",
+        }
+    )
+    row = {"PLU": 7, "Code": 12, "Description": "Яблоки", "Price": "8.00"}
+    configured = {**row, "LabelText": "Состав", "ShelfLife": 2}
+    cleared = {**row, "LabelText": None, "ShelfLife": 0}
+    result = odata.validate_products(profile, [("", configured)], {}, {}, set())
+    assert result.products == [odata.Product(7, 12, "Яблоки", 800, 60, "Состав")]
+    result = odata.validate_products(profile, [("", cleared)], {}, {}, set())
+    assert result.products == [odata.Product(7, 12, "Яблоки", 800, 0, "")]
+    result = odata.validate_products(profile, [("", row)], {}, {}, set())
+    assert result.products == [odata.Product(7, 12, "Яблоки", 800)]
+
+
+def test_one_report_collects_multiple_bad_fields_and_duplicate_identifiers():
+    profile = profile_for_price("inline", upload_zero_price=False)
+    entries = [
+        ("one", {"PLU": 8, "Code": 12, "Description": "Сыр", "Price": "8.00"}),
+        ("two", {"PLU": 8, "Code": "", "Description": "Груши", "Price": "-2"}),
+        ("three", {"PLU": 9, "Code": 12, "Description": "🧀", "Price": "9.00"}),
+    ]
+    with pytest.raises(odata.CatalogValidationError) as error:
+        odata.validate_products(profile, entries, {}, {}, set())
+    assert {(item.field, item.code) for item in error.value.issues} == {
+        ("Код для этикетки", "item_code_invalid"),
+        ("Цена за кг", "price_invalid"),
+        ("Название", "name_invalid"),
+        ("ПЛУ", "duplicate_identifier"),
+        ("Код товара", "duplicate_identifier"),
+    }
 
 
 def test_group_selection_reads_nested_products_from_odata():

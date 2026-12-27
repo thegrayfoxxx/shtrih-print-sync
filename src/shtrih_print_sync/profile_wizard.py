@@ -25,7 +25,13 @@ from PySide6.QtWidgets import (
 )
 
 from .catalog import LABEL_NAME_LENGTH, CatalogResult, Product
-from .config import MissingPrice, load_price_policies
+from .config import (
+    MAPPING_PRICE_FIELDS,
+    MAPPING_TECHNICAL_FIELDS,
+    MissingPrice,
+    MissingSku,
+    load_price_policies,
+)
 from .icons import glyph_icon, icon_button
 from .odata import UNF_CATALOG, UNF_PRICES, UNF_SKU, has_product_hierarchy
 from .product_groups import ProductGroupFields
@@ -77,21 +83,19 @@ ALLOW_ZERO_PRICE_HELP = (
     "не печатается."
 )
 LEGACY_ZERO_LABEL = "Записать 0,00 ₽/кг (прежний режим)"
+MISSING_SKU_HELP = (
+    "Если в 1С нет SKU без характеристики и партии. При пропуске прежняя "
+    "запись ПЛУ сохраняется. Некорректный или неоднозначный SKU блокирует выгрузку."
+)
 
 _OWN_PROFILE_FIELDS = frozenset(
     {
-        "entity",
+        *MAPPING_TECHNICAL_FIELDS,
         "filter",
-        "name",
-        "plu",
-        "code",
-        "price",
         "upload_zero_price",
         "missing_price",
-        "product_key",
+        "missing_sku",
         "prices",
-        "code_source",
-        "exchange_rule",
         "long_names",
         "selected_products",
         "excluded_products",
@@ -101,18 +105,7 @@ _OWN_PROFILE_FIELDS = frozenset(
         "mapping_title",
     }
 )
-_OWN_PRICE_FIELDS = frozenset({"entity", "product_key", "value", "filter", "period"})
-_TECHNICAL_PROFILE_FIELDS = (
-    "entity",
-    "plu",
-    "code",
-    "name",
-    "price",
-    "product_key",
-    "code_source",
-    "exchange_rule",
-)
-_TECHNICAL_PRICE_FIELDS = ("entity", "product_key", "value", "period")
+_OWN_PRICE_FIELDS = frozenset({"filter", *MAPPING_PRICE_FIELDS})
 
 
 class PricePolicyFields(QWidget):
@@ -139,6 +132,11 @@ class PricePolicyFields(QWidget):
             "При пропуске прежняя запись ПЛУ на весах сохраняется."
         )
         self.form.addRow("Если цена не за кг", self.wrong_unit)
+        self.missing_sku = QComboBox()
+        self.missing_sku.addItem("Остановить выгрузку", MissingSku.STOP.value)
+        self.missing_sku.addItem("Пропустить товар", MissingSku.SKIP.value)
+        self.missing_sku.setToolTip(MISSING_SKU_HELP)
+        self.form.addRow("Если нет подходящего SKU", self.missing_sku)
         self.hint = QLabel()
         self.hint.setObjectName("subtitle")
         self.hint.setWordWrap(True)
@@ -147,6 +145,7 @@ class PricePolicyFields(QWidget):
         self.allow_zero.toggled.connect(self._update_hint)
         self._update_hint()
         self.show_units(False)
+        self.show_sku(False)
 
     def _legacy_active(self) -> bool:
         return (
@@ -179,6 +178,9 @@ class PricePolicyFields(QWidget):
     def show_units(self, visible: bool) -> None:
         self.form.setRowVisible(self.wrong_unit, visible)
 
+    def show_sku(self, visible: bool) -> None:
+        self.form.setRowVisible(self.missing_sku, visible)
+
     def load(self, profile: dict[str, object]) -> None:
         prices = profile.get("prices")
         missing, skip_wrong_unit = load_price_policies(
@@ -187,7 +189,14 @@ class PricePolicyFields(QWidget):
         legacy = missing is MissingPrice.ZERO
         allow_zero = profile.get("allow_zero_price") is True
         zero_index = self.missing.findData(MissingPrice.ZERO.value)
-        with QSignalBlocker(self.missing), QSignalBlocker(self.allow_zero):
+        missing_sku = profile.get("missing_sku")
+        if missing_sku not in (MissingSku.STOP.value, MissingSku.SKIP.value):
+            missing_sku = MissingSku.STOP.value
+        with (
+            QSignalBlocker(self.missing),
+            QSignalBlocker(self.allow_zero),
+            QSignalBlocker(self.missing_sku),
+        ):
             if legacy:
                 if zero_index < 0:
                     self.missing.addItem(LEGACY_ZERO_LABEL, MissingPrice.ZERO.value)
@@ -195,6 +204,9 @@ class PricePolicyFields(QWidget):
                 self.missing.removeItem(zero_index)
             self.missing.setCurrentIndex(self.missing.findData(missing.value))
             self.allow_zero.setChecked(True if legacy else allow_zero)
+            self.missing_sku.setCurrentIndex(
+                max(0, self.missing_sku.findData(missing_sku))
+            )
         self._legacy_zero = legacy
         self.wrong_unit.setCurrentIndex(1 if skip_wrong_unit else 0)
         self._missing_changed()
@@ -215,6 +227,11 @@ class PricePolicyFields(QWidget):
                 profile["allow_zero_price"] = True
             else:
                 profile.pop("allow_zero_price", None)
+
+        if self.missing_sku.currentData() == MissingSku.SKIP.value:
+            profile["missing_sku"] = MissingSku.SKIP.value
+        else:
+            profile.pop("missing_sku", None)
 
         prices = profile.get("prices")
         if isinstance(prices, dict):
@@ -303,11 +320,30 @@ class CatalogPreview(QWidget):
         self.tabs.addTab(excluded_page, glyph_icon("remove", "#a84e44"), "Исключено")
         layout.addWidget(self.tabs)
 
+    @staticmethod
+    def _issue_lines(catalog: CatalogResult) -> tuple[list[str], int, int]:
+        skipped = [
+            issue.message() for issue in catalog.issues if issue.action == "skip"
+        ]
+        warnings = [
+            issue.message() for issue in catalog.issues if issue.action == "warning"
+        ]
+        return (
+            [*(skipped or catalog.skipped), *warnings],
+            len(catalog.skipped),
+            len(warnings),
+        )
+
     def show_catalog(self, catalog: CatalogResult) -> None:
         fill_product_table(self.table, catalog.products)
-        summary = (
-            f"К выгрузке: {len(catalog.products)}. Пропущено: {len(catalog.skipped)}."
-        )
+        price_periods = dict(catalog.price_periods)
+        for row, product in enumerate(catalog.products):
+            if period := price_periods.get(product.plu):
+                item = self.table.item(row, 2)
+                if item is not None:
+                    item.setToolTip(f"Цена действует с {period}")
+        issue_lines, skipped_count, warning_count = self._issue_lines(catalog)
+        summary = f"К выгрузке: {len(catalog.products)}. Пропущено: {skipped_count}."
         if catalog.excluded:
             summary += f" Исключено вручную: {len(catalog.excluded)}."
         if catalog.inactive_exclusions:
@@ -319,15 +355,27 @@ class CatalogPreview(QWidget):
                 f" С ценой 0,00 ₽/кг: {zero_price_count}. "
                 "Обычная этикетка для них не печатается, пока стоимость равна нулю."
             )
+        if warning_count:
+            summary += f" Предупреждений: {warning_count}."
         self.skipped.clear()
-        self.skipped.addItems(catalog.skipped)
-        self.skipped.setVisible(bool(catalog.skipped))
-        self.skipped_hint.setText(
-            f"Пропущено товаров: {len(catalog.skipped)}. "
-            "Их прежние данные на весах сохранятся."
-            if catalog.skipped
-            else "Пропущенных товаров нет."
-        )
+        self.skipped.addItems(issue_lines)
+        for index, line in enumerate(issue_lines):
+            item = self.skipped.item(index)
+            if item is not None:
+                item.setToolTip(line)
+        self.skipped.setVisible(bool(issue_lines))
+        if issue_lines:
+            details = []
+            if skipped_count:
+                details.append(
+                    f"Пропущено товаров: {skipped_count}. "
+                    "Их прежние данные на весах сохранятся."
+                )
+            if warning_count:
+                details.append(f"Предупреждений: {warning_count}.")
+            self.skipped_hint.setText(" ".join(details))
+        else:
+            self.skipped_hint.setText("Пропущенных товаров нет.")
         self.excluded.clear()
         self.excluded.addItems(list(catalog.excluded))
         self.excluded.setVisible(bool(catalog.excluded))
@@ -345,7 +393,12 @@ class CatalogPreview(QWidget):
             )
         self.excluded_hint.setText(excluded_hint)
         self.tabs.setTabText(0, f"К выгрузке ({len(catalog.products)})")
-        self.tabs.setTabText(1, f"Пропущено ({len(catalog.skipped)})")
+        skipped_tab = (
+            f"Пропущено ({len(issue_lines)})"
+            if not warning_count
+            else f"Пропущено ({skipped_count}) · предупреждений: {warning_count}"
+        )
+        self.tabs.setTabText(1, skipped_tab)
         self.tabs.setTabText(2, f"Исключено ({len(catalog.excluded)})")
         self.tabs.setCurrentIndex(0)
         self.summary.setText(summary)
@@ -582,9 +635,11 @@ class ProfileWizard(QWidget):
         price_fields.hide()
         technical_layout.addWidget(self.price_technical)
         price_layout.addWidget(self.separate)
-        self.price_policies = PricePolicyFields()
-        price_layout.addWidget(self.price_policies)
         layout.addWidget(price_section)
+        rules = QGroupBox("Правила выгрузки")
+        self.price_policies = PricePolicyFields()
+        QVBoxLayout(rules).addWidget(self.price_policies)
+        layout.addWidget(rules)
 
         self.shorten_names = QCheckBox(
             f"Сокращать названия длиннее {LABEL_NAME_LENGTH} символов для этикеток"
@@ -676,6 +731,7 @@ class ProfileWizard(QWidget):
             self.inline_price,
             self.price_kind,
             self.price_policies.missing,
+            self.price_policies.missing_sku,
             self.price_policies.wrong_unit,
         ):
             combo.currentIndexChanged.connect(self.invalidate)
@@ -741,6 +797,7 @@ class ProfileWizard(QWidget):
             self.inline_price,
             self.price_kind,
             self.price_policies.missing,
+            self.price_policies.missing_sku,
             self.price_policies.wrong_unit,
             *self.goods.values(),
             *self.external.values(),
@@ -1304,6 +1361,7 @@ class ProfileWizard(QWidget):
             else "ПЛУ и код этикетки берутся из SKU УНФ."
         )
         self.sku_hint.setVisible(not self.fixed_mapping and (use_sku or rule))
+        self.price_policies.show_sku(use_sku)
         self.external["product_key"].setEnabled(not use_sku)
         for role in ("plu", "code"):
             self.goods[role].setEnabled(not use_sku and not rule)
@@ -1561,7 +1619,7 @@ class ProfileWizard(QWidget):
         }
         candidate["source"] = self.source_id
         if self.fixed_mapping:
-            for field in _TECHNICAL_PROFILE_FIELDS:
+            for field in MAPPING_TECHNICAL_FIELDS:
                 if field in self._existing:
                     candidate[field] = deepcopy(self._existing[field])
             candidate["filter"] = product_filter
@@ -1643,7 +1701,7 @@ class ProfileWizard(QWidget):
             for key, value in source.items()
             if key not in _OWN_PRICE_FIELDS
         }
-        for field in _TECHNICAL_PRICE_FIELDS:
+        for field in MAPPING_PRICE_FIELDS:
             if field in source:
                 prices[field] = deepcopy(source[field])
         register = self._text(source.get("entity"))
@@ -1747,6 +1805,14 @@ class ProfileWizard(QWidget):
         if isinstance(groups, list) and groups:
             subgroups = " с вложенными" if profile.get("include_subgroups") else ""
             lines.append(f"Групп в отборе{subgroups}: {len(groups)}.")
+        if profile.get("code_source") == "unf_sku":
+            if profile.get("missing_sku") == MissingSku.SKIP.value:
+                lines.append(
+                    "Если подходящий SKU не найден, товар пропускается; "
+                    "прежняя запись ПЛУ на весах сохраняется."
+                )
+            else:
+                lines.append("Если подходящий SKU не найден, выгрузка останавливается.")
         selected_products = profile.get("selected_products")
         if isinstance(selected_products, list) and selected_products:
             lines.append(f"Выгружаются только отмеченные: {len(selected_products)}.")

@@ -350,6 +350,8 @@ def open_checked_scale(
         progress_step = max(1, count // 10)
         for position, product in enumerate(products, 1):
             record = planned_product(product)
+            if not scale.upload_shelf_life:
+                record = replace(record, shelf_life_days=0)
             previous = None
             try:
                 if record.number > capacity:
@@ -386,7 +388,8 @@ def open_checked_scale(
                         price_minor=record.price_minor,
                         shelf_life_days=(
                             previous.shelf_life_days
-                            if product.shelf_life_days is None
+                            if not scale.upload_shelf_life
+                            or product.shelf_life_days is None
                             else record.shelf_life_days
                         ),
                         piece_goods=False,
@@ -471,25 +474,38 @@ def plan_scale(
     except SDKError as error:
         raise ScaleError(f"Открытие канала: {describe_sdk_error(error)}") from error
     return tuple(
-        _plan_entry(product, record)
+        _plan_entry(product, record, scale)
         for product, record in zip(products, checked, strict=True)
     )
 
 
-def _plan_entry(product: Product, record: CheckedRecord) -> WritePlanEntry:
+def _plan_entry(
+    product: Product, record: CheckedRecord, scale: Scale
+) -> WritePlanEntry:
     previous, target = record.previous, record.target
     price = previous.price_minor if previous is not None else None
     if target is None:
         return WritePlanEntry(product, "conflict", price, record.conflict)
     if previous is None:
         additions = []
-        if target.shelf_life_days:
+        if scale.upload_shelf_life and product.shelf_life_days is not None:
             additions.append(f"срок годности: {target.shelf_life_days} дн.")
         if target.message_number:
-            additions.append("описание")
+            additions.append("описание: записать")
         return WritePlanEntry(product, "new", reason=", ".join(additions))
+    preserved = []
+    if (
+        not scale.upload_shelf_life or product.shelf_life_days is None
+    ) and previous.shelf_life_days:
+        preserved.append(f"срок годности: оставить {previous.shelf_life_days} дн.")
+    if (
+        scale.upload_descriptions
+        and product.description is None
+        and previous.message_number
+    ):
+        preserved.append("описание: оставить прежнее")
     if target == previous and not record.message_changes:
-        return WritePlanEntry(product, "unchanged", price)
+        return WritePlanEntry(product, "unchanged", price, ", ".join(preserved))
     changes = []
     if (previous.name, previous.second_name) != (target.name, target.second_name):
         changes.append("наименование")
@@ -500,8 +516,10 @@ def _plan_entry(product: Product, record: CheckedRecord) -> WritePlanEntry:
             f"срок годности: {previous.shelf_life_days} → {target.shelf_life_days} дн."
         )
     if previous.message_number != target.message_number or record.message_changes:
-        changes.append("описание")
-    return WritePlanEntry(product, "changed", price, ", ".join(changes))
+        changes.append(
+            "описание: обновить" if target.message_number else "описание: очистить"
+        )
+    return WritePlanEntry(product, "changed", price, ", ".join([*changes, *preserved]))
 
 
 @contextmanager
