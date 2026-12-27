@@ -38,6 +38,7 @@ from PySide6.QtWidgets import (
 )
 
 from .application.results import ScalePlanOutcome
+from .application.settings_service import SettingsService
 from .catalog import CatalogResult, bounded_integer
 from .config import (
     DEFAULT_SOURCE_ID,
@@ -149,24 +150,11 @@ class SettingsPage(QWidget):
         self._timer = QTimer(self)
         self._timer.setInterval(100)
         self._timer.timeout.connect(self._poll)
-        self._sources: dict[str, Any] = {}
-        self._source_results: dict[str, str] = {}
-        self._mappings: dict[str, Any] = {}
-        self._profiles: dict[str, Any] = {}
-        self._scales: dict[str, Any] = {}
-        self._scale_groups: dict[str, Any] = {}
-        self._pending: dict[str, str] = {}
+        self.service = SettingsService(storage)
         self._loaded = False
         self._unlocked = False
         self._running = False
         self._source_form_checked = False
-        self._source_checked: set[str] = set()
-        self._checked_profiles: set[str] = set()
-        self._checked_scales: set[str] = set()
-        self._checked_labels: set[str] = set()
-        self._check_marks: dict[
-            tuple[str, str], tuple[ScaleMapCheckStatus, str, str]
-        ] = {}
         self._edited_forms: set[str] = set()
         self._editing_source: str | None = None
         self._source_form_pending: dict[str, str] | None = None
@@ -1113,9 +1101,11 @@ class SettingsPage(QWidget):
         self._set_error(self._scale_group_error, "")
         selected = self._selected_key(self._scale_group_list)
         self._refresh_scale_groups(selected)
-        if self._scale_groups:
+        if self.service.scale_groups:
             if self._selected_key(self._scale_group_list) is None:
-                self._select_key(self._scale_group_list, next(iter(self._scale_groups)))
+                self._select_key(
+                    self._scale_group_list, next(iter(self.service.scale_groups))
+                )
         else:
             self._new_scale_group()
         self._scale_groups_dialog.open()
@@ -1127,7 +1117,7 @@ class SettingsPage(QWidget):
             else self._selected_key(self._scale_group_list)
         )
         self._scale_group_list.clear()
-        for key, entry in self._scale_groups.items():
+        for key, entry in self.service.scale_groups.items():
             group = entry if isinstance(entry, dict) else {}
             item = QListWidgetItem(str(group.get("name", key)))
             item.setData(Qt.ItemDataRole.UserRole, key)
@@ -1142,7 +1132,7 @@ class SettingsPage(QWidget):
         key = self._selected_key(self._scale_group_list)
         if key is None:
             return
-        entry = self._scale_groups.get(key)
+        entry = self.service.scale_groups.get(key)
         group = entry if isinstance(entry, dict) else {}
         members = group.get("members", [])
         selected = (
@@ -1163,7 +1153,7 @@ class SettingsPage(QWidget):
         suffix = 2
         used = {
             str(entry.get("name", "")).strip().casefold()
-            for entry in self._scale_groups.values()
+            for entry in self.service.scale_groups.values()
             if isinstance(entry, dict)
         }
         while name.casefold() in used:
@@ -1181,12 +1171,12 @@ class SettingsPage(QWidget):
             if widget is not None:
                 widget.deleteLater()
         self._scale_group_member_boxes = {}
-        if not self._scales:
+        if not self.service.scales:
             hint = QLabel("Сначала добавьте весы на вкладке «Весы».")
             hint.setObjectName("subtitle")
             hint.setWordWrap(True)
             self._scale_group_members_layout.addWidget(hint)
-        for key, entry in self._scales.items():
+        for key, entry in self.service.scales.items():
             scale = entry if isinstance(entry, dict) else {}
             name = str(scale.get("name", key))
             state = " (отключены)" if not scale.get("enabled", True) else ""
@@ -1214,7 +1204,7 @@ class SettingsPage(QWidget):
             group_key = key or f"scale_group_{uuid4().hex}"
             self._persist(
                 scale_groups={
-                    **self._scale_groups,
+                    **self.service.scale_groups,
                     group_key: {"name": name, "members": members},
                 }
             )
@@ -1238,7 +1228,7 @@ class SettingsPage(QWidget):
             self._persist(
                 scale_groups={
                     name: group
-                    for name, group in self._scale_groups.items()
+                    for name, group in self.service.scale_groups.items()
                     if name != key
                 }
             )
@@ -1248,7 +1238,7 @@ class SettingsPage(QWidget):
         if self._editing_scale_group == key:
             self._editing_scale_group = None
         self._set_error(self._scale_group_error, "")
-        remaining = next(iter(self._scale_groups), None)
+        remaining = next(iter(self.service.scale_groups), None)
         self._refresh_scale_groups(remaining)
         if remaining is None:
             self._new_scale_group()
@@ -1688,33 +1678,13 @@ class SettingsPage(QWidget):
         self._editor.show()
         self._update_actions_enabled()
 
-    def _canonical_settings(self, data: Mapping[str, object]) -> dict[str, Any]:
-        """Канонический вид в памяти: sources, mappings и бизнес-профили."""
-        normalized = normalize_mappings(data)
-        return {
-            "sources": section(normalized.get("sources", {}), "sources"),
-            "mappings": section(normalized.get("mappings", {}), "mappings"),
-            "profiles": section(normalized.get("profiles", {}), "profiles"),
-            "scales": section(normalized.get("scales", {}), "scales"),
-            "scale_groups": section(normalized.get("scale_groups", {}), "scale_groups"),
-        }
-
     def _ensure_loaded(self) -> str | None:
         if self._loaded:
             return None
         try:
-            data = self._canonical_settings(self.storage.read())
+            self.service.load()
         except (OSError, ValueError) as error:
             return describe_error(error)
-        self._sources = data["sources"]
-        self._mappings = data["mappings"]
-        self._profiles = data["profiles"]
-        self._scales = data["scales"]
-        self._scale_groups = data["scale_groups"]
-        self._source_results.clear()
-        self._source_checked.clear()
-        self._check_marks.clear()
-        self._pending.clear()
         self._loaded = True
         self._reset_forms()
         self._load_diagnostics()
@@ -1805,17 +1775,17 @@ class SettingsPage(QWidget):
         return key
 
     def _source_title(self, key: str) -> str:
-        return self._source_entry_title(key, self._sources.get(key))
+        return self._source_entry_title(key, self.service.sources.get(key))
 
     def _source_summary(self, key: str) -> str:
-        entry = self._sources.get(key)
+        entry = self.service.sources.get(key)
         if not isinstance(entry, dict):
             return key
         url = str(entry.get("url", "")).strip()
         return f"{self._source_title(key)} — {url or 'адрес не указан'}"
 
     def _profile_source_key(self, key: str) -> str:
-        profile = self._profiles.get(key)
+        profile = self.service.profiles.get(key)
         value = profile.get("source") if isinstance(profile, dict) else None
         return (
             value.strip()
@@ -1824,7 +1794,7 @@ class SettingsPage(QWidget):
         )
 
     def _profile_mapping_key(self, key: str) -> str:
-        profile = self._profiles.get(key)
+        profile = self.service.profiles.get(key)
         value = profile.get("mapping") if isinstance(profile, dict) else None
         return value.strip() if isinstance(value, str) and value.strip() else ""
 
@@ -1837,17 +1807,17 @@ class SettingsPage(QWidget):
         return key
 
     def _mapping_title(self, key: str) -> str:
-        return self._mapping_entry_title(key, self._mappings.get(key))
+        return self._mapping_entry_title(key, self.service.mappings.get(key))
 
     def _mapping_source_key(self, key: str) -> str:
-        entry = self._mappings.get(key)
+        entry = self.service.mappings.get(key)
         value = entry.get("source") if isinstance(entry, Mapping) else None
         return value.strip() if isinstance(value, str) else ""
 
     def _mapping_ids_for_source(self, source_id: str) -> list[str]:
         return [
             key
-            for key, entry in self._mappings.items()
+            for key, entry in self.service.mappings.items()
             if isinstance(entry, Mapping) and entry.get("source") == source_id
         ]
 
@@ -1868,17 +1838,17 @@ class SettingsPage(QWidget):
 
     def _profile_source_available(self, key: str) -> bool:
         source_id = self._profile_source_key(key)
-        entry = self._sources.get(source_id)
+        entry = self.service.sources.get(source_id)
         if not (isinstance(entry, dict) and str(entry.get("url", "")).strip()):
             return False
         mapping_id = self._profile_mapping_key(key)
-        mapping = self._mappings.get(mapping_id)
+        mapping = self.service.mappings.get(mapping_id)
         return isinstance(mapping, Mapping) and mapping.get("source") == source_id
 
     def _source_usage(self, source_id: str) -> list[str]:
         return [
             self._profile_title(key)
-            for key in self._profiles
+            for key in self.service.profiles
             if self._profile_source_key(key) == source_id
         ]
 
@@ -1890,17 +1860,17 @@ class SettingsPage(QWidget):
     def _mapping_usage(self, mapping_id: str) -> tuple[list[str], list[str]]:
         profile_keys = [
             key
-            for key in self._profiles
+            for key in self.service.profiles
             if self._profile_mapping_key(key) == mapping_id
         ]
         profile_titles = [self._profile_title(key) for key in profile_keys]
         scale_keys = [
             key
-            for key, entry in self._scales.items()
+            for key, entry in self.service.scales.items()
             if isinstance(entry, dict) and entry.get("profile") in profile_keys
         ]
         scale_titles = [
-            str(section(self._scales[key], key).get("name", key)).strip() or key
+            str(section(self.service.scales[key], key).get("name", key)).strip() or key
             for key in scale_keys
         ]
         return profile_titles, scale_titles
@@ -1916,20 +1886,20 @@ class SettingsPage(QWidget):
 
     def _refresh_sources(self, preferred: str | None = None) -> None:
         current = preferred if preferred is not None else self._selected_source_id()
-        if current not in self._sources:
+        if current not in self.service.sources:
             current = None
-        if current is None and len(self._sources) == 1:
-            current = next(iter(self._sources))
+        if current is None and len(self.service.sources) == 1:
+            current = next(iter(self.service.sources))
         blocked = self._source_list.blockSignals(True)
         try:
             self._source_list.clear()
-            for key in self._sources:
+            for key in self.service.sources:
                 item = QListWidgetItem(self._source_summary(key))
                 item.setData(Qt.ItemDataRole.UserRole, key)
                 item.setToolTip(
                     f"{self._source_title(key)}\n"
-                    f"{self._sources[key].get('url', 'адрес не указан')}"
-                    if isinstance(self._sources.get(key), dict)
+                    f"{self.service.sources[key].get('url', 'адрес не указан')}"
+                    if isinstance(self.service.sources.get(key), dict)
                     else key
                 )
                 self._source_list.addItem(item)
@@ -1943,17 +1913,19 @@ class SettingsPage(QWidget):
         source_id = self._selected_source_id()
         if source_id is None:
             self._source_label.setText(
-                "Источник не выбран." if self._sources else "Подключение не настроено."
+                "Источник не выбран."
+                if self.service.sources
+                else "Подключение не настроено."
             )
             self._connection_result.setText(
                 "Выберите источник 1С или добавьте новый."
-                if self._sources
+                if self.service.sources
                 else "Подключение ещё не проверялось."
             )
         else:
             self._source_label.setText(f"Выбран: {self._source_summary(source_id)}")
             self._connection_result.setText(
-                self._source_results.get(
+                self.service.source_results.get(
                     source_id,
                     "Проверить сохранённое подключение можно на этой странице.",
                 )
@@ -1963,7 +1935,7 @@ class SettingsPage(QWidget):
 
     def _selected_mapping_id(self) -> str | None:
         key = self._selected_key(self._mapping_list)
-        if key is None or key not in self._mappings:
+        if key is None or key not in self.service.mappings:
             return None
         source_id = self._selected_source_id()
         if source_id is None or self._mapping_source_key(key) != source_id:
@@ -1976,7 +1948,7 @@ class SettingsPage(QWidget):
         if source_id is None:
             hint = (
                 "Выберите источник 1С, чтобы увидеть его сопоставления полей."
-                if self._sources
+                if self.service.sources
                 else "Сначала добавьте и сохраните источник 1С."
             )
         elif mapping_id is not None:
@@ -2015,7 +1987,7 @@ class SettingsPage(QWidget):
         try:
             self._mapping_list.clear()
             for key in ids:
-                entry = self._mappings.get(key)
+                entry = self.service.mappings.get(key)
                 item = QListWidgetItem(self._mapping_title(key))
                 item.setData(Qt.ItemDataRole.UserRole, key)
                 tooltip = (
@@ -2048,7 +2020,7 @@ class SettingsPage(QWidget):
             return
         existing: dict[str, object] | None = None
         if key is not None:
-            entry = self._mappings.get(key)
+            entry = self.service.mappings.get(key)
             if not isinstance(entry, Mapping):
                 self._set_error(
                     self._mapping_error, "Выберите сохранённое сопоставление полей 1С."
@@ -2058,11 +2030,11 @@ class SettingsPage(QWidget):
             source_id = self._mapping_source_key(key)
         else:
             source_id = source_id or self._selected_source_id()
-        if source_id is None or source_id not in self._sources:
+        if source_id is None or source_id not in self.service.sources:
             self._set_error(self._mapping_error, "Выберите источник 1С.")
             return
         try:
-            source = load_source(self._sources[source_id])
+            source = load_source(self.service.sources[source_id])
         except ValueError as error:
             self._set_error(self._mapping_error, str(error))
             return
@@ -2129,7 +2101,7 @@ class SettingsPage(QWidget):
         self._mapping_draft_check = None
         try:
             proposal = dialog.proposal()
-            source = load_source(self._sources[source_id])
+            source = load_source(self.service.sources[source_id])
             get_secret = self._snapshot_secrets()
         except (KeyError, ValueError) as error:
             dialog.show_sample_error(error)
@@ -2153,7 +2125,10 @@ class SettingsPage(QWidget):
             state = self._check_state(status, message)
             self._mapping_draft_proposal = deepcopy(proposal)
             self._mapping_draft_check = (status, timestamp, state)
-            if mapping_id is not None and self._mappings.get(mapping_id) == proposal:
+            if (
+                mapping_id is not None
+                and self.service.mappings.get(mapping_id) == proposal
+            ):
                 self._record_check(
                     "mapping_sample",
                     mapping_id,
@@ -2192,7 +2167,9 @@ class SettingsPage(QWidget):
             self._set_error(dialog.error, str(error))
             dialog.show()
             return
-        if key is not None and isinstance(old := self._mappings.get(key), Mapping):
+        if key is not None and isinstance(
+            old := self.service.mappings.get(key), Mapping
+        ):
             usage = self._mapping_usage_text(key)
             old_prices = old.get("prices")
             new_prices = mapping.get("prices")
@@ -2236,7 +2213,7 @@ class SettingsPage(QWidget):
         draft_proposal = self._mapping_draft_proposal
         draft_check = self._mapping_draft_check
         try:
-            self._persist(mappings={**self._mappings, mapping_id: mapping})
+            self._persist(mappings={**self.service.mappings, mapping_id: mapping})
         except (OSError, ValueError) as error:
             self._set_error(dialog.error, describe_error(error))
             dialog.show()
@@ -2291,7 +2268,9 @@ class SettingsPage(QWidget):
         try:
             self._persist(
                 mappings={
-                    name: entry for name, entry in self._mappings.items() if name != key
+                    name: entry
+                    for name, entry in self.service.mappings.items()
+                    if name != key
                 }
             )
         except (OSError, ValueError) as error:
@@ -2303,7 +2282,7 @@ class SettingsPage(QWidget):
     def _edit_source(self) -> None:
         key = self._selected_source_id()
         if key is None:
-            if self._sources:
+            if self.service.sources:
                 self._set_error(self._source_error, "Выберите источник 1С в списке.")
                 return
             self._open_source_form(None, new=True)
@@ -2321,18 +2300,18 @@ class SettingsPage(QWidget):
             return
         target = (
             None
-            if new or (key is None and not self._sources)
+            if new or (key is None and not self.service.sources)
             else (key if key is not None else self._selected_source_id())
         )
-        if target is not None and target not in self._sources:
+        if target is not None and target not in self.service.sources:
             self._set_error(self._source_error, "Выберите сохранённый источник 1С.")
             return
-        values = self._sources.get(target, {}) if target is not None else {}
+        values = self.service.sources.get(target, {}) if target is not None else {}
         if not isinstance(values, dict):
             self._set_error(self._source_error, "Источник 1С повреждён.")
             return
         self._editing_source = target
-        self._source_form_pending = self._pending.copy()
+        self._source_form_pending = self.service.pending.copy()
         for field, value in (
             (self._source_title_edit, str(values.get("title", ""))),
             (self._source_url, str(values.get("url", ""))),
@@ -2359,7 +2338,7 @@ class SettingsPage(QWidget):
         self._source_form.hide()
         self._editing_source = None
         if self._source_form_pending is not None:
-            self._pending = self._source_form_pending
+            self.service.pending = self._source_form_pending
             self._source_form_pending = None
         self._source_form_checked = False
         self._source_list.setEnabled(True)
@@ -2367,18 +2346,6 @@ class SettingsPage(QWidget):
         self._set_error(self._source_error, "")
         self._source_selected()
         self._update_actions_enabled()
-
-    def _secret_ref(self, value: str, previous: object) -> str:
-        if not value.strip():
-            if not isinstance(previous, str) or not previous:
-                raise ValueError("Укажите учётные данные.")
-            return previous
-        if isinstance(previous, str) and previous in self._pending:
-            self._pending[previous] = value
-            return previous
-        key = f"vault_{uuid4().hex}"
-        self._pending[key] = value
-        return key
 
     def _source_edited(self) -> None:
         self._mark_form_edited("source")
@@ -2388,15 +2355,15 @@ class SettingsPage(QWidget):
 
     def _source_candidate(self, target: str | None) -> dict[str, Any]:
         publication_address(self._source_url.text())
-        previous = self._sources.get(target, {}) if target is not None else {}
+        previous = self.service.sources.get(target, {}) if target is not None else {}
         if not isinstance(previous, dict):
             previous = {}
         candidate: dict[str, Any] = {
             "url": self._source_url.text().strip(),
-            "username_env": self._secret_ref(
+            "username_env": self.service.secret_ref(
                 self._source_user.text().strip(), previous.get("username_env")
             ),
-            "password_env": self._secret_ref(
+            "password_env": self.service.secret_ref(
                 self._source_password.text(), previous.get("password_env")
             ),
         }
@@ -2406,23 +2373,12 @@ class SettingsPage(QWidget):
             candidate["timezone"] = timezone
         return candidate
 
-    @staticmethod
-    def _source_transport_signature(entry: object) -> tuple[object, ...]:
-        if not isinstance(entry, dict):
-            return ()
-        return (
-            entry.get("url"),
-            entry.get("timezone"),
-            entry.get("username_env"),
-            entry.get("password_env"),
-        )
-
     def _material_url_change(
         self, target: str | None, candidate: Mapping[str, object]
     ) -> bool:
         if target is None:
             return False
-        old = self._sources.get(target)
+        old = self.service.sources.get(target)
         if not isinstance(old, dict):
             return False
         old_url = str(old.get("url", "")).strip()
@@ -2440,27 +2396,29 @@ class SettingsPage(QWidget):
         )
 
     def _check_source(self) -> None:
-        before = self._pending.copy()
+        before = self.service.pending.copy()
         editing = not self._source_form.isHidden()
         target = self._editing_source if editing else self._selected_source_id()
         try:
             if editing:
                 source = load_source(self._source_candidate(target))
-            elif target is not None and isinstance(self._sources.get(target), dict):
-                source = load_source(self._sources[target])
+            elif target is not None and isinstance(
+                self.service.sources.get(target), dict
+            ):
+                source = load_source(self.service.sources[target])
             else:
                 raise ValueError("Выберите источник 1С.")
             get_secret = self._snapshot_secrets()
         except ValueError as error:
-            self._pending = before
+            self.service.pending = before
             self._set_error(self._source_error, str(error))
             return
         finally:
-            self._pending = before
+            self.service.pending = before
         self._source_form_checked = False
         if not editing and target is not None:
-            self._source_checked.discard(target)
-            self._source_results[target] = "Проверяем доступ к 1С…"
+            self.service.source_checked.discard(target)
+            self.service.source_results[target] = "Проверяем доступ к 1С…"
             self._record_check("source", target, ScaleMapCheckStatus.PENDING)
         self._connection_result.setText("Проверяем доступ к 1С…")
         self._update_setup_route()
@@ -2476,8 +2434,8 @@ class SettingsPage(QWidget):
             else:
                 message = "1С отвечает. OData доступен."
                 if target is not None:
-                    self._source_checked.add(target)
-                    self._source_results[target] = message
+                    self.service.source_checked.add(target)
+                    self.service.source_results[target] = message
                     self._record_check("source", target, ScaleMapCheckStatus.PASSED)
             self._connection_result.setText(message)
             self._update_setup_route()
@@ -2490,8 +2448,8 @@ class SettingsPage(QWidget):
             else:
                 message = "Проверка подключения не пройдена."
                 if target is not None:
-                    self._source_checked.discard(target)
-                    self._source_results[target] = message
+                    self.service.source_checked.discard(target)
+                    self.service.source_results[target] = message
                     self._record_check(
                         "source",
                         target,
@@ -2510,7 +2468,7 @@ class SettingsPage(QWidget):
         )
 
     def _save_source(self) -> None:
-        before = self._pending.copy()
+        before = self.service.pending.copy()
         checked = self._source_form_checked
         target = self._editing_source
         try:
@@ -2535,9 +2493,9 @@ class SettingsPage(QWidget):
                         "ассортимент."
                     )
             key = target or f"source_{uuid4().hex}"
-            self._persist(sources={**self._sources, key: candidate})
+            self._persist(sources={**self.service.sources, key: candidate})
         except (OSError, ValueError) as error:
-            self._pending = before
+            self.service.pending = before
             self._set_error(self._source_error, describe_error(error))
             return
         self._source_form_pending = None
@@ -2546,11 +2504,13 @@ class SettingsPage(QWidget):
         self._editing_source = None
         self._source_list.setEnabled(True)
         if checked:
-            self._source_checked.add(key)
-            self._source_results[key] = "1С отвечает. OData доступен."
+            self.service.source_checked.add(key)
+            self.service.source_results[key] = "1С отвечает. OData доступен."
             self._record_check("source", key, ScaleMapCheckStatus.PASSED)
-        elif key not in self._source_checked:
-            self._source_results[key] = "Сохранённое подключение ещё не проверено."
+        elif key not in self.service.source_checked:
+            self.service.source_results[key] = (
+                "Сохранённое подключение ещё не проверено."
+            )
         self._edited_forms.discard("source")
         self._set_error(self._source_error, "")
         self._saved("Подключение сохранено.")
@@ -2588,16 +2548,18 @@ class SettingsPage(QWidget):
         try:
             self._persist(
                 sources={
-                    name: entry for name, entry in self._sources.items() if name != key
+                    name: entry
+                    for name, entry in self.service.sources.items()
+                    if name != key
                 }
             )
         except (OSError, ValueError) as error:
             self._set_error(self._source_error, describe_error(error))
             return
-        self._source_checked.discard(key)
-        self._source_results.pop(key, None)
+        self.service.source_checked.discard(key)
+        self.service.source_results.pop(key, None)
         self._set_error(self._source_error, "")
-        remaining = next(iter(self._sources), None)
+        remaining = next(iter(self.service.sources), None)
         self._refresh_sources(remaining)
         self._saved("Источник 1С удалён.")
 
@@ -2605,7 +2567,7 @@ class SettingsPage(QWidget):
         source_id = source_id if isinstance(source_id, str) else ""
         mapping_ids = (
             self._mapping_ids_for_source(source_id)
-            if source_id in self._sources
+            if source_id in self.service.sources
             else []
         )
         selected = current if isinstance(current, str) else ""
@@ -2628,7 +2590,9 @@ class SettingsPage(QWidget):
         self, source_id: object, mapping_id: object
     ) -> None:
         mapping = (
-            self._mappings.get(mapping_id) if isinstance(mapping_id, str) else None
+            self.service.mappings.get(mapping_id)
+            if isinstance(mapping_id, str)
+            else None
         )
         if not (
             isinstance(source_id, str)
@@ -2640,7 +2604,7 @@ class SettingsPage(QWidget):
             return
         try:
             resolved = resolve_profile(
-                {"source": source_id, "mapping": mapping_id}, self._mappings
+                {"source": source_id, "mapping": mapping_id}, self.service.mappings
             )
         except ValueError:
             resolved = {}
@@ -2692,8 +2656,8 @@ class SettingsPage(QWidget):
         display: dict[str, object] = {}
         try:
             if key is not None:
-                business = dict(section(self._profiles.get(key, {}), "Профиль"))
-                resolved = resolve_profile(business, self._mappings)
+                business = dict(section(self.service.profiles.get(key, {}), "Профиль"))
+                resolved = resolve_profile(business, self.service.mappings)
                 display = dict(resolved)
                 prices = display.get("prices")
                 if isinstance(prices, dict):
@@ -2712,13 +2676,17 @@ class SettingsPage(QWidget):
         current_source = (
             self._profile_source_key(key)
             if key is not None
-            else (next(iter(self._sources)) if len(self._sources) == 1 else "")
+            else (
+                next(iter(self.service.sources))
+                if len(self.service.sources) == 1
+                else ""
+            )
         )
         blocked = self._profile_source.blockSignals(True)
         try:
             self._profile_source.clear()
             self._profile_source.addItem("Выберите источник 1С", "")
-            for source_id in self._sources:
+            for source_id in self.service.sources:
                 self._profile_source.addItem(self._source_summary(source_id), source_id)
             index = self._profile_source.findData(current_source)
             self._profile_source.setCurrentIndex(index if index >= 0 else 0)
@@ -2755,12 +2723,12 @@ class SettingsPage(QWidget):
         key = self._editing_profile
         raw = {field: edit.text() for field, edit in self._profile_edits.items()}
         try:
-            name = key or self._new_id(self._profile_id.text(), self._profiles)
+            name = key or self._new_id(self._profile_id.text(), self.service.profiles)
             if key is not None:
                 source_id = self._profile_source_key(key)
                 mapping_id = self._profile_mapping_key(key)
                 candidate = deepcopy(
-                    dict(section(self._profiles.get(name, {}), "Ассортимент"))
+                    dict(section(self.service.profiles.get(name, {}), "Ассортимент"))
                 )
                 old_profile: dict[str, object] = deepcopy(candidate)
             else:
@@ -2768,10 +2736,12 @@ class SettingsPage(QWidget):
                 mapping_id = self._profile_mapping.currentData()
                 candidate = {"source": source_id}
                 old_profile = {}
-            if not isinstance(source_id, str) or source_id not in self._sources:
+            if not isinstance(source_id, str) or source_id not in self.service.sources:
                 raise ValueError("Выберите источник 1С для ассортимента.")
             mapping = (
-                self._mappings.get(mapping_id) if isinstance(mapping_id, str) else None
+                self.service.mappings.get(mapping_id)
+                if isinstance(mapping_id, str)
+                else None
             )
             if not isinstance(mapping, Mapping):
                 raise ValueError("Выберите сопоставление полей 1С для ассортимента.")
@@ -2800,9 +2770,11 @@ class SettingsPage(QWidget):
             else:
                 candidate.pop("prices", None)
             old_resolved = (
-                resolve_profile(old_profile, self._mappings) if old_profile else {}
+                resolve_profile(old_profile, self.service.mappings)
+                if old_profile
+                else {}
             )
-            new_resolved = resolve_profile(candidate, self._mappings)
+            new_resolved = resolve_profile(candidate, self.service.mappings)
             old_prices = old_resolved.get("prices")
             new_prices = new_resolved.get("prices")
             old_filter = (
@@ -2817,8 +2789,8 @@ class SettingsPage(QWidget):
             resolved = new_resolved
             self._profile_price_policies.save_to(resolved)
             candidate = bind_profile(resolved, mapping_id)
-            resolve_profile(candidate, self._mappings)
-            self._persist(profiles={**self._profiles, name: candidate})
+            resolve_profile(candidate, self.service.mappings)
+            self._persist(profiles={**self.service.profiles, name: candidate})
         except (OSError, ValueError) as error:
             self._set_error(self._profile_error, describe_error(error))
             return
@@ -2839,7 +2811,7 @@ class SettingsPage(QWidget):
         error_label = error_label if error_label is not None else self._operation_error
         if self._running:
             return False
-        if not isinstance(source_id, str) or source_id not in self._sources:
+        if not isinstance(source_id, str) or source_id not in self.service.sources:
             self._set_error(
                 error_label,
                 "Источник 1С выбранного ассортимента не найден. "
@@ -2868,7 +2840,7 @@ class SettingsPage(QWidget):
         mapping_exists = (
             bool(wanted)
             and wanted in self._mapping_ids_for_source(source_id)
-            and isinstance(self._mappings.get(wanted), Mapping)
+            and isinstance(self.service.mappings.get(wanted), Mapping)
         )
         self._refresh_mappings(wanted if mapping_exists else "")
         if wanted and not mapping_exists:
@@ -2890,7 +2862,7 @@ class SettingsPage(QWidget):
         if not self._profile_open_source.isEnabled():
             return
         key = self._selected_key(self._profile_list)
-        if key is None or key not in self._profiles:
+        if key is None or key not in self.service.profiles:
             return
         self._open_mapping_in_source(
             self._profile_source_key(key), self._profile_mapping_key(key)
@@ -2926,7 +2898,7 @@ class SettingsPage(QWidget):
         chosen = self._choose_source("Сменить источник 1С", current)
         if chosen is None:
             return
-        if chosen not in self._sources:
+        if chosen not in self.service.sources:
             return
         mapping_ids = self._mapping_ids_for_source(chosen)
         if not mapping_ids:
@@ -2951,9 +2923,11 @@ class SettingsPage(QWidget):
         if not self._profile_copy.isEnabled() or key is None:
             return
         try:
-            profile = deepcopy(section(self._profiles[key], key))
+            profile = deepcopy(section(self.service.profiles[key], key))
             base = f"{self._profile_title(key)} — копия"
-            used = {self._profile_title(name).casefold() for name in self._profiles}
+            used = {
+                self._profile_title(name).casefold() for name in self.service.profiles
+            }
             title = base
             suffix = 2
             while title.casefold() in used:
@@ -2961,7 +2935,7 @@ class SettingsPage(QWidget):
                 suffix += 1
             name = f"assortment_{uuid4().hex}"
             self._persist(
-                profiles={**self._profiles, name: {**profile, "title": title}}
+                profiles={**self.service.profiles, name: {**profile, "title": title}}
             )
         except (OSError, ValueError) as error:
             self._set_error(self._profile_error, describe_error(error))
@@ -2985,7 +2959,7 @@ class SettingsPage(QWidget):
         if key is None:
             return
         assigned = False
-        for entry in self._scales.values():
+        for entry in self.service.scales.values():
             scale = entry if isinstance(entry, dict) else {}
             if scale.get("profile") == key:
                 assigned = True
@@ -2999,7 +2973,7 @@ class SettingsPage(QWidget):
             self._persist(
                 profiles={
                     name: profile
-                    for name, profile in self._profiles.items()
+                    for name, profile in self.service.profiles.items()
                     if name != key
                 }
             )
@@ -3014,7 +2988,7 @@ class SettingsPage(QWidget):
         self._saved("Ассортимент удалён из программы.")
 
     def _open_scale_form(self, key: str | None) -> None:
-        if not self._profiles:
+        if not self.service.profiles:
             self._set_error(self._scale_error, "Сначала создайте ассортимент.")
             return
         if self._form_open() and self._scale_form.isHidden():
@@ -3032,7 +3006,7 @@ class SettingsPage(QWidget):
                 )
             return
         try:
-            old = section(self._scales[key], key) if key else {}
+            old = section(self.service.scales[key], key) if key else {}
         except ValueError as error:
             self._set_error(self._scale_error, str(error))
             return
@@ -3050,7 +3024,9 @@ class SettingsPage(QWidget):
             "verify_item_code": True,
             "verify_plu": True,
             "verify_messages": True,
-            "profile": next(iter(self._profiles)) if len(self._profiles) == 1 else "",
+            "profile": next(iter(self.service.profiles))
+            if len(self.service.profiles) == 1
+            else "",
             **old,
         }
         values["enabled"] = "Да" if old.get("enabled", True) else "Нет"
@@ -3063,7 +3039,7 @@ class SettingsPage(QWidget):
             edit.setText(str(values.get(field, "")))
         self._scale_profile.clear()
         self._scale_profile.addItem("Выберите ассортимент", "")
-        for profile in self._profiles:
+        for profile in self.service.profiles:
             self._scale_profile.addItem(self._profile_title(profile), profile)
         self._scale_profile.setCurrentIndex(
             max(0, self._scale_profile.findData(values["profile"]))
@@ -3123,19 +3099,19 @@ class SettingsPage(QWidget):
     def _save_scale(self) -> None:
         key = self._editing_scale
         try:
-            old = section(self._scales[key], key) if key else {}
+            old = section(self.service.scales[key], key) if key else {}
         except ValueError as error:
             self._set_error(self._scale_error, str(error))
             return
         raw = {field: edit.text() for field, edit in self._scale_edits.items()}
         raw["profile"] = self._scale_profile.currentData()
         raw["enabled"] = self._scale_enabled.currentText()
-        before = self._pending.copy()
+        before = self.service.pending.copy()
         try:
             transport = self._scale_transport.currentData()
             if transport not in SCALE_TRANSPORT_NAMES:
                 raise ValueError("Выберите способ связи.")
-            if raw["profile"] not in self._profiles:
+            if raw["profile"] not in self.service.profiles:
                 raise ValueError("Выберите ассортимент.")
             name = key or f"scale_{uuid4().hex}"
             password = self._scale_password.text()
@@ -3178,12 +3154,14 @@ class SettingsPage(QWidget):
                 "udp_read_retries": self._scale_udp_read_retries.currentData(),
                 "upload_descriptions": self._scale_upload_descriptions.isChecked(),
                 "upload_shelf_life": self._scale_upload_shelf_life.isChecked(),
-                "password_env": self._secret_ref(password, old.get("password_env")),
+                "password_env": self.service.secret_ref(
+                    password, old.get("password_env")
+                ),
             }
-            load_scale(name, entry, self._profiles)
-            self._persist(scales={**self._scales, name: entry})
+            load_scale(name, entry, self.service.profiles)
+            self._persist(scales={**self.service.scales, name: entry})
         except (OSError, ValueError) as error:
-            self._pending = before
+            self.service.pending = before
             self._set_error(self._scale_error, describe_error(error))
             return
         self._scale_form.hide()
@@ -3213,7 +3191,9 @@ class SettingsPage(QWidget):
         try:
             self._persist(
                 scales={
-                    name: scale for name, scale in self._scales.items() if name != key
+                    name: scale
+                    for name, scale in self.service.scales.items()
+                    if name != key
                 },
                 scale_groups=self._scale_groups_without(key),
             )
@@ -3229,7 +3209,7 @@ class SettingsPage(QWidget):
 
     def _scale_groups_without(self, key: str) -> dict[str, Any]:
         groups: dict[str, Any] = {}
-        for group_key, entry in self._scale_groups.items():
+        for group_key, entry in self.service.scale_groups.items():
             if isinstance(entry, dict):
                 members = entry.get("members")
                 if isinstance(members, list):
@@ -3249,12 +3229,12 @@ class SettingsPage(QWidget):
 
     def _read_settings_for_scale(self, key: str) -> Settings | None:
         try:
-            entry = section(self._scales[key], key)
+            entry = section(self.service.scales[key], key)
             return parse_settings(
                 {
-                    "sources": self._sources,
-                    "mappings": self._mappings,
-                    "profiles": self._profiles,
+                    "sources": self.service.sources,
+                    "mappings": self.service.mappings,
+                    "profiles": self.service.profiles,
                     "scales": {key: {**entry, "enabled": True}},
                 }
             )
@@ -3315,7 +3295,7 @@ class SettingsPage(QWidget):
                 return check_scale(scale, get_secret(scale.password_env), trace=trace)
 
         def show(capacity: int) -> None:
-            self._checked_scales.add(key)
+            self.service.checked_scales.add(key)
             self._record_check("scale", key, ScaleMapCheckStatus.PASSED)
             self._update_actions_enabled()
             self._status.setText(
@@ -3323,7 +3303,7 @@ class SettingsPage(QWidget):
             )
 
         def failed() -> None:
-            self._checked_scales.discard(key)
+            self.service.checked_scales.discard(key)
             self._record_check(
                 "scale",
                 key,
@@ -3332,7 +3312,7 @@ class SettingsPage(QWidget):
             )
             self._update_actions_enabled()
 
-        self._checked_scales.discard(key)
+        self.service.checked_scales.discard(key)
         self._record_check("scale", key, ScaleMapCheckStatus.PENDING)
         self._update_actions_enabled()
         self._start_read(
@@ -3363,7 +3343,7 @@ class SettingsPage(QWidget):
             )
             == yes
         ):
-            self._checked_labels.add(key)
+            self.service.checked_labels.add(key)
             self._record_check("label", key, ScaleMapCheckStatus.PASSED)
             self._update_setup_route()
             self._status.setText("Контрольная этикетка отмечена как проверенная.")
@@ -3445,7 +3425,7 @@ class SettingsPage(QWidget):
     def _update_actions_enabled(self) -> None:
         form_open = self._form_open()
         enabled = self._unlocked and not self._running and not form_open
-        has_source = bool(self._sources)
+        has_source = bool(self.service.sources)
         selected_source = self._selected_source_id() is not None
         selected_mapping = self._selected_mapping_id() is not None
         profile_key = self._selected_key(self._profile_list)
@@ -3457,7 +3437,7 @@ class SettingsPage(QWidget):
             self._profile_source_key(profile_key) if profile_key is not None else ""
         )
         can_rebind = has_profile and (
-            len(self._sources) > 1
+            len(self.service.sources) > 1
             or len(self._mapping_ids_for_source(profile_source_id)) > 1
         )
         self._preview_button.setEnabled(enabled and profile_source_ready)
@@ -3467,7 +3447,9 @@ class SettingsPage(QWidget):
             "" if has_source else "Сначала сохраните источник 1С."
         )
         self._profile_edit_button.setEnabled(enabled and profile_source_ready)
-        profile_source_exists = has_profile and profile_source_id in self._sources
+        profile_source_exists = (
+            has_profile and profile_source_id in self.service.sources
+        )
         self._profile_open_source.setEnabled(enabled and profile_source_exists)
         self._profile_open_source.setToolTip(
             "Открыть вкладку «1С» и выбрать источник и сопоставление полей "
@@ -3481,7 +3463,7 @@ class SettingsPage(QWidget):
             and self._unlocked
             and not self._running
             and isinstance(manual_source, str)
-            and manual_source in self._sources
+            and manual_source in self.service.sources
         )
         self._profile_open_source_form.setEnabled(manual_source_ready)
         self._profile_open_source_form.setToolTip(
@@ -3504,7 +3486,7 @@ class SettingsPage(QWidget):
         self._map_button.setEnabled(enabled and not self.dirty)
         self._source_button.setVisible(self._source_form.isHidden())
         self._source_button.setEnabled(
-            enabled and (selected_source or not self._sources)
+            enabled and (selected_source or not self.service.sources)
         )
         self._source_add.setVisible(self._source_form.isHidden())
         self._source_add.setEnabled(enabled and has_source)
@@ -3527,17 +3509,17 @@ class SettingsPage(QWidget):
         )
         self._profile_wizard_button.setVisible(self._profile_form.isHidden())
         self._scale_add.setVisible(self._scale_form.isHidden())
-        self._scale_add.setEnabled(enabled and bool(self._profiles))
+        self._scale_add.setEnabled(enabled and bool(self.service.profiles))
         self._scale_groups_button.setEnabled(enabled)
         scale_key = self._selected_key(self._scale_list)
         can_check = enabled and scale_key is not None
         self._scale_check.setEnabled(can_check)
         self._scale_plan.setEnabled(can_check and has_source)
         self._scale_diagnose.setEnabled(can_check)
-        scale = self._scales.get(scale_key) if scale_key is not None else None
+        scale = self.service.scales.get(scale_key) if scale_key is not None else None
         self._label_check.setEnabled(
             enabled
-            and scale_key in self._checked_scales
+            and scale_key in self.service.checked_scales
             and isinstance(scale, dict)
             and scale.get("enabled", True)
         )
@@ -3567,12 +3549,12 @@ class SettingsPage(QWidget):
     def _update_setup_route(self) -> None:
         enabled_scales = {
             key
-            for key, entry in self._scales.items()
+            for key, entry in self.service.scales.items()
             if isinstance(entry, dict) and entry.get("enabled", True)
         }
         configured_sources = {
             key
-            for key, entry in self._sources.items()
+            for key, entry in self.service.sources.items()
             if isinstance(entry, dict) and str(entry.get("url", "")).strip()
         }
 
@@ -3587,15 +3569,19 @@ class SettingsPage(QWidget):
 
         source = state(
             bool(configured_sources),
-            bool(configured_sources) and configured_sources <= self._source_checked,
+            bool(configured_sources)
+            and configured_sources <= self.service.source_checked,
         )
         profiles = state(
-            bool(self._profiles), self._profiles.keys() <= self._checked_profiles
+            bool(self.service.profiles),
+            self.service.profiles.keys() <= self.service.checked_profiles,
         )
-        scales = state(bool(enabled_scales), enabled_scales <= self._checked_scales)
+        scales = state(
+            bool(enabled_scales), enabled_scales <= self.service.checked_scales
+        )
         labels = (
             "Проверено"
-            if enabled_scales and enabled_scales <= self._checked_labels
+            if enabled_scales and enabled_scales <= self.service.checked_labels
             else "Не проверено"
         )
         self._setup_route.setText(
@@ -3604,7 +3590,7 @@ class SettingsPage(QWidget):
         )
         source_notes = ", ".join(
             f"{self._source_title(key)}: "
-            f"{'проверен' if key in self._source_checked else 'не проверен'}"
+            f"{'проверен' if key in self.service.source_checked else 'не проверен'}"
             for key in configured_sources
         )
         self._setup_route.setToolTip(
@@ -3636,7 +3622,7 @@ class SettingsPage(QWidget):
         if not isinstance(key, str) or not key:
             return
         mark_key = (kind, key)
-        old = self._check_marks.get(mark_key)
+        old = self.service.check_marks.get(mark_key)
         if timestamp is None:
             timestamp = ""
             if status is not ScaleMapCheckStatus.PENDING:
@@ -3647,15 +3633,15 @@ class SettingsPage(QWidget):
                 )
         if state is None:
             state = self._check_state(status, message)
-        self._check_marks[mark_key] = (status, timestamp, state)
+        self.service.check_marks[mark_key] = (status, timestamp, state)
 
     def _map_check(self, kind: str, key: str | None, title: str) -> ScaleMapCheck:
-        mark = self._check_marks.get((kind, key)) if key else None
+        mark = self.service.check_marks.get((kind, key)) if key else None
         passed = key is not None and (
-            (kind == "source" and key in self._source_checked)
-            or (kind == "profile" and key in self._checked_profiles)
-            or (kind == "scale" and key in self._checked_scales)
-            or (kind == "label" and key in self._checked_labels)
+            (kind == "source" and key in self.service.source_checked)
+            or (kind == "profile" and key in self.service.checked_profiles)
+            or (kind == "scale" and key in self.service.checked_scales)
+            or (kind == "label" and key in self.service.checked_labels)
         )
         if mark is None or (
             passed
@@ -3673,15 +3659,15 @@ class SettingsPage(QWidget):
 
     def _scale_map_checks(self) -> dict[str, tuple[ScaleMapCheck, ...]]:
         checks: dict[str, tuple[ScaleMapCheck, ...]] = {}
-        for scale_id in self._scales:
-            raw = self._scales.get(scale_id)
+        for scale_id in self.service.scales:
+            raw = self.service.scales.get(scale_id)
             profile_id: object = None
             mapping_id: object = None
             source_id: object = None
             if isinstance(raw, Mapping):
                 profile_id = raw.get("profile")
                 raw_profile = (
-                    self._profiles.get(profile_id)
+                    self.service.profiles.get(profile_id)
                     if isinstance(profile_id, str)
                     else None
                 )
@@ -3690,7 +3676,7 @@ class SettingsPage(QWidget):
                 if raw_profile is not None:
                     mapping_id = raw_profile.get("mapping")
                 raw_mapping = (
-                    self._mappings.get(mapping_id)
+                    self.service.mappings.get(mapping_id)
                     if isinstance(mapping_id, str)
                     else None
                 )
@@ -3728,17 +3714,17 @@ class SettingsPage(QWidget):
         if not self._map_button.isEnabled():
             return
         entries = scale_map_entries(
-            self._sources,
-            self._mappings,
-            self._profiles,
-            self._scales,
+            self.service.sources,
+            self.service.mappings,
+            self.service.profiles,
+            self.service.scales,
             self._scale_map_checks(),
         )
         choice = show_scale_map(entries, self)
         if choice is None:
             return
         scale_id = choice.entry.id
-        raw_scale = self._scales.get(scale_id)
+        raw_scale = self.service.scales.get(scale_id)
         if not isinstance(raw_scale, Mapping):
             return
         if choice.action is ScaleMapAction.PLAN:
@@ -3755,7 +3741,9 @@ class SettingsPage(QWidget):
             return
         profile_id = raw_scale.get("profile")
         raw_profile = (
-            self._profiles.get(profile_id) if isinstance(profile_id, str) else None
+            self.service.profiles.get(profile_id)
+            if isinstance(profile_id, str)
+            else None
         )
         if not isinstance(raw_profile, Mapping):
             self._tabs.setCurrentIndex(self._scales_tab)
@@ -3769,12 +3757,14 @@ class SettingsPage(QWidget):
             return
         mapping_id = raw_profile.get("mapping")
         raw_mapping = (
-            self._mappings.get(mapping_id) if isinstance(mapping_id, str) else None
+            self.service.mappings.get(mapping_id)
+            if isinstance(mapping_id, str)
+            else None
         )
         source_id = (
             raw_mapping.get("source") if isinstance(raw_mapping, Mapping) else None
         ) or raw_profile.get("source")
-        if isinstance(source_id, str) and source_id in self._sources:
+        if isinstance(source_id, str) and source_id in self.service.sources:
             self._tabs.setCurrentIndex(self._source_tab)
             self._select_key(self._source_list, source_id)
             self._update_actions_enabled()
@@ -3791,38 +3781,38 @@ class SettingsPage(QWidget):
             and not self._running
             and not self._wizard.isHidden()
             and isinstance(self._wizard_source, str)
-            and self._wizard_source in self._sources
+            and self._wizard_source in self.service.sources
         )
 
     def _refresh(self) -> None:
-        has_source = bool(self._sources)
+        has_source = bool(self.service.sources)
         self._refresh_sources()
         self._source_button.setText(
-            "Изменить подключение…" if self._sources else "Подключить 1С…"
+            "Изменить подключение…" if self.service.sources else "Подключить 1С…"
         )
         self._profile_hint.setText(
             "Сначала добавьте источник 1С на вкладке «1С»."
             if not has_source
             else "Создайте первый ассортимент, чтобы назначить его весам."
-            if not self._profiles
+            if not self.service.profiles
             else "Выберите ассортимент, чтобы посмотреть товары или изменить отбор."
         )
         self._scale_hint.setText(
             "Сначала создайте ассортимент на вкладке «Ассортимент»."
-            if not self._profiles
+            if not self.service.profiles
             else "Добавьте весы и выберите, какой ассортимент на них выгружать."
-            if not self._scales
+            if not self.service.scales
             else "Выберите весы, чтобы проверить связь или изменить настройки."
         )
         profile_key = self._selected_key(self._profile_list)
         scale_key = self._selected_key(self._scale_list)
 
         self._profile_list.clear()
-        for key in self._profiles:
+        for key in self.service.profiles:
             source_id = self._profile_source_key(key)
             source_note = (
                 self._source_title(source_id)
-                if source_id in self._sources
+                if source_id in self.service.sources
                 else "источник не найден"
             )
             item = QListWidgetItem(f"{self._profile_title(key)} · {source_note}")
@@ -3831,13 +3821,13 @@ class SettingsPage(QWidget):
             self._profile_list.addItem(item)
 
         self._scale_list.clear()
-        for key, entry in self._scales.items():
+        for key, entry in self.service.scales.items():
             scale = entry if isinstance(entry, dict) else {}
             name = scale.get("name", key)
             state = "" if scale.get("enabled", True) else " (отключены)"
             if scale.get("enabled") is False:
                 try:
-                    load_scale(key, scale, self._profiles)
+                    load_scale(key, scale, self.service.profiles)
                 except ValueError as error:
                     state = f" (отключены, требуется исправление: {error})"
             transport = str(scale.get("transport", ScaleTransport.UDP))
@@ -3858,7 +3848,7 @@ class SettingsPage(QWidget):
             self._refresh_scale_groups(self._editing_scale_group)
 
     def _profile_title(self, key: str) -> str:
-        profile = self._profiles.get(key)
+        profile = self.service.profiles.get(key)
         return str(profile.get("title") or key) if isinstance(profile, dict) else key
 
     @staticmethod
@@ -3878,7 +3868,7 @@ class SettingsPage(QWidget):
                 return
 
     def _snapshot_secrets(self) -> SecretReader:
-        pending = self._pending.copy()
+        pending = self.service.pending.copy()
 
         def get_secret(key: str) -> str:
             return pending[key] if key in pending else self.storage.get_secret(key)
@@ -3887,10 +3877,10 @@ class SettingsPage(QWidget):
 
     def _choose_source(self, title: str, current: str | None) -> str | None:
         """Явный выбор источника. При нескольких источниках нет угадывания."""
-        if not self._sources:
+        if not self.service.sources:
             return None
-        if len(self._sources) == 1:
-            return next(iter(self._sources))
+        if len(self.service.sources) == 1:
+            return next(iter(self.service.sources))
         dialog = QDialog(self)
         dialog.setObjectName("sourceChoiceDialog")
         dialog.setWindowTitle(title)
@@ -3906,10 +3896,10 @@ class SettingsPage(QWidget):
         combo = QComboBox()
         combo.setObjectName("sourceChoice")
         combo.addItem("Выберите источник 1С", "")
-        for source_id in self._sources:
+        for source_id in self.service.sources:
             combo.addItem(self._source_summary(source_id), source_id)
         index = combo.findData(current) if current is not None else -1
-        if index < 0 and len(self._sources) == 1:
+        if index < 0 and len(self.service.sources) == 1:
             index = 1
         combo.setCurrentIndex(max(0, index))
         form.addRow("Источник 1С", combo)
@@ -3919,7 +3909,7 @@ class SettingsPage(QWidget):
 
         def submit() -> None:
             chosen = combo.currentData()
-            if not isinstance(chosen, str) or chosen not in self._sources:
+            if not isinstance(chosen, str) or chosen not in self.service.sources:
                 self._set_error(error, "Выберите источник 1С.")
                 return
             dialog.accept()
@@ -4009,7 +3999,7 @@ class SettingsPage(QWidget):
         mapping_id: str | None = None,
         retarget: bool = False,
     ) -> None:
-        if not self._sources:
+        if not self.service.sources:
             self._tabs.setCurrentIndex(self._source_tab)
             self._open_source_form(None, new=True)
             self._status.setText(
@@ -4019,7 +4009,7 @@ class SettingsPage(QWidget):
         existing: dict[str, object] | None = None
         if key is not None:
             try:
-                existing = dict(section(self._profiles[key], "Ассортимент"))
+                existing = dict(section(self.service.profiles[key], "Ассортимент"))
             except (KeyError, ValueError) as error:
                 self._set_error(self._operation_error, describe_error(error))
                 return
@@ -4029,7 +4019,7 @@ class SettingsPage(QWidget):
             source_id = self._choose_source("Источник 1С для нового ассортимента", None)
             if source_id is None:
                 return
-        if source_id not in self._sources:
+        if source_id not in self.service.sources:
             self._set_error(
                 self._operation_error,
                 "Источник 1С не найден. Выберите другой источник для ассортимента.",
@@ -4081,23 +4071,23 @@ class SettingsPage(QWidget):
             if source_id == active_source and mapping_id == active_mapping:
                 return
         try:
-            source = load_source(self._sources[source_id])
+            source = load_source(self.service.sources[source_id])
             if key is not None and not retarget:
-                flat = resolve_profile(existing or {}, self._mappings)
+                flat = resolve_profile(existing or {}, self.service.mappings)
             else:
                 flat = resolve_profile(
-                    {"source": source_id, "mapping": mapping_id}, self._mappings
+                    {"source": source_id, "mapping": mapping_id}, self.service.mappings
                 )
                 if flat.get("exchange_rule"):
                     flat["multiple_sku"] = "stop"
                 if retarget and existing is not None:
                     old_mapping = (
-                        self._mappings.get(self._profile_mapping_key(key) or "")
+                        self.service.mappings.get(self._profile_mapping_key(key) or "")
                         if key is not None and existing.get("source") == source_id
                         else None
                     )
                     preferences = self._retarget_existing(
-                        existing, old_mapping, self._mappings[mapping_id]
+                        existing, old_mapping, self.service.mappings[mapping_id]
                     )
                     old_prices = preferences.pop("prices", None)
                     flat.update(preferences)
@@ -4144,13 +4134,14 @@ class SettingsPage(QWidget):
         self._wizard_profile = key
         self._wizard_source = source_id
         name = "Весовые товары"
-        used_names = {self._profile_title(profile) for profile in self._profiles}
+        used_names = {self._profile_title(profile) for profile in self.service.profiles}
         suffix = 2
         while name in used_names:
             name = f"Весовые товары {suffix}"
             suffix += 1
         can_change_source = (
-            len(self._sources) > 1 or len(self._mapping_ids_for_source(source_id)) > 1
+            len(self.service.sources) > 1
+            or len(self._mapping_ids_for_source(source_id)) > 1
         )
         if key is not None:
             self._wizard.begin(
@@ -4186,7 +4177,7 @@ class SettingsPage(QWidget):
         current_source = self._wizard_source
         current_mapping = self._wizard_mapping
         chosen = self._choose_source("Источник 1С ассортимента", current_source)
-        if chosen is None or chosen not in self._sources:
+        if chosen is None or chosen not in self.service.sources:
             return
         if not self._mapping_ids_for_source(chosen):
             message = (
@@ -4219,9 +4210,9 @@ class SettingsPage(QWidget):
         try:
             entity, name, odata_filter = self._wizard.product_query()
             group_ids, include_subgroups = self._wizard.product_groups.selection()
-            if source_id is None or source_id not in self._sources:
+            if source_id is None or source_id not in self.service.sources:
                 raise ValueError("Выберите источник 1С для ассортимента.")
-            source = load_source(self._sources[source_id])
+            source = load_source(self.service.sources[source_id])
         except ValueError as error:
             self._set_error(self._operation_error, str(error))
             return
@@ -4269,9 +4260,9 @@ class SettingsPage(QWidget):
         mapping_id = self._wizard_mapping
         try:
             entity, name = self._wizard.product_catalog()
-            if source_id is None or source_id not in self._sources:
+            if source_id is None or source_id not in self.service.sources:
                 raise ValueError("Выберите источник 1С для ассортимента.")
-            source = load_source(self._sources[source_id])
+            source = load_source(self.service.sources[source_id])
         except ValueError as error:
             self._set_error(self._operation_error, str(error))
             return
@@ -4304,9 +4295,9 @@ class SettingsPage(QWidget):
             if not draft[0].strip():
                 raise ValueError("Введите название ассортимента.")
             source_id = draft[1].get("source")
-            if not isinstance(source_id, str) or source_id not in self._sources:
+            if not isinstance(source_id, str) or source_id not in self.service.sources:
                 raise ValueError("Выберите источник 1С для ассортимента.")
-            source = load_source(self._sources[source_id])
+            source = load_source(self.service.sources[source_id])
             profile = self._current_wizard_profile(draft[1])
         except ValueError as error:
             self._set_error(self._operation_error, str(error))
@@ -4326,7 +4317,7 @@ class SettingsPage(QWidget):
         if not profile.mapping_id or profile.mapping_id != self._wizard_mapping:
             raise ValueError("Выберите сопоставление полей 1С для ассортимента.")
         binding = bind_profile(proposal, profile.mapping_id)
-        current = load_profile(resolve_profile(binding, self._mappings))
+        current = load_profile(resolve_profile(binding, self.service.mappings))
         if current != profile:
             self._wizard.invalidate()
             raise ValueError(
@@ -4367,11 +4358,13 @@ class SettingsPage(QWidget):
         key = self._wizard_profile or f"assortment_{uuid4().hex}"
         try:
             source_id = profile.get("source")
-            if not isinstance(source_id, str) or source_id not in self._sources:
+            if not isinstance(source_id, str) or source_id not in self.service.sources:
                 raise ValueError("Выберите источник 1С для ассортимента.")
             mapping_id = self._wizard_mapping
             mapping = (
-                self._mappings.get(mapping_id) if isinstance(mapping_id, str) else None
+                self.service.mappings.get(mapping_id)
+                if isinstance(mapping_id, str)
+                else None
             )
             if not isinstance(mapping_id, str) or not isinstance(mapping, Mapping):
                 raise ValueError("Выберите сопоставление полей 1С для ассортимента.")
@@ -4387,19 +4380,19 @@ class SettingsPage(QWidget):
             if any(
                 key != other
                 and self._profile_title(other).casefold() == title.strip().casefold()
-                for other in self._profiles
+                for other in self.service.profiles
             ):
                 raise ValueError("Ассортимент с таким названием уже есть.")
             candidate = bind_profile(profile, mapping_id)
             candidate["source"] = source_id
             candidate["title"] = title.strip()
             candidate.pop("mapping_title", None)
-            self._persist(profiles={**self._profiles, key: candidate})
+            self._persist(profiles={**self.service.profiles, key: candidate})
         except (OSError, ValueError) as error:
             self._set_error(self._operation_error, str(error))
             return
         self._cancel_wizard()
-        self._checked_profiles.add(key)
+        self.service.checked_profiles.add(key)
         self._record_check("profile", key, ScaleMapCheckStatus.PASSED)
         self._saved(
             f"Ассортимент сохранён для источника «{self._source_title(source_id)}». "
@@ -4438,9 +4431,9 @@ class SettingsPage(QWidget):
         self._set_error(self._operation_error, "")
         source_id = self._selected_source_id()
         try:
-            if source_id is None or source_id not in self._sources:
+            if source_id is None or source_id not in self.service.sources:
                 raise ValueError("Выберите источник 1С.")
-            source = load_source(self._sources[source_id])
+            source = load_source(self.service.sources[source_id])
         except ValueError as error:
             self._set_error(self._operation_error, str(error))
             return
@@ -4478,19 +4471,19 @@ class SettingsPage(QWidget):
     def _read_preview(self) -> None:
         self._set_error(self._operation_error, "")
         key = self._selected_key(self._profile_list)
-        if key is None or key not in self._profiles:
+        if key is None or key not in self.service.profiles:
             self._set_error(self._operation_error, "Выберите профиль товаров.")
             return
         source_id = self._profile_source_key(key)
         try:
-            if source_id not in self._sources:
+            if source_id not in self.service.sources:
                 raise ValueError(
                     f"У ассортимента «{self._profile_title(key)}» не найден "
                     f"источник 1С «{source_id}»."
                 )
-            source = load_source(self._sources[source_id])
-            raw_profile = section(self._profiles[key], key)
-            profile = load_profile(resolve_profile(raw_profile, self._mappings))
+            source = load_source(self.service.sources[source_id])
+            raw_profile = section(self.service.profiles[key], key)
+            profile = load_profile(resolve_profile(raw_profile, self.service.mappings))
         except ValueError as error:
             self._set_error(self._operation_error, str(error))
             return
@@ -4501,7 +4494,7 @@ class SettingsPage(QWidget):
             if self._profile_source_key(key) != source_id:
                 return
             if catalog.products:
-                self._checked_profiles.add(key)
+                self.service.checked_profiles.add(key)
                 self._record_check("profile", key, ScaleMapCheckStatus.PASSED)
             else:
                 self._record_check(
@@ -4516,7 +4509,7 @@ class SettingsPage(QWidget):
         def failed() -> None:
             if self._profile_source_key(key) != source_id:
                 return
-            self._checked_profiles.discard(key)
+            self.service.checked_profiles.discard(key)
             self._record_check(
                 "profile",
                 key,
@@ -4525,7 +4518,7 @@ class SettingsPage(QWidget):
             )
             self._update_setup_route()
 
-        self._checked_profiles.discard(key)
+        self.service.checked_profiles.discard(key)
         self._record_check("profile", key, ScaleMapCheckStatus.PENDING)
         self._update_setup_route()
         self._start_read(
@@ -4639,139 +4632,12 @@ class SettingsPage(QWidget):
         reviewed_disabled: frozenset[str] = frozenset(),
         **changes: dict[str, Any],
     ) -> None:
-        data: dict[str, Any] = {
-            "sources": self._sources,
-            "mappings": self._mappings,
-            "profiles": self._profiles,
-            "scales": self._scales,
-            "scale_groups": self._scale_groups,
-        }
-        data.update(changes)
-        storage_data = deepcopy(data)
         try:
-            warning = self.storage.save(
-                storage_data, self._pending, reviewed_disabled=reviewed_disabled
-            )
+            warning = self.service.save(reviewed_disabled=reviewed_disabled, **changes)
         except (OSError, ValueError) as error:
             if CLEANUP_WARNING in getattr(error, "__notes__", ()):
                 QMessageBox.warning(self, "Откат настроек", CLEANUP_WARNING)
             raise
-        old_sources = self._sources
-        old_mappings = self._mappings
-        old_profiles = self._profiles
-        old_scales = self._scales
-        new_sources = storage_data["sources"]
-        new_mappings = storage_data["mappings"]
-        new_profiles = storage_data["profiles"]
-        new_scales = storage_data["scales"]
-        new_groups = storage_data["scale_groups"]
-
-        changed_sources = {
-            key
-            for key, entry in new_sources.items()
-            if key not in old_sources
-            or self._source_transport_signature(old_sources.get(key))
-            != self._source_transport_signature(entry)
-        }
-        changed_mappings = {
-            key
-            for key, entry in new_mappings.items()
-            if key not in old_mappings or old_mappings[key] != entry
-        }
-        self._source_checked &= set(new_sources)
-        self._source_checked -= changed_sources
-        for key in list(self._source_results):
-            if key not in new_sources:
-                self._source_results.pop(key, None)
-        for key in changed_sources:
-            self._source_results[key] = "Сохранённое подключение ещё не проверено."
-
-        def profile_ready(key: str) -> bool:
-            entry = new_profiles.get(key)
-            if not isinstance(entry, Mapping) or old_profiles.get(key) != entry:
-                return False
-            source_id = entry.get("source")
-            source_id = (
-                source_id.strip()
-                if isinstance(source_id, str) and source_id.strip()
-                else DEFAULT_SOURCE_ID
-            )
-            if source_id not in new_sources or source_id in changed_sources:
-                return False
-            mapping_id = entry.get("mapping")
-            if not isinstance(mapping_id, str) or not mapping_id.strip():
-                return False
-            mapping_id = mapping_id.strip()
-            if mapping_id in changed_mappings:
-                return False
-            mapping = new_mappings.get(mapping_id)
-            return isinstance(mapping, Mapping) and mapping.get("source") == source_id
-
-        self._checked_profiles = {
-            key for key in self._checked_profiles if profile_ready(key)
-        }
-        self._checked_scales = {
-            key
-            for key in self._checked_scales
-            if key in new_scales and old_scales.get(key) == new_scales[key]
-        }
-        self._checked_labels = {
-            key
-            for key in self._checked_labels & self._checked_scales
-            if isinstance(entry := new_scales[key], dict)
-            and isinstance(profile := entry.get("profile"), str)
-            and profile_ready(profile)
-        }
-
-        def make_stale(kind: str, stale: Callable[[str], bool]) -> None:
-            for (mark_kind, item), (status, timestamp, _) in list(
-                self._check_marks.items()
-            ):
-                if (
-                    mark_kind == kind
-                    and status
-                    not in (ScaleMapCheckStatus.STALE, ScaleMapCheckStatus.PENDING)
-                    and stale(item)
-                ):
-                    self._check_marks[(mark_kind, item)] = (
-                        ScaleMapCheckStatus.STALE,
-                        timestamp,
-                        "Устарело",
-                    )
-
-        def mapping_stale(key: str) -> bool:
-            entry = new_mappings.get(key)
-            if not isinstance(entry, Mapping) or old_mappings.get(key) != entry:
-                return True
-            source_id = entry.get("source")
-            return isinstance(source_id, str) and (
-                source_id not in new_sources or source_id in changed_sources
-            )
-
-        def scale_stale(key: str) -> bool:
-            return key not in new_scales or old_scales.get(key) != new_scales[key]
-
-        def label_stale(key: str) -> bool:
-            entry = new_scales.get(key)
-            if not isinstance(entry, Mapping) or old_scales.get(key) != entry:
-                return True
-            profile_id = entry.get("profile")
-            return not isinstance(profile_id, str) or not profile_ready(profile_id)
-
-        make_stale(
-            "source",
-            lambda key: key not in new_sources or key in changed_sources,
-        )
-        make_stale("mapping_sample", mapping_stale)
-        make_stale("profile", lambda key: not profile_ready(key))
-        make_stale("scale", scale_stale)
-        make_stale("label", label_stale)
-        self._sources = new_sources
-        self._mappings = new_mappings
-        self._profiles = new_profiles
-        self._scales = new_scales
-        self._scale_groups = new_groups
-        self._pending.clear()
         if warning:
             QMessageBox.warning(
                 self, "Учётные данные", f"Настройки сохранены. {warning}"
@@ -4877,7 +4743,7 @@ class SettingsPage(QWidget):
             for key, entry in sources.items():
                 title = source_title(key, entry)
                 address = str(entry.get("url", "")).strip() or "адрес не указан"
-                old = self._sources.get(key)
+                old = self.service.sources.get(key)
                 if not isinstance(old, dict):
                     lines.append(f"  + новый «{title}» ({key}): {address}")
                 else:
@@ -4891,7 +4757,7 @@ class SettingsPage(QWidget):
                             f"  ~ замена «{title}» ({key}): "
                             f"{address} (адрес без изменений)"
                         )
-            for key in self._sources:
+            for key in self.service.sources:
                 if key not in sources:
                     lines.append(
                         f"  - удаляется источник «{self._source_title(key)}» ({key})"
@@ -4900,7 +4766,7 @@ class SettingsPage(QWidget):
             for key, entry in profiles.items():
                 title = profile_title(key, entry)
                 source_id = str(entry.get("source", "")).strip() or DEFAULT_SOURCE_ID
-                old = self._profiles.get(key)
+                old = self.service.profiles.get(key)
                 if not isinstance(old, dict):
                     lines.append(f"  + новый «{title}» ({key}) · источник {source_id}")
                 else:
@@ -4909,7 +4775,7 @@ class SettingsPage(QWidget):
                     if old_source != source_id:
                         note += f" (был {old_source})"
                     lines.append(f"  ~ замена «{title}» ({key}){note}")
-            for key in self._profiles:
+            for key in self.service.profiles:
                 if key not in profiles:
                     lines.append(
                         f"  - удаляется ассортимент "
@@ -4923,7 +4789,7 @@ class SettingsPage(QWidget):
                     )
                 title = scale_title(key, entry)
                 address = scale_address(entry)
-                old = self._scales.get(key)
+                old = self.service.scales.get(key)
                 if not isinstance(old, dict):
                     lines.append(f"  + новые «{title}» ({key}): {address}")
                 else:
@@ -4939,7 +4805,7 @@ class SettingsPage(QWidget):
                         )
             if not scales:
                 lines.append("  (нет весов)")
-            for key, entry in self._scales.items():
+            for key, entry in self.service.scales.items():
                 if key not in scales:
                     name = (
                         str(entry.get("name", key)).strip() or key
@@ -4973,7 +4839,7 @@ class SettingsPage(QWidget):
             fields.append((f"Пароль весов «{title}» ({scale_address(entry)})", True))
 
         def apply(values: list[str]) -> None:
-            before = self._pending.copy()
+            before = self.service.pending.copy()
             try:
                 expected = 2 * len(sources) + len(scales)
                 if len(values) != expected:
@@ -4983,8 +4849,8 @@ class SettingsPage(QWidget):
                     username = values[index].strip()
                     password = values[index + 1]
                     index += 2
-                    entry["username_env"] = self._secret_ref(username, None)
-                    entry["password_env"] = self._secret_ref(password, None)
+                    entry["username_env"] = self.service.secret_ref(username, None)
+                    entry["password_env"] = self.service.secret_ref(password, None)
                 for key, scale in scales.items():
                     value = values[index]
                     index += 1
@@ -4995,7 +4861,7 @@ class SettingsPage(QWidget):
                             f"Пароль весов «{scale.get('name', key)}» должен "
                             "содержать от одной до четырёх цифр."
                         )
-                    scale["password_env"] = self._secret_ref(value, None)
+                    scale["password_env"] = self.service.secret_ref(value, None)
                 self._persist(
                     reviewed_disabled=frozenset(disabled_errors),
                     sources=sources,
@@ -5005,7 +4871,7 @@ class SettingsPage(QWidget):
                     scale_groups=groups,
                 )
             except (OSError, ValueError, Timeout):
-                self._pending = before
+                self.service.pending = before
                 raise
 
         if self._secret_dialog(
@@ -5178,3 +5044,51 @@ class SettingsPage(QWidget):
         self._timer.stop()
         self._executor.shutdown(wait=False, cancel_futures=True)
         super().closeEvent(event)
+
+    @property
+    def _sources(self):
+        return self.service.sources
+
+    @property
+    def _mappings(self):
+        return self.service.mappings
+
+    @property
+    def _profiles(self):
+        return self.service.profiles
+
+    @property
+    def _scales(self):
+        return self.service.scales
+
+    @property
+    def _scale_groups(self):
+        return self.service.scale_groups
+
+    @property
+    def _source_results(self):
+        return self.service.source_results
+
+    @property
+    def _pending(self):
+        return self.service.pending
+
+    @property
+    def _source_checked(self):
+        return self.service.source_checked
+
+    @property
+    def _checked_profiles(self):
+        return self.service.checked_profiles
+
+    @property
+    def _checked_scales(self):
+        return self.service.checked_scales
+
+    @property
+    def _checked_labels(self):
+        return self.service.checked_labels
+
+    @property
+    def _check_marks(self):
+        return self.service.check_marks

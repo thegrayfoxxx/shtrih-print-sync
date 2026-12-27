@@ -2,7 +2,11 @@ from copy import deepcopy
 
 import pytest
 
-from shtrih_print_sync.application.check_status import current_checks
+from shtrih_print_sync.application.check_status import (
+    ScaleMapCheckStatus,
+    current_checks,
+)
+from shtrih_print_sync.application.settings_service import SettingsService
 
 
 def snapshot():
@@ -40,3 +44,42 @@ def test_current_checks(section, change, stale):
     current = current_checks(old, new)
     assert {kind for kind, keys in current.items() if "a" not in keys} == stale
     assert all("b" in keys for keys in current.values())
+
+
+def test_failed_save_keeps_snapshot_and_checks_until_retry():
+    class Store:
+        fail = False
+
+        def read(self):
+            return self.saved
+
+        def save(self, data, pending, *, reviewed_disabled):
+            if self.fail:
+                raise OSError("disk full")
+            self.saved = deepcopy(data)
+
+    store = Store()
+    service = SettingsService(store)
+    service.save(**snapshot())
+    service.checked_profiles.update("ab")
+    service.checked_labels.update("ab")
+    service.checked_scales.update("ab")
+    mark = (ScaleMapCheckStatus.PASSED, "12:00", "OK")
+    service.check_marks["label", "a"] = mark
+    ref = service.secret_ref("password", None)
+    mappings = deepcopy(service.mappings)
+    mappings["a"]["sku"] = "new"
+    store.fail = True
+    with pytest.raises(OSError):
+        service.save(mappings=mappings)
+    assert service.mappings == snapshot()["mappings"]
+    assert service.pending == {ref: "password"}
+    assert service.check_marks["label", "a"] == mark
+    assert service.checked_labels == service.checked_profiles == set("ab")
+    store.fail = False
+    service.save(mappings=mappings)
+    assert service.pending == {}
+    assert service.checked_labels == service.checked_profiles == {"b"}
+    assert service.checked_scales == set("ab")
+    assert service.check_marks["label", "a"][:2] == (ScaleMapCheckStatus.STALE, "12:00")
+    assert store.read()["mappings"] == service.mappings == mappings
