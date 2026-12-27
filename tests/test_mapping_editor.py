@@ -20,7 +20,8 @@ from shtrih_print_sync.mapping_editor import (
     validate_mapping,
 )
 from shtrih_print_sync.odata import UNF_CATALOG, UNF_PRICES, UNF_SKU, UNIT_CATALOG
-from shtrih_print_sync.profile_discovery import PublishedSchema
+from shtrih_print_sync.profile_discovery import Fields, PublishedSchema, discover_schema
+from shtrih_print_sync.profile_wizard import ProfileWizard
 
 RULE_ID = "11111111-1111-4111-8111-111111111111"
 CATALOG_FIELDS = {
@@ -116,7 +117,7 @@ def optional_mapping(**extra: object) -> dict[str, object]:
 
 class FakeInfobase:
     def __init__(self) -> None:
-        self.metadata = {
+        self.metadata: dict[str, Fields] = {
             UNIT_CATALOG: {"Ref_Key": "Edm.Guid", "Code": "Edm.String"},
             "Catalog_Номенклатура": dict(CATALOG_FIELDS),
             UNF_PRICES: dict(PRICE_FIELDS),
@@ -207,6 +208,161 @@ def separate_mapping() -> dict[str, object]:
             "period": "Period",
         },
     }
+
+
+@pytest.mark.parametrize(
+    ("entity", "field", "replacement"),
+    [
+        (UNF_CATALOG, "Description", None),
+        (UNF_CATALOG, "Комментарий", "Edm.Int32"),
+        (UNF_CATALOG, "Ref_Key", "Edm.String"),
+        (UNF_SKU, "SKU", None),
+        (UNF_SKU, "Партия_Key", "Edm.String"),
+        (UNF_SKU, "Характеристика_Key", None),
+        (UNF_SKU, "Номенклатура_Key", None),
+        (UNF_PRICES, "ЕдиницаИзмерения", None),
+        (UNF_PRICES, "ЕдиницаИзмерения_Type", None),
+        (UNF_PRICES, "Характеристика_Key", None),
+        (UNF_PRICES, "Period", "Edm.String"),
+        (UNIT_CATALOG, "Code", None),
+        (UNIT_CATALOG, "Ref_Key", None),
+    ],
+)
+def test_shared_metadata_checks(
+    qt: QApplication, entity: str, field: str, replacement: str | None
+) -> None:
+    schema = priced_schema()
+    mapping = separate_mapping()
+    del mapping["plu"], mapping["code"]
+    mapping.update(code_source="unf_sku", filter="IsWeighted eq true")
+    fields = {**schema.catalogs, **schema.registers}[entity]
+    if replacement is None:
+        del fields[field]
+    else:
+        fields[field] = replacement
+    with pytest.raises(ValueError, match=field):
+        validate_mapping(mapping, schema)
+    wizard = ProfileWizard()
+    try:
+        wizard.begin(schema, "Цены", existing=mapping, fixed_mapping=True)
+        with pytest.raises(ValueError, match=field):
+            wizard.proposal()
+    finally:
+        wizard.deleteLater()
+    db = FakeInfobase()
+    db.metadata = {**schema.catalogs, **schema.registers}
+    db.keys[UNF_SKU] = ("SKU",)
+    with pytest.raises(ValueError, match=field):
+        asyncio.run(sample_mapping(cast(Infobase, db), mapping))
+    assert not db.get_calls
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_discovery_preserves_manual_price_filter(
+    qt: QApplication, available: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Discovery(FakeInfobase):
+        async def entity_sets(self) -> list[str]:
+            return list(self.metadata)
+
+    async def read_kinds(*args: object) -> list[object]:
+        if not available:
+            raise OSError("offline")
+        return []
+
+    db = Discovery()
+    db.metadata["Catalog_ВидыЦен"] = dict(CATALOG_FIELDS)
+    db.keys["Catalog_ВидыЦен"] = ("Ref_Key",)
+    db.metadata[UNF_PRICES]["ВидЦены_Key"] = "Edm.Guid"
+    monkeypatch.setattr("shtrih_print_sync.profile_discovery.read_rows", read_kinds)
+    schema = asyncio.run(discover_schema(cast(Infobase, db)))
+    assert schema.price_kinds == ()
+    assert schema.price_kinds_available is available
+    existing = separate_mapping()
+    existing["filter"] = "IsWeighted eq true"
+    prices = existing["prices"]
+    assert isinstance(prices, dict)
+    prices["filter"] = f"ВидЦены_Key eq guid'{RULE_ID}' and (Цена gt 1)"
+    wizard = ProfileWizard()
+    try:
+        wizard.begin(schema, "Цены", existing=existing, fixed_mapping=True)
+        assert ("пуст" if available else "недоступен") in wizard.kind_hint.text()
+        assert wizard.proposal()[1]["prices"] == prices
+        wizard.custom_prices.clear()
+        with pytest.raises(ValueError, match="вид цены"):
+            wizard.proposal()
+    finally:
+        wizard.deleteLater()
+
+
+def test_wizard_search_draft_and_source_change(qt: QApplication) -> None:
+    schema = sku_schema()
+    schema.catalogs[UNF_CATALOG].update(
+        Parent_Key="Edm.Guid", IsFolder="Edm.Boolean", IsWeighted="Edm.Boolean"
+    )
+    existing = optional_mapping(
+        code_source="unf_sku",
+        product_key="Ref_Key",
+        filter="IsWeighted eq true",
+        product_groups=[RULE_ID],
+        include_subgroups=True,
+        excluded_products=["a"],
+    )
+    del existing["plu"], existing["code"]
+    wizard = ProfileWizard()
+    try:
+        wizard.begin(schema, "SKU", existing=existing, fixed_mapping=True)
+        wizard.show_products([("a", "Первый"), ("b", "Второй")])
+        wizard.product_search.setText("второй")
+        assert not wizard.has_changes
+        wizard.assortment_mode.setCurrentIndex(
+            wizard.assortment_mode.findData("specific")
+        )
+        wizard.product_list.item(0).setCheckState(Qt.CheckState.Checked)
+        wizard.product_search.setText("первый")
+        draft = wizard.proposal()[1]
+        assert draft["selected_products"] == ["b"]
+        assert draft["product_groups"] == [RULE_ID]
+        assert draft["include_subgroups"] is True
+        assert draft["code_source"] == "unf_sku"
+        wizard.assortment_mode.setCurrentIndex(
+            wizard.assortment_mode.findData("exclude")
+        )
+        assert wizard.proposal()[1]["excluded_products"] == ["a"]
+        wizard.begin(schema, "SKU", existing=draft, fixed_mapping=True)
+        assert wizard.proposal()[1] == draft
+        wizard.begin(
+            schema, "SKU", existing=draft, fixed_mapping=True, source_id="other"
+        )
+        with pytest.raises(ValueError, match="другому источнику"):
+            wizard.proposal()
+        wizard.begin(schema, "Новый", source_id="other")
+        fresh = wizard.proposal()[1]
+        assert fresh["source"] == "other"
+        assert (
+            not {"product_groups", "selected_products", "excluded_products"}
+            & fresh.keys()
+        )
+    finally:
+        wizard.deleteLater()
+
+
+@pytest.mark.parametrize("failed", [True, False])
+def test_edited_then_reverted_sample_is_stale(qt: QApplication, failed: bool) -> None:
+    dialog = MappingEditorDialog(catalog_schema(), "shop", "Цены")
+    try:
+        dialog.check_button.click()
+        dialog.title_edit.setText("Другое")
+        dialog.title_edit.setText("Цены")
+        if failed:
+            dialog.show_sample_error("Старое сообщение")
+        else:
+            dialog.show_sample_result("Старый образец")
+        assert dialog.sample_error.isHidden()
+        assert "Поля изменены" in dialog.sample_success.text()
+        assert dialog.check_button.isEnabled() and dialog.save_button.isEnabled()
+    finally:
+        dialog.deleteLater()
 
 
 @pytest.mark.parametrize(

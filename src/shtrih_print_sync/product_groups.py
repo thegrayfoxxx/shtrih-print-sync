@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from .domain.assortment import group_selection, product_keys
 from .icons import icon_button
 
 
@@ -47,12 +48,7 @@ class ProductGroupFields(QGroupBox):
         self.hide()
 
     def load(self, profile: Mapping[str, object]) -> None:
-        keys = profile.get("product_groups")
-        self._selected = (
-            {key for key in keys if isinstance(key, str)}
-            if isinstance(keys, list)
-            else set()
-        )
+        self._selected = product_keys(profile.get("product_groups"))
         self._choices = None
         with QSignalBlocker(self.limit), QSignalBlocker(self.include_subgroups):
             self.limit.setChecked(bool(self._selected))
@@ -70,19 +66,13 @@ class ProductGroupFields(QGroupBox):
         self._update_controls()
 
     def selection(self) -> tuple[tuple[str, ...], bool]:
-        if not self.limit.isChecked():
-            return (), False
-        if not self._available:
-            raise ValueError("Публикация 1С не содержит иерархию этого справочника.")
-        if not self._selected:
-            raise ValueError("Выберите группы товаров или отключите отбор по группам.")
-        if self._choices is not None and self._selected.difference(
-            key for key, _title in self._choices
-        ):
-            raise ValueError(
-                "Снимите отметки с групп, которых больше нет в справочнике."
-            )
-        return tuple(sorted(self._selected)), self.include_subgroups.isChecked()
+        return group_selection(
+            limited=self.limit.isChecked(),
+            available=self._available,
+            selected=self._selected,
+            choices=self._choices,
+            nested=self.include_subgroups.isChecked(),
+        )
 
     def state(self) -> tuple[bool, frozenset[str], bool]:
         return (
