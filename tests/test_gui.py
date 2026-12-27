@@ -39,7 +39,13 @@ from shtrih_print_sync.jobs import (
     ScaleProgress,
     SecretReader,
 )
-from shtrih_print_sync.local import History, HistoryStatus, LocalSettings, write_json
+from shtrih_print_sync.local import (
+    History,
+    HistoryStatus,
+    LocalSettings,
+    credential_refs,
+    write_json,
+)
 from shtrih_print_sync.odata import EMPTY_GUID, UNIT_CATALOG
 from shtrih_print_sync.product_groups import ProductGroupFields
 from shtrih_print_sync.profile_discovery import Fields, NamedReference, PublishedSchema
@@ -55,6 +61,7 @@ from shtrih_print_sync.settings_map import (
     ScaleMapChoice,
     ScaleMapEntry,
 )
+from shtrih_print_sync.settings_transfer import export_settings, read_settings_export
 from shtrih_print_sync.update_package import UpdateProgress
 from shtrih_print_sync.updates import (
     LATEST_RELEASE_URL,
@@ -1998,6 +2005,125 @@ def test_admin_repairs_disabled_scale_from_old_export(tmp_path, monkeypatch, qt)
         settings = parse_settings(storage.read())
         assert set(settings.scales) == {"front"} and not settings.disabled_scale_errors
         assert settings.scale_groups["all"].members == ("front",)
+    finally:
+        window.discard_and_close()
+
+
+@pytest.mark.parametrize("version", range(1, 7))
+def test_import_recovery_and_reexport(tmp_path, qt, monkeypatch, version):
+    data = json.loads(json.dumps(_canonical_two_source_config()))
+    for source in data["sources"].values():
+        source.pop("username_env")
+        source.pop("password_env")
+    data["scales"]["front"].pop("password_env")
+    data["scales"]["archive"] = dict(
+        data["scales"]["front"], name="Архив", enabled=False
+    )
+    data["scale_groups"] = {"all": {"name": "Зал", "members": ["front", "archive"]}}
+    data["profiles"]["retail"]["upload_zero_price"] = True
+    fields = data["mappings"]["shop_mapping"]
+    fields["name"] = "CustomName"
+    if version == 6:
+        fields.pop("plu")
+        fields.pop("code")
+        fields.update(
+            product_key="Ref_Key", exchange_rule="11111111-1111-1111-1111-111111111111"
+        )
+        data["profiles"]["retail"]["multiple_sku"] = "stop"
+    if version < 3:
+        mappings = data.pop("mappings")
+        for profile in data["profiles"].values():
+            mapping = mappings[profile.pop("mapping")]
+            profile.update({k: v for k, v in mapping.items() if k != "title"})
+        if version == 1:
+            data["source"] = data.pop("sources")["shop"]
+            data["profiles"].pop("stock")
+            data["profiles"]["retail"].pop("source")
+    else:
+        data["profiles"]["shared"] = dict(data["profiles"]["retail"], title="Второй")
+
+    path = tmp_path / "import.json"
+    write_json(path, {"version": version, **data})
+    expected = read_settings_export(path)
+    secrets = {}
+    monkeypatch.setattr(
+        "shtrih_print_sync.local.WinVaultKeyring", lambda: _vault(secrets)
+    )
+    storage = LocalSettings(tmp_path / "cashier")
+    storage.set_admin_password("test-password")
+    storage.save(
+        _diagnostics_settings_data(),
+        {"user": "login", "password": "old", "front": "30"},
+    )
+    history = History(tmp_path / "history.sqlite3")
+    history.record("check", Outcome("front", "Весы", True, "На связи"), "front")
+    before = history.recent()
+    window = OperatorWindow(storage, history)
+    try:
+        window.show()
+        window.nav_buttons[2].click()
+        page = window.settings
+        page._auth_password.setText("test-password")
+        page._auth_button.click()
+        monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_: (str(path), ""))
+        reviewed = []
+
+        def confirm(title, message, fields, action, apply):
+            reviewed.append(message)
+            apply(
+                [
+                    "42" if label.startswith("Пароль весов") else "PRIVATE"
+                    for label, _ in fields
+                ]
+            )
+            return True
+
+        monkeypatch.setattr(page, "_secret_dialog", confirm)
+        original = storage.path.read_bytes()
+        old_secrets = secrets.copy()
+        page.open_section("transfer")
+        if version == 6:
+            broken = tmp_path / "broken.json"
+            broken.write_text("{", encoding="utf-8")
+            for name in ("", str(broken)):
+                with monkeypatch.context() as patch:
+                    patch.setattr(
+                        QFileDialog, "getOpenFileName", lambda *_, file=name: (file, "")
+                    )
+                    page._import_configuration()
+                assert not reviewed and not page._pending
+                assert storage.path.read_bytes() == original and old_secrets == secrets
+                assert history.recent() == before
+            replace_file = Path.replace
+
+            def no_space(self, target):
+                if target == storage.path:
+                    raise OSError(28, "disk full")
+                return replace_file(self, target)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(Path, "replace", no_space)
+                with pytest.raises(OSError, match="disk full"):
+                    page._import_configuration()
+            assert storage.path.read_bytes() == original and old_secrets == secrets
+            assert not page._pending and history.recent() == before
+            reviewed.clear()
+        for i in range(2):
+            previous = credential_refs(storage.read())
+            page.open_section("transfer")
+            page._import_configuration()
+            assert len(reviewed) == i + 1 and "Зал" in reviewed[-1]
+            saved = storage.read()
+            refs = credential_refs(saved)
+            assert refs.isdisjoint(previous)
+            assert set(secrets) == {f"shtrih-print-sync:{key}" for key in refs}
+            assert history.recent() == before and not page._pending
+            backup = tmp_path / "backup.json"
+            export_settings(saved, backup)
+            assert read_settings_export(backup) == expected
+            text = backup.read_text(encoding="utf-8")
+            assert json.loads(text)["version"] == (6 if version == 6 else 5)
+            assert "PRIVATE" not in text and not any(key in text for key in refs)
     finally:
         window.discard_and_close()
 
