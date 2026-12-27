@@ -85,6 +85,7 @@ from ...settings_map import (
     scale_map_entries,
 )
 from ...settings_transfer import export_settings, read_settings_export
+from .auth import Access
 from .forms import FormTools
 from .maintenance import Maintenance
 from .scale_groups import ScaleGroups
@@ -135,7 +136,6 @@ class SettingsPage(QWidget, FormTools):
         self._timer.timeout.connect(self._poll)
         self.service = SettingsService(storage)
         self._loaded = False
-        self._unlocked = False
         self._running = False
         self._source_form_checked = False
         self._edited_forms: set[str] = set()
@@ -179,8 +179,18 @@ class SettingsPage(QWidget, FormTools):
             self.update_preferences_saved.emit
         )
         self.maintenance.diagnostics_saved.connect(self.diagnostics_saved.emit)
+        self.auth = Access(
+            set_error=self._set_error,
+            update_actions_enabled=self._update_actions_enabled,
+            ensure_loaded=self._ensure_loaded,
+            storage=storage,
+            status=self._status,
+            dialog_parent=self,
+            request_secrets=lambda *args: self._secret_dialog(*args),
+            access_changed=self._access_changed,
+        )
         self._build()
-        self._lock()
+        self.auth._lock()
 
     @property
     def dirty(self) -> bool:
@@ -210,13 +220,13 @@ class SettingsPage(QWidget, FormTools):
 
     def open(self) -> None:
         """Вызывается при входе на страницу; при необходимости снова просит пароль."""
-        if self._unlocked:
+        if self.auth._unlocked:
             return
-        self._lock()
+        self.auth._lock()
 
     def leave(self) -> None:
         """Блокирует страницу, сохраняя черновик и открытые формы до возврата."""
-        self._lock()
+        self.auth._lock()
 
     def _build(self) -> None:
         layout = QVBoxLayout(self)
@@ -234,7 +244,7 @@ class SettingsPage(QWidget, FormTools):
         auth = QWidget()
         auth_layout = QVBoxLayout(auth)
         auth_layout.setContentsMargins(0, 0, 0, 0)
-        auth_layout.addWidget(self._build_auth())
+        auth_layout.addWidget(self.auth._build_auth())
         auth_layout.addStretch()
         self._auth_panel = auth
         layout.addWidget(self._auth_panel, 1)
@@ -323,7 +333,7 @@ class SettingsPage(QWidget, FormTools):
         layout.setContentsMargins(0, 0, 0, 0)
         self._maintenance_tabs = QTabWidget()
         for caption, tooltip, panel in (
-            ("Пароль", "Пароль настроек", self._build_password_panel()),
+            ("Пароль", "Пароль настроек", self.auth._build_password_panel()),
             (
                 "Журналы",
                 "Технические журналы",
@@ -348,48 +358,6 @@ class SettingsPage(QWidget, FormTools):
                 self._transfer_tab = index
         layout.addWidget(self._maintenance_tabs)
         return container
-
-    def _build_auth(self) -> QFrame:
-        panel = QFrame()
-        panel.setObjectName("panel")
-        layout = QVBoxLayout(panel)
-        layout.setContentsMargins(14, 14, 14, 14)
-        layout.setSpacing(8)
-
-        self._auth_title = QLabel()
-        font = self._auth_title.font()
-        font.setBold(True)
-        self._auth_title.setFont(font)
-        self._auth_hint = QLabel()
-        self._auth_hint.setObjectName("subtitle")
-        self._auth_hint.setWordWrap(True)
-
-        self._auth_fields = QWidget()
-        form = self._form(self._auth_fields)
-        self._auth_password_label = QLabel("Пароль")
-        self._auth_password = QLineEdit()
-        self._auth_password.setEchoMode(QLineEdit.EchoMode.Password)
-        self._auth_password.returnPressed.connect(self._submit_auth)
-        self._auth_confirm_label = QLabel("Повторите пароль")
-        self._auth_confirm = QLineEdit()
-        self._auth_confirm.setEchoMode(QLineEdit.EchoMode.Password)
-        self._auth_confirm.returnPressed.connect(self._submit_auth)
-        form.addRow(self._auth_password_label, self._auth_password)
-        form.addRow(self._auth_confirm_label, self._auth_confirm)
-
-        self._auth_error = self._error_label()
-        self._auth_button = icon_button("", "lock", "primaryButton")
-        self._auth_button.clicked.connect(self._submit_auth)
-        self._recovery_button = icon_button("Восстановить по коду…", "lock")
-        self._recovery_button.clicked.connect(self._recover_access)
-
-        layout.addWidget(self._auth_title)
-        layout.addWidget(self._auth_hint)
-        layout.addWidget(self._auth_fields)
-        layout.addWidget(self._auth_error)
-        layout.addWidget(self._auth_button)
-        layout.addWidget(self._recovery_button)
-        return panel
 
     def _build_source_panel(self) -> QFrame:
         panel, layout = self._panel("Подключение к 1С")
@@ -1021,36 +989,6 @@ class SettingsPage(QWidget, FormTools):
         self._scale_list.itemSelectionChanged.connect(self._scale_diagnostics.hide)
         return panel
 
-    def _build_password_panel(self) -> QFrame:
-        panel, layout = self._panel("Пароль настроек")
-        hint = QLabel(
-            "Этот пароль защищает редактор настроек. Он не меняет пароли подключения к 1С и весам."
-        )
-        hint.setObjectName("subtitle")
-        hint.setWordWrap(True)
-        form = self._form()
-        self._password_new = QLineEdit()
-        self._password_new.setEchoMode(QLineEdit.EchoMode.Password)
-        self._password_confirm = QLineEdit()
-        self._password_confirm.setEchoMode(QLineEdit.EchoMode.Password)
-        self._password_confirm.returnPressed.connect(self._change_password)
-        form.addRow("Новый пароль", self._password_new)
-        form.addRow("Повторите пароль", self._password_confirm)
-        self._password_error = self._error_label()
-        row = QHBoxLayout()
-        row.addStretch(1)
-        button = icon_button("Сменить пароль", "lock", "secondaryButton")
-        button.clicked.connect(self._change_password)
-        row.addWidget(button)
-        layout.addWidget(hint)
-        layout.addLayout(form)
-        layout.addWidget(self._password_error)
-        layout.addLayout(row)
-        self._issue_recovery = icon_button("Создать код восстановления…", "lock")
-        self._issue_recovery.clicked.connect(self._create_recovery_code)
-        layout.addWidget(self._issue_recovery)
-        return panel
-
     def _build_transfer_panel(self) -> QFrame:
         panel, layout = self._panel("Перенос настроек")
         hint = QLabel(
@@ -1067,96 +1005,6 @@ class SettingsPage(QWidget, FormTools):
         layout.addWidget(self._export_button)
         layout.addWidget(self._import_button)
         return panel
-
-    def _lock(self) -> None:
-        self._unlocked = False
-        self._auth_password.clear()
-        self._auth_confirm.clear()
-        self._password_new.clear()
-        self._password_confirm.clear()
-        self._set_error(self._auth_error, "")
-        self._set_error(self._password_error, "")
-        self._set_error(self._operation_error, "")
-        self.scale_groups._scale_groups_dialog.hide()
-        self._status.setText("Есть несохранённые изменения." if self.dirty else "")
-        self._editor.hide()
-        self._auth_panel.show()
-        self._configure_auth()
-        self._update_actions_enabled()
-
-    def _configure_auth(self) -> None:
-        self._recovery_button.setVisible(self.storage.admin_path.exists())
-        if self.storage.admin_path.exists():
-            self._auth_title.setText("Настройки защищены")
-            self._auth_hint.setText("Введите пароль настроек.")
-            self._auth_password_label.setText("Пароль")
-            self._auth_fields.show()
-            self._auth_confirm_label.hide()
-            self._auth_confirm.hide()
-            self._auth_button.setText("Разблокировать")
-            self._auth_button.show()
-            self._auth_password.setFocus()
-            return
-        if self.storage.path.exists():
-            self._auth_title.setText("Настройки недоступны")
-            self._auth_hint.setText("Отсутствуют локальные данные входа в настройки.")
-            self._auth_fields.hide()
-            self._auth_button.hide()
-            self._set_error(self._auth_error, "Обратитесь к администратору.")
-            return
-        self._auth_title.setText("Первый запуск")
-        self._auth_hint.setText(
-            "Задайте локальный пароль редактора настроек (от 8 до 128 символов). "
-            "Он не связан с паролями 1С и весов."
-        )
-        self._auth_password_label.setText("Новый пароль")
-        self._auth_fields.show()
-        self._auth_confirm_label.show()
-        self._auth_confirm.show()
-        self._auth_button.setText("Задать пароль")
-        self._auth_button.show()
-        self._auth_password.setFocus()
-
-    def _submit_auth(self) -> None:
-        self._set_error(self._auth_error, "")
-        if self.storage.admin_path.exists():
-            try:
-                if not self.storage.check_admin_password(self._auth_password.text()):
-                    self._set_error(self._auth_error, "Неверный пароль настроек.")
-                    return
-            except (OSError, KeyError, TypeError, ValueError):
-                self._set_error(
-                    self._auth_error,
-                    "Не удалось прочитать локальные данные входа в настройки.",
-                )
-                return
-        elif self.storage.path.exists():
-            self._set_error(
-                self._auth_error, "Отсутствуют локальные данные входа в настройки."
-            )
-            return
-        else:
-            if self._auth_password.text() != self._auth_confirm.text():
-                self._set_error(self._auth_error, "Пароли не совпадают.")
-                return
-            try:
-                self.storage.set_admin_password(self._auth_password.text())
-            except (OSError, ValueError) as error:
-                self._set_error(self._auth_error, describe_error(error))
-                return
-
-        error = self._ensure_loaded()
-        if error is not None:
-            self._lock()
-            self._set_error(self._auth_error, error)
-            return
-        self._unlocked = True
-        self._auth_password.clear()
-        self._auth_confirm.clear()
-        self._set_error(self._auth_error, "")
-        self._auth_panel.hide()
-        self._editor.show()
-        self._update_actions_enabled()
 
     def _ensure_loaded(self) -> str | None:
         if self._loaded:
@@ -1217,9 +1065,9 @@ class SettingsPage(QWidget, FormTools):
         self.scale_groups._scale_groups_dialog.hide()
         self.scale_groups._editing_scale_group = None
         self._set_error(self.scale_groups._scale_group_error, "")
-        self._password_new.clear()
-        self._password_confirm.clear()
-        self._set_error(self._password_error, "")
+        self.auth._password_new.clear()
+        self.auth._password_confirm.clear()
+        self._set_error(self.auth._password_error, "")
         self._metadata_entity.clear()
         self._metadata_box.clear()
         self._metadata_box.hide()
@@ -2896,7 +2744,7 @@ class SettingsPage(QWidget, FormTools):
 
     def _update_actions_enabled(self) -> None:
         form_open = self._form_open()
-        enabled = self._unlocked and not self._running and not form_open
+        enabled = self.auth._unlocked and not self._running and not form_open
         has_source = bool(self.service.sources)
         selected_source = self._selected_source_id() is not None
         selected_mapping = self._selected_mapping_id() is not None
@@ -2932,7 +2780,7 @@ class SettingsPage(QWidget, FormTools):
         manual_source = self._profile_source.currentData()
         manual_source_ready = (
             not self._profile_form.isHidden()
-            and self._unlocked
+            and self.auth._unlocked
             and not self._running
             and isinstance(manual_source, str)
             and manual_source in self.service.sources
@@ -2952,7 +2800,7 @@ class SettingsPage(QWidget, FormTools):
             "чтобы сменить привязку."
         )
         self._profile_copy.setEnabled(enabled and has_profile)
-        self._issue_recovery.setEnabled(enabled)
+        self.auth._issue_recovery.setEnabled(enabled)
         self._export_button.setEnabled(enabled and has_source)
         self._import_button.setEnabled(enabled and not self.dirty)
         self._map_button.setEnabled(enabled and not self.dirty)
@@ -2965,10 +2813,10 @@ class SettingsPage(QWidget, FormTools):
         self._source_delete.setVisible(self._source_form.isHidden())
         self._source_delete.setEnabled(enabled and selected_source)
         self._source_list.setEnabled(
-            self._unlocked and not self._running and self._source_form.isHidden()
+            self.auth._unlocked and not self._running and self._source_form.isHidden()
         )
         self._mapping_list.setEnabled(
-            self._unlocked and not self._running and self._source_form.isHidden()
+            self.auth._unlocked and not self._running and self._source_form.isHidden()
         )
         self._mapping_add.setEnabled(
             enabled and selected_source and self._source_form.isHidden()
@@ -3002,17 +2850,19 @@ class SettingsPage(QWidget, FormTools):
             else "Сначала выберите включённые весы и проверьте связь."
         )
         self._source_check.setEnabled(
-            self._unlocked
+            self.auth._unlocked
             and not self._running
             and (selected_source or not self._source_form.isHidden())
         )
         self.maintenance._updates_save.setEnabled(
-            self._unlocked and not self._running and "updates" in self._edited_forms
+            self.auth._unlocked
+            and not self._running
+            and "updates" in self._edited_forms
         )
         self.maintenance._auto_install.setEnabled(
             self.maintenance._auto_install_available
             and self.maintenance._background_updates.isChecked()
-            and self._unlocked
+            and self.auth._unlocked
             and not self._running
         )
         self._sync_wizard_controls()
@@ -3240,7 +3090,7 @@ class SettingsPage(QWidget, FormTools):
         self._wizard.navigation.setVisible(in_wizard)
         self._wizard.navigation.setEnabled(not self._running)
         self._wizard.open_source.setEnabled(
-            self._unlocked
+            self.auth._unlocked
             and not self._running
             and not self._wizard.isHidden()
             and isinstance(self._wizard_source, str)
@@ -4336,144 +4186,6 @@ class SettingsPage(QWidget, FormTools):
             self._saved("Настройки импортированы. Начните с проверки подключения к 1С.")
             self.open_section("source")
 
-    def _secret_dialog(
-        self,
-        title: str,
-        message: str,
-        fields: list[tuple[str, bool]],
-        action: str,
-        apply: Callable[[list[str]], None],
-    ) -> bool:
-        dialog = QDialog(self)
-        dialog.setWindowTitle(title)
-        dialog.resize(495, 285)
-        layout = QVBoxLayout(dialog)
-        hint = QLabel(message)
-        hint.setTextFormat(Qt.TextFormat.PlainText)
-        hint.setWordWrap(True)
-        layout.addWidget(hint)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        content = QWidget()
-        form = self._form(content)
-        edits = []
-        for caption, hidden in fields:
-            field = QLabel(caption)
-            field.setTextFormat(Qt.TextFormat.PlainText)
-            field.setWordWrap(True)
-            edit = QLineEdit()
-            if hidden:
-                edit.setEchoMode(QLineEdit.EchoMode.Password)
-            form.addRow(field, edit)
-            edits.append(edit)
-        scroll.setWidget(content)
-        layout.addWidget(scroll, 1)
-        error = self._error_label()
-        layout.addWidget(error)
-
-        def submit() -> None:
-            try:
-                apply([edit.text() for edit in edits])
-            except (OSError, ValueError) as failure:
-                self._set_error(error, describe_error(failure))
-                return
-            except Timeout:
-                self._set_error(error, "Настройки сейчас заняты. Повторите попытку.")
-                return
-            dialog.accept()
-
-        layout.addWidget(self._form_buttons(action, submit, dialog.reject))
-        edits[0].setFocus()
-        accepted = dialog.exec() == QDialog.DialogCode.Accepted
-        for edit in edits:
-            edit.clear()
-        dialog.deleteLater()
-        return accepted
-
-    def _create_recovery_code(self) -> None:
-        if not self._issue_recovery.isEnabled():
-            return
-        code = ""
-
-        def issue(values: list[str]) -> None:
-            nonlocal code
-            (password,) = values
-            code = self.storage.issue_admin_recovery_code(password)
-
-        if not self._secret_dialog(
-            "Создать код восстановления",
-            "Подтвердите текущий пароль настроек. Новый код заменит прежний.",
-            [("Текущий пароль", True)],
-            "Создать код",
-            issue,
-        ):
-            return
-        dialog = QDialog(self)
-        dialog.setWindowTitle("Код восстановления")
-        layout = QVBoxLayout(dialog)
-        hint = QLabel(
-            "Сохраните одноразовый код в защищённом месте. Повторно он не показывается."
-        )
-        hint.setWordWrap(True)
-        layout.addWidget(hint)
-        output = QLineEdit(code)
-        output.setReadOnly(True)
-        layout.addWidget(output)
-        copy_code = icon_button("Скопировать", "copy")
-        copy_code.clicked.connect(
-            lambda: QApplication.clipboard().setText(output.text())
-        )
-        close = icon_button("Закрыть", "back")
-        close.clicked.connect(dialog.accept)
-        buttons = QHBoxLayout()
-        buttons.addWidget(copy_code)
-        buttons.addStretch(1)
-        buttons.addWidget(close)
-        layout.addLayout(buttons)
-        dialog.exec()
-        output.clear()
-        dialog.deleteLater()
-
-    def _recover_access(self) -> None:
-        if self._unlocked or not self.storage.admin_path.exists():
-            return
-
-        def recover(values: list[str]) -> None:
-            code, password, confirm = values
-            if password != confirm:
-                raise ValueError("Пароли не совпадают.")
-            self.storage.recover_admin_password(code.strip(), password)
-
-        if self._secret_dialog(
-            "Восстановление доступа",
-            "Введите ранее сохранённый код и задайте новый пароль настроек. "
-            "После этого код станет недействительным.",
-            [
-                ("Код восстановления", True),
-                ("Новый пароль", True),
-                ("Повторите пароль", True),
-            ],
-            "Восстановить доступ",
-            recover,
-        ):
-            self._lock()
-            self._auth_hint.setText("Пароль изменён. Войдите с новым паролем.")
-
-    def _change_password(self) -> None:
-        password = self._password_new.text()
-        confirmation = self._password_confirm.text()
-        try:
-            if password != confirmation:
-                raise ValueError("Пароли не совпадают.")
-            self.storage.set_admin_password(password)
-        except (OSError, ValueError) as error:
-            self._set_error(self._password_error, describe_error(error))
-            return
-        self._password_new.clear()
-        self._password_confirm.clear()
-        self._set_error(self._password_error, "")
-        self._status.setText("Пароль настроек изменён.")
-
     def _set_error(self, label: QLabel, text: str) -> None:
         label.setText(text)
         label.setVisible(bool(text))
@@ -4515,6 +4227,24 @@ class SettingsPage(QWidget, FormTools):
 
     def set_can_auto_install(self, available: bool) -> None:
         self.maintenance.set_can_auto_install(available)
+
+    def _access_changed(self, unlocked: bool) -> None:
+        if not unlocked:
+            self._set_error(self._operation_error, "")
+            self.scale_groups._scale_groups_dialog.hide()
+            self._status.setText("Есть несохранённые изменения." if self.dirty else "")
+        self._editor.setVisible(unlocked)
+        self._auth_panel.setVisible(not unlocked)
+
+    def _secret_dialog(
+        self,
+        title: str,
+        message: str,
+        fields: list[tuple[str, bool]],
+        action: str,
+        apply: Callable[[list[str]], None],
+    ) -> bool:
+        return self.auth._secret_dialog(title, message, fields, action, apply)
 
     @property
     def _sources(self):
@@ -4570,6 +4300,7 @@ class SettingsPage(QWidget, FormTools):
             for panel in (
                 self.__dict__.get("scale_groups"),
                 self.__dict__.get("maintenance"),
+                self.__dict__.get("auth"),
             ):
                 if panel is not None and hasattr(panel, name):
                     return getattr(panel, name)
