@@ -46,7 +46,8 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $projectVersion = (uv run --locked python -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])").Trim()
+          $projectVersion = uv run --locked python -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])"
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot read project version.' }
           if ($projectVersion -cnotmatch '^(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\z') {
             throw "The project must declare a stable X.Y.Z version (got '$projectVersion')."
           }
@@ -56,12 +57,10 @@ jobs:
           Write-Host "Building $projectVersion from $env:GITHUB_REF_NAME."
           "version=$projectVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding ascii -Append
 
-      - name: Run checks
-        run: |
-          uv run --locked ruff check
-          uv run --locked ruff format --check
-          uv run --locked ty check
-          uv run --locked pytest
+      - run: uv run --locked ruff check
+      - run: uv run --locked ruff format --check
+      - run: uv run --locked ty check
+      - run: uv run --locked pytest
 
       - name: Check map dialogs at Windows scale factors
         shell: pwsh
@@ -151,8 +150,9 @@ jobs:
           if ($setup.Length -lt 1MB) {
             throw "Installer is unexpectedly small ($($setup.Length) bytes)."
           }
-          $productVersion = $setup.VersionInfo.ProductVersion
-          if ($productVersion -notlike "$($env:APP_VERSION)*") {
+          # Inno Setup pads ProductVersion with spaces.
+          $productVersion = $setup.VersionInfo.ProductVersion.TrimEnd(' ')
+          if ($productVersion -cne $env:APP_VERSION) {
             throw "Installer product version '$productVersion' does not match '$env:APP_VERSION'."
           }
           Write-Host "Installer ready: $($setup.FullName) ($($setup.Length) bytes, version $productVersion)."
@@ -285,6 +285,14 @@ jobs:
           name: windows-release
           path: dist/release
 
+      - name: Verify candidate files before signing
+        working-directory: dist/release
+        run: |
+          for file in ShtrihPrintSync.exe ShtrihPrintSync-Setup.exe SHA256SUMS.txt; do
+            test -s "$file" || exit 1
+          done
+          sha256sum ShtrihPrintSync.exe ShtrihPrintSync-Setup.exe | diff -u SHA256SUMS.txt -
+
       # The signing secret is exposed only to this step. Dependencies were
       # installed by the previous step, so --no-sync keeps this process from
       # resolving or installing packages while the secret is present.
@@ -324,13 +332,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          ls -l release-assets
-          gh release create "$TAG" \
-            release-assets/ShtrihPrintSync.exe \
-            release-assets/ShtrihPrintSync-Setup.exe \
-            release-assets/SHA256SUMS.txt \
-            release-assets/update-manifest.json \
-            release-assets/update-manifest.sig \
+          files=(release-assets/{ShtrihPrintSync.exe,ShtrihPrintSync-Setup.exe,SHA256SUMS.txt,update-manifest.json,update-manifest.sig})
+          for file in "${files[@]}"; do
+            test -s "$file" || exit 1
+          done
+          gh release create "$TAG" "${files[@]}" \
             --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
             --generate-notes \
