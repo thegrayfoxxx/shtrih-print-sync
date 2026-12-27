@@ -31,13 +31,13 @@ import json
 import math
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from urllib.parse import urlsplit
 
 from .config import (  # noqa: F401 - DEFAULT_SOURCE_ID реэкспортируется
     DEFAULT_SOURCE_ID,
     normalize_mappings,
     normalize_sources,
     parse_settings,
+    publication_address,
     write_json,
 )
 
@@ -231,20 +231,8 @@ def _safe_url(value: object) -> str:
         raise ValueError(
             "Укажите HTTPS-адрес публикации 1С без логина, пароля и параметров."
         )
-    url = value.strip()
-    if any(character in url for character in "\r\n\t"):
-        raise ValueError("Адрес публикации 1С содержит недопустимые символы.")
-    parsed = urlsplit(url)
-    if (
-        parsed.username is not None
-        or parsed.password is not None
-        or parsed.query
-        or parsed.fragment
-    ):
-        raise ValueError(
-            "Укажите HTTPS-адрес публикации 1С без логина, пароля и параметров."
-        )
-    return url
+    publication_address(value)
+    return value.strip()
 
 
 def _sanitized_source(value: object, key: str) -> dict[str, object]:
@@ -561,7 +549,11 @@ def export_settings(data: Mapping[str, object], path: Path) -> None:
     # не должны молча принимать смешанные поля или чинить висячие ссылки.
     settings = _sanitized_settings(data)
     # Секреты не читаются: parse_settings проверяет только ссылки на них.
-    parse_settings(data)
+    parsed = parse_settings(data)
+    for key, message in parsed.disabled_scale_errors.items():
+        raise ValueError(
+            f"Исправьте отключённые весы «{key}» перед экспортом. {message}"
+        )
     # Экспорт не содержит ссылок на секреты, поэтому отдельно проверяем его
     # с синтетическими ссылками.
     parse_settings(_with_placeholder_refs(settings))

@@ -78,6 +78,8 @@ def _warning(name: str, message: str) -> None:
 
 def run(args: argparse.Namespace) -> int:
     settings = load_settings(args.config)
+    for key, reason in getattr(settings, "disabled_scale_errors", {}).items():
+        _warning(key, f"Весы отключены. Исправьте перед включением: {reason}")
     strict = getattr(args, "strict", False)
     if args.command == "metadata":
         source_id, source = select_source(settings, args.source_id)

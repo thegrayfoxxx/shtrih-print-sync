@@ -729,6 +729,10 @@ def test_read_drops_unknown_fields_before_validation(tmp_path: Path) -> None:
         "https://example.com/base?token=secret",
         "https://example.com/base#access_token=secret",
         "https://example.com/base\r\nX-Injected: secret",
+        "https://999.1.1.1/base",
+        "https://[::1/base",
+        "http://example.org:8080/base",
+        "https://example.org:/base",
     ],
 )
 def test_export_rejects_unsafe_source_urls_without_writing(
@@ -763,6 +767,76 @@ def test_read_rejects_unsafe_source_url(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError):
         read_settings_export(path)
+
+
+@pytest.mark.parametrize("port", ["", "0", "65536", "99999", "abc", "-1", "1.5"])
+def test_invalid_publication_port_is_rejected_before_transfer(tmp_path, port):
+    data = settings_data()
+    data["sources"]["shop"]["url"] = f"https://example.org:{port}/base"
+    path = tmp_path / "settings.json"
+    original = json.dumps({"version": 5, **data})
+    path.write_text(original, encoding="utf-8")
+    for action in (
+        lambda: parse_settings(data),
+        lambda: export_settings(data, path),
+        lambda: read_settings_export(path),
+    ):
+        with pytest.raises(ValueError, match="порт"):
+            action()
+    assert path.read_text(encoding="utf-8") == original
+
+
+@pytest.mark.parametrize(
+    "server",
+    ["http://[::1]:1", "https://[2001:db8::1]:65535", "https://example.org:443"],
+)
+def test_publication_port_roundtrip(tmp_path, server):
+    data = settings_data()
+    data["sources"]["shop"]["url"] = f"{server}/base/odata/standard.odata"
+    path = tmp_path / "settings.json"
+    export_settings(data, path)
+    source = parse_settings(read_settings_export(path)).sources["shop"]
+    assert (source.server, source.publication) == (server, "base")
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"host": "bad"},
+        {"profile": "missing"},
+        {"port": 0},
+        {"port": 65536},
+        {"local_port": -1},
+        {"transport": "other"},
+        {"timeout": 0},
+        {"name": ""},
+    ],
+)
+def test_old_disabled_scale_can_be_read_but_must_be_repaired(tmp_path, changes):
+    data = settings_data()
+    data["scales"]["archive"].update(changes)
+    path = tmp_path / "old.json"
+    path.write_text(json.dumps({"version": 5, **data}), encoding="utf-8")
+    settings = parse_settings(read_settings_export(path))
+    assert set(settings.disabled_scale_errors) == {"archive"}
+    assert set(settings.scales) == {"counter"}
+    assert "archive" in settings.scale_groups["floor"].members
+    with pytest.raises(ValueError, match="archive"):
+        export_settings(data, tmp_path / "new.json")
+    assert not (tmp_path / "new.json").exists()
+    data["scales"]["archive"]["enabled"] = True
+    with pytest.raises(ValueError):
+        parse_settings(data)
+
+
+def test_duplicate_endpoint_only_conflicts_when_both_enabled():
+    data = settings_data()
+    archive = data["scales"]["archive"]
+    archive.update(host="127.0.0.1", port=1111)
+    assert not parse_settings(data).disabled_scale_errors
+    archive["enabled"] = True
+    with pytest.raises(ValueError, match="уже назначен"):
+        parse_settings(data)
 
 
 def test_export_keeps_valid_one_c_source_url(tmp_path: Path) -> None:

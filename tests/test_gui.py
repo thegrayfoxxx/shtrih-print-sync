@@ -1931,6 +1931,71 @@ def test_admin_transfer_applies_only_after_credentials_and_confirmation(
         window.discard_and_close()
 
 
+def test_admin_repairs_disabled_scale_from_old_export(tmp_path, monkeypatch, qt):
+    secrets = {}
+    monkeypatch.setattr(
+        "shtrih_print_sync.local.WinVaultKeyring", lambda: _vault(secrets)
+    )
+    storage = LocalSettings(tmp_path / "cashier")
+    storage.set_admin_password("test-password")
+    original = _diagnostics_settings_data()
+    write_json(storage.path, original)
+    data = json.loads(json.dumps(_canonical_two_source_config()))
+    data["scales"]["front"].update(enabled=False, host="bad", profile="missing")
+    data["scale_groups"] = {"all": {"name": "Все", "members": ["front"]}}
+    path = tmp_path / "old.json"
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_: (str(path), ""))
+    window = OperatorWindow(storage, None)
+    window.show()
+    try:
+        window.nav_buttons[2].click()
+        page = window.settings
+        page._auth_password.setText("test-password")
+        page._auth_button.click()
+        page.open_section("transfer")
+        reviews = []
+
+        def confirm(title, message, fields, action, apply):
+            reviews.append(message)
+            apply(["user", "password", "user", "password", "1234"])
+            return True
+
+        monkeypatch.setattr(page, "_secret_dialog", confirm)
+        shop = data["sources"]["shop"]
+        shop["url"] = "https://shop.example.com:abc/base"
+        write_json(path, {"version": 5, **data})
+        page._import_button.click()
+        assert not reviews and not secrets and storage.read() == original
+        assert "порт" in page._operation_error.text()
+        shop["url"] = "https://shop.example.com/base"
+        write_json(path, {"version": 5, **data})
+        page._import_button.click()
+        assert "Исправьте перед включением" in reviews[0]
+        assert "требуется исправление" in page._scale_list.item(0).text()
+        before = storage.read()
+        old_secrets = secrets.copy()
+        assert "front" in parse_settings(before).disabled_scale_errors
+        page.open_section("scales")
+        page._open_scale_form("front")
+        page._scale_enabled.setCurrentText("Да")
+        page._save_scale()
+        assert "ассортимент" in page._scale_error.text()
+        page._scale_profile.setCurrentIndex(page._scale_profile.findData("retail"))
+        page._scale_password.setText("123")
+        for enabled in ("Нет", "Да"):
+            page._scale_enabled.setCurrentText(enabled)
+            page._save_scale()
+            assert "IPv4" in page._scale_error.text()
+            assert storage.read() == before and secrets == old_secrets
+        page._scale_edits["host"].setText("127.0.0.1")
+        page._save_scale()
+        settings = parse_settings(storage.read())
+        assert set(settings.scales) == {"front"} and not settings.disabled_scale_errors
+        assert settings.scale_groups["all"].members == ("front",)
+    finally:
+        window.discard_and_close()
+
+
 def test_admin_multi_source_import_requires_all_credentials_and_cancel_keeps_config(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qt: QApplication
 ) -> None:

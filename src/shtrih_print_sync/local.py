@@ -103,12 +103,37 @@ class LocalSettings:
             self.path.with_name("settings.lock"), timeout=SETTINGS_LOCK_TIMEOUT
         )
 
-    def save(self, data: Mapping[str, object], pending: Mapping[str, str]) -> None:
-        parse_settings(data)
+    def save(
+        self,
+        data: Mapping[str, object],
+        pending: Mapping[str, str],
+        *,
+        reviewed_disabled: frozenset[str] = frozenset(),
+    ) -> None:
+        settings = parse_settings(data)
         required = credential_refs(data)
         try:
             with self._settings_lock():
-                previous = credential_refs(self.read())
+                current = self.read()
+                if settings.disabled_scale_errors:
+                    old_scales = section(current.get("scales", {}), "scales")
+                    new_scales = section(data.get("scales", {}), "scales")
+                    old_profiles = section(current.get("profiles", {}), "profiles")
+                    for key, reason in settings.disabled_scale_errors.items():
+                        if key in reviewed_disabled:
+                            continue
+                        entry = section(new_scales[key], key)
+                        profile = entry.get("profile")
+                        removed = (
+                            isinstance(profile, str)
+                            and profile in old_profiles
+                            and profile not in settings.profiles
+                        )
+                        if entry != old_scales.get(key) or removed:
+                            raise ValueError(
+                                f"Исправьте отключённые весы «{key}». {reason}"
+                            )
+                previous = credential_refs(current)
                 if previous.intersection(pending):
                     raise ValueError(
                         "Для новых учётных данных требуется новый идентификатор."

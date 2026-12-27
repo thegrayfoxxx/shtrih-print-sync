@@ -48,9 +48,11 @@ from .config import (
     Settings,
     bind_profile,
     load_profile,
+    load_scale,
     load_source,
     normalize_mappings,
     parse_settings,
+    publication_address,
     resolve_profile,
     section,
 )
@@ -1789,7 +1791,10 @@ class SettingsPage(QWidget):
         if isinstance(entry, dict):
             url = entry.get("url")
             if isinstance(url, str) and url.strip():
-                path = urlsplit(url.strip()).path.strip("/")
+                try:
+                    path = urlsplit(url.strip()).path.strip("/")
+                except ValueError:
+                    return key
                 publication = path.removesuffix("/odata/standard.odata")
                 name = unquote(publication.rsplit("/", 1)[-1]).strip()
                 if name:
@@ -2381,6 +2386,7 @@ class SettingsPage(QWidget):
         self._update_setup_route()
 
     def _source_candidate(self, target: str | None) -> dict[str, Any]:
+        publication_address(self._source_url.text())
         previous = self._sources.get(target, {}) if target is not None else {}
         if not isinstance(previous, dict):
             previous = {}
@@ -3151,14 +3157,11 @@ class SettingsPage(QWidget):
                 raise ValueError(
                     "Таймаут ответа весов должен быть от 0.001 до 65.535 секунд."
                 )
-            if raw["enabled"] == "Да":
-                try:
-                    bounded_integer(
-                        raw["local_port"], "Локальный порт", 65535, minimum=0
-                    )
-                except ValueError:
-                    self._scale_advanced_button.setChecked(True)
-                    raise
+            try:
+                bounded_integer(raw["local_port"], "Локальный порт", 65535, minimum=0)
+            except ValueError:
+                self._scale_advanced_button.setChecked(True)
+                raise
             entry: dict[str, Any] = {
                 **old,
                 **raw,
@@ -3176,6 +3179,7 @@ class SettingsPage(QWidget):
                 "upload_shelf_life": self._scale_upload_shelf_life.isChecked(),
                 "password_env": self._secret_ref(password, old.get("password_env")),
             }
+            load_scale(name, entry, self._profiles)
             self._persist(scales={**self._scales, name: entry})
         except (OSError, ValueError) as error:
             self._pending = before
@@ -3830,6 +3834,11 @@ class SettingsPage(QWidget):
             scale = entry if isinstance(entry, dict) else {}
             name = scale.get("name", key)
             state = "" if scale.get("enabled", True) else " (отключены)"
+            if scale.get("enabled") is False:
+                try:
+                    load_scale(key, scale, self._profiles)
+                except ValueError as error:
+                    state = f" (отключены, требуется исправление: {error})"
             transport = str(scale.get("transport", ScaleTransport.UDP))
             mode = SCALE_TRANSPORT_NAMES.get(transport, "способ связи не выбран")
             batch = " · пакетный режим" if scale.get("batch_upload") is True else ""
@@ -4621,7 +4630,12 @@ class SettingsPage(QWidget):
         self._update_actions_enabled()
         self.busy_changed.emit(running)
 
-    def _persist(self, **changes: dict[str, Any]) -> None:
+    def _persist(
+        self,
+        *,
+        reviewed_disabled: frozenset[str] = frozenset(),
+        **changes: dict[str, Any],
+    ) -> None:
         data: dict[str, Any] = {
             "sources": self._sources,
             "mappings": self._mappings,
@@ -4631,7 +4645,9 @@ class SettingsPage(QWidget):
         }
         data.update(changes)
         storage_data = deepcopy(data)
-        self.storage.save(storage_data, self._pending)
+        self.storage.save(
+            storage_data, self._pending, reviewed_disabled=reviewed_disabled
+        )
         old_sources = self._sources
         old_mappings = self._mappings
         old_profiles = self._profiles
@@ -4785,6 +4801,7 @@ class SettingsPage(QWidget):
         path = Path(filename)
         try:
             data = read_settings_export(path)
+            disabled_errors = parse_settings(data).disabled_scale_errors
             canonical = normalize_mappings(data)
             sources = {
                 key: dict(section(value, f"sources.{key}"))
@@ -4888,6 +4905,10 @@ class SettingsPage(QWidget):
                     )
             lines.append("Весы:")
             for key, entry in scales.items():
+                if key in disabled_errors:
+                    lines.append(
+                        f"  Внимание: весы «{key}» отключены. Исправьте перед включением: {disabled_errors[key]}"
+                    )
                 title = scale_title(key, entry)
                 address = scale_address(entry)
                 old = self._scales.get(key)
@@ -4964,6 +4985,7 @@ class SettingsPage(QWidget):
                         )
                     scale["password_env"] = self._secret_ref(value, None)
                 self._persist(
+                    reviewed_disabled=frozenset(disabled_errors),
                     sources=sources,
                     mappings=mappings,
                     profiles=profiles,

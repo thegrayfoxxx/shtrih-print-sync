@@ -98,6 +98,23 @@ class Vault:
         del self.values[service]
 
 
+def test_invalid_disabled_scale_only_allowed_unchanged(tmp_path, monkeypatch):
+    vault = Vault()
+    monkeypatch.setattr("shtrih_print_sync.local.WinVaultKeyring", lambda: vault)
+    storage = LocalSettings(tmp_path)
+    data = {"sources": {}, "profiles": {}, "scales": {"old": {"enabled": False}}}
+    with pytest.raises(ValueError, match="old"):
+        storage.save(data, {})
+    assert not storage.path.exists() and not vault.values
+    write_json(storage.path, data)
+    storage.save(data, {})
+    original = storage.path.read_bytes()
+    changed = {"enabled": False, "password_env": "new"}
+    with pytest.raises(ValueError, match="old"):
+        storage.save({**data, "scales": {"old": changed}}, {"new": "1234"})
+    assert storage.path.read_bytes() == original and not vault.values
+
+
 def test_credential_rotation_keeps_previous_config_on_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

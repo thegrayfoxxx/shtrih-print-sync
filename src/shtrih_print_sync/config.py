@@ -162,6 +162,7 @@ class Settings:
     profiles: dict[str, Profile]
     scales: dict[str, Scale]
     scale_groups: dict[str, ScaleGroup] = field(default_factory=dict)
+    disabled_scale_errors: dict[str, str] = field(default_factory=dict)
 
     @property
     def source(self) -> Source:
@@ -293,14 +294,32 @@ def load_timezone(table: Mapping[str, object]) -> str | None:
     return name
 
 
-def load_source(table: Mapping[str, object]) -> Source:
-    url = urlsplit(required(table, "url"))
+def publication_address(value: str) -> tuple[str, str]:
+    if any(ord(char) < 32 or ord(char) == 127 for char in value):
+        raise ValueError("Адрес публикации 1С содержит недопустимые символы.")
+    try:
+        url = urlsplit(value.strip())
+        port = url.port
+    except ValueError:
+        raise ValueError("Проверьте адрес и порт публикации 1С (1–65535).") from None
+    if port == 0 or url.netloc.endswith(":"):
+        raise ValueError("Укажите порт публикации 1С от 1 до 65535.")
+    if (
+        url.hostname
+        and "." in url.hostname
+        and all(char in "0123456789." for char in url.hostname)
+    ):
+        try:
+            IPv4Address(url.hostname)
+        except ValueError:
+            raise ValueError("Проверьте IPv4-адрес публикации 1С.") from None
     publication = url.path.strip("/").removesuffix("/odata/standard.odata")
     if (
         not url.hostname
+        or any(char.isspace() or char == "\\" for char in url.netloc)
         or url.username is not None
-        or url.query
-        or url.fragment
+        or "?" in value
+        or "#" in value
         or not publication
         or publication == "odata/standard.odata"
         or (
@@ -314,9 +333,12 @@ def load_source(table: Mapping[str, object]) -> Source:
         raise ValueError(
             "Укажите HTTPS-адрес публикации 1С без логина, пароля и параметров."
         )
+    return f"{url.scheme}://{url.netloc}", publication
+
+
+def load_source(table: Mapping[str, object]) -> Source:
     return Source(
-        f"{url.scheme}://{url.netloc}",
-        publication,
+        *publication_address(required(table, "url")),
         identifier(table, "username_env"),
         identifier(table, "password_env"),
         load_timezone(table),
@@ -950,6 +972,7 @@ def parse_settings(data: Mapping[str, object]) -> Settings:
                 f"Профиль «{key}»: источник 1С «{profile.source_id}» не найден."
             )
     scales: dict[str, Scale] = {}
+    disabled_errors: dict[str, str] = {}
     endpoints: set[tuple[str, int]] = set()
     raw_scales = section(normalized.get("scales", {}), "scales")
     for key, value in raw_scales.items():
@@ -957,105 +980,116 @@ def parse_settings(data: Mapping[str, object]) -> Settings:
         enabled = scale.get("enabled", True)
         if not isinstance(enabled, bool):
             raise ValueError(f"Весы «{key}»: enabled должно быть true или false.")
-        batch_upload = scale.get("batch_upload", False)
-        if not isinstance(batch_upload, bool):
-            raise ValueError(f"Весы «{key}»: batch_upload должно быть true или false.")
-        fast_load = scale.get("fast_load", False)
-        if not isinstance(fast_load, bool):
-            raise ValueError(f"Весы «{key}»: fast_load должно быть true или false.")
-        upload_descriptions = scale.get("upload_descriptions", False)
-        if not isinstance(upload_descriptions, bool):
-            raise ValueError(
-                f"Весы «{key}»: upload_descriptions должно быть true или false."
-            )
-        upload_shelf_life = scale.get("upload_shelf_life", True)
-        if not isinstance(upload_shelf_life, bool):
-            raise ValueError(
-                f"Весы «{key}»: upload_shelf_life должно быть true или false."
-            )
-        lookup_new_plu_only = scale.get("lookup_new_plu_only", False)
-        if not isinstance(lookup_new_plu_only, bool):
-            raise ValueError(
-                f"Весы «{key}»: lookup_new_plu_only должно быть true или false."
-            )
-        verify_item_code = scale.get("verify_item_code", True)
-        if not isinstance(verify_item_code, bool):
-            raise ValueError(
-                f"Весы «{key}»: verify_item_code должно быть true или false."
-            )
-        verify_plu = scale.get("verify_plu", True)
-        verify_messages = scale.get("verify_messages", True)
-        if not isinstance(verify_plu, bool) or not isinstance(verify_messages, bool):
-            raise ValueError(
-                f"Весы «{key}»: verify_plu и verify_messages должны быть true или false."
-            )
-        udp_read_retries = scale.get("udp_read_retries", DEFAULT_UDP_READ_RETRIES)
-        if (
-            isinstance(udp_read_retries, bool)
-            or not isinstance(udp_read_retries, int)
-            or not 0 <= udp_read_retries <= MAX_UDP_READ_RETRIES
-        ):
-            raise ValueError(
-                f"Весы «{key}»: udp_read_retries должно быть целым числом "
-                f"от 0 до {MAX_UDP_READ_RETRIES}."
-            )
+        try:
+            device = load_scale(key, scale, profiles)
+        except ValueError as error:
+            if enabled:
+                raise
+            disabled_errors[key] = str(error)
+            continue
         if not enabled:
             continue
-        profile = required(scale, "profile")
-        if profile not in profiles:
-            raise ValueError(f"Весы «{key}»: профиль «{profile}» не найден.")
-        address = IPv4Address(required(scale, "host"))
-        if (
-            address.is_unspecified
-            or address.is_multicast
-            or address == IPv4Address("255.255.255.255")
-        ):
-            raise ValueError(f"Весы «{key}»: укажите индивидуальный IPv4-адрес.")
-        endpoint = (
-            str(address),
-            bounded_integer(scale.get("port", 1111), "port", 65535),
-        )
+        endpoint = (device.host, device.port)
         if endpoint in endpoints:
             raise ValueError(
                 f"Весы «{key}»: этот адрес уже назначен другому устройству."
             )
         endpoints.add(endpoint)
-        try:
-            transport = ScaleTransport(scale.get("transport", ScaleTransport.UDP))
-        except ValueError:
-            raise ValueError(
-                f"Весы «{key}»: способ связи должен быть udp или driver."
-            ) from None
-        timeout_text = str(scale.get("timeout", 1.0))
-        try:
-            timeout = float(timeout_text)
-        except (TypeError, ValueError):
-            raise ValueError(
-                f"Весы «{key}»: таймаут должен быть числом секунд."
-            ) from None
-        if not 0.001 <= timeout <= 65.535:
-            raise ValueError(
-                f"Весы «{key}»: таймаут должен быть от 0.001 до 65.535 секунд."
-            )
-        scales[key] = Scale(
-            required(scale, "name"),
-            *endpoint,
-            bounded_integer(scale.get("local_port", 0), "local_port", 65535, minimum=0),
-            identifier(scale, "password_env"),
-            profile,
-            transport,
-            timeout,
-            batch_upload=batch_upload,
-            fast_load=fast_load,
-            lookup_new_plu_only=lookup_new_plu_only,
-            udp_read_retries=udp_read_retries,
-            upload_descriptions=upload_descriptions,
-            upload_shelf_life=upload_shelf_life,
-            verify_item_code=verify_item_code,
-            verify_plu=verify_plu,
-            verify_messages=verify_messages,
-        )
+        scales[key] = device
     scale_groups = load_scale_groups(
         section(normalized.get("scale_groups", {}), "scale_groups"), set(raw_scales)
     )
-    return Settings(sources, profiles, scales, scale_groups)
+    return Settings(sources, profiles, scales, scale_groups, disabled_errors)
+
+
+def load_scale(
+    key: str, scale: Mapping[str, object], profiles: Mapping[str, object]
+) -> Scale:
+    batch_upload = scale.get("batch_upload", False)
+    if not isinstance(batch_upload, bool):
+        raise ValueError(f"Весы «{key}»: batch_upload должно быть true или false.")
+    fast_load = scale.get("fast_load", False)
+    if not isinstance(fast_load, bool):
+        raise ValueError(f"Весы «{key}»: fast_load должно быть true или false.")
+    upload_descriptions = scale.get("upload_descriptions", False)
+    if not isinstance(upload_descriptions, bool):
+        raise ValueError(
+            f"Весы «{key}»: upload_descriptions должно быть true или false."
+        )
+    upload_shelf_life = scale.get("upload_shelf_life", True)
+    if not isinstance(upload_shelf_life, bool):
+        raise ValueError(f"Весы «{key}»: upload_shelf_life должно быть true или false.")
+    lookup_new_plu_only = scale.get("lookup_new_plu_only", False)
+    if not isinstance(lookup_new_plu_only, bool):
+        raise ValueError(
+            f"Весы «{key}»: lookup_new_plu_only должно быть true или false."
+        )
+    verify_item_code = scale.get("verify_item_code", True)
+    if not isinstance(verify_item_code, bool):
+        raise ValueError(f"Весы «{key}»: verify_item_code должно быть true или false.")
+    verify_plu = scale.get("verify_plu", True)
+    verify_messages = scale.get("verify_messages", True)
+    if not isinstance(verify_plu, bool) or not isinstance(verify_messages, bool):
+        raise ValueError(
+            f"Весы «{key}»: verify_plu и verify_messages должны быть true или false."
+        )
+    udp_read_retries = scale.get("udp_read_retries", DEFAULT_UDP_READ_RETRIES)
+    if (
+        isinstance(udp_read_retries, bool)
+        or not isinstance(udp_read_retries, int)
+        or not 0 <= udp_read_retries <= MAX_UDP_READ_RETRIES
+    ):
+        raise ValueError(
+            f"Весы «{key}»: udp_read_retries должно быть целым числом "
+            f"от 0 до {MAX_UDP_READ_RETRIES}."
+        )
+    profile = required(scale, "profile")
+    if profile not in profiles:
+        raise ValueError(f"Весы «{key}»: профиль «{profile}» не найден.")
+    try:
+        address = IPv4Address(required(scale, "host"))
+    except ValueError:
+        raise ValueError(f"Весы «{key}»: укажите корректный IPv4-адрес.") from None
+    if (
+        address.is_unspecified
+        or address.is_multicast
+        or address == IPv4Address("255.255.255.255")
+    ):
+        raise ValueError(f"Весы «{key}»: укажите индивидуальный IPv4-адрес.")
+    endpoint = (
+        str(address),
+        bounded_integer(scale.get("port", 1111), "port", 65535),
+    )
+    try:
+        transport = ScaleTransport(scale.get("transport", ScaleTransport.UDP))
+    except ValueError:
+        raise ValueError(
+            f"Весы «{key}»: способ связи должен быть udp или driver."
+        ) from None
+    timeout_text = str(scale.get("timeout", 1.0))
+    try:
+        timeout = float(timeout_text)
+    except (TypeError, ValueError):
+        raise ValueError(f"Весы «{key}»: таймаут должен быть числом секунд.") from None
+    if not 0.001 <= timeout <= 65.535:
+        raise ValueError(
+            f"Весы «{key}»: таймаут должен быть от 0.001 до 65.535 секунд."
+        )
+    return Scale(
+        required(scale, "name"),
+        *endpoint,
+        bounded_integer(scale.get("local_port", 0), "local_port", 65535, minimum=0),
+        identifier(scale, "password_env"),
+        profile,
+        transport,
+        timeout,
+        batch_upload=batch_upload,
+        fast_load=fast_load,
+        lookup_new_plu_only=lookup_new_plu_only,
+        udp_read_retries=udp_read_retries,
+        upload_descriptions=upload_descriptions,
+        upload_shelf_life=upload_shelf_life,
+        verify_item_code=verify_item_code,
+        verify_plu=verify_plu,
+        verify_messages=verify_messages,
+    )

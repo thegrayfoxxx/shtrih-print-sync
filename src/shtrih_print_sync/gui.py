@@ -400,6 +400,13 @@ class ExchangePage(QWidget):
                         last = self.last_success.get(journal_target(key, scale))
                         self._set_last_success(row, last)
                     self._show_ready_status()
+                    if self.settings.disabled_scale_errors:
+                        self.status.setText(
+                            self.status.text()
+                            + " Проверьте отключённые весы в настройках: "
+                            + ", ".join(self.settings.disabled_scale_errors)
+                            + "."
+                        )
             self.scale_group.clear()
             self.scale_group.addItem("Мои весы: вручную")
             if self.settings is not None:

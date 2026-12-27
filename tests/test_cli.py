@@ -106,6 +106,27 @@ def test_strict_plan_conflict_overrides_skips(monkeypatch):
     assert cli.main() == 1
 
 
+def test_cli_warns_about_disabled_scale_without_contacting_it(
+    tmp_path, monkeypatch, capsys
+):
+    path = tmp_path / "config.toml"
+    example = Path(__file__).resolve().parents[1] / "config.example.toml"
+    path.write_text(
+        example.read_text(encoding="utf-8") + "\n[scales.archive]\nenabled = false\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        sys, "argv", ["shtrih-print-sync", "--config", str(path), "check"]
+    )
+    checked = []
+    monkeypatch.setattr(
+        cli, "run_scales", lambda settings, keys, *args, **kwargs: checked.extend(keys)
+    )
+    assert cli.main() == 0
+    assert checked == ["counter"]
+    assert "archive: Весы отключены" in capsys.readouterr().err
+
+
 def test_strict_busy_exchange_returns_error(monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["shtrih-print-sync", "sync", "--strict"])
     monkeypatch.setattr(
