@@ -474,7 +474,7 @@ def test_write_summary_separates_assortments_and_excludes_failed_scales(
     )
     page = ExchangePage(storage, History(tmp_path / "test.sqlite3"))
     page.select_all()
-    page.active_keys = page.selected_keys()
+    page.session.active_keys = page.selected_keys()
     apples = Product(4, 1234, "Яблоки", 12990)
     bread = Product(5, 1235, "Хлеб", 15990)
     assert not page.finish_prepare(
@@ -581,7 +581,7 @@ def test_stale_retry_prepares_all_original_scales_instead_of_writing_old_prices(
         page.select_all()
         page.upload_button.click()
         wait_for(lambda: page.job is None)
-        page.snapshot_deadline = 0
+        page.session.snapshot_deadline = 0
         front = page.scales.item(page.rows["front"], 0)
         assert front is not None
         front.setCheckState(Qt.CheckState.Unchecked)
@@ -2502,9 +2502,12 @@ def test_partial_write_is_an_error_in_details_and_journal(tmp_path, qt):
             UploadResult(0, 0, partial=1, accepted_lines=1, total_lines=2)
         )
         message = f"Выгрузка не завершена.\n{summary}"
+        page.session.begin(["front"])
+        page.session.complete({"p": CatalogResult([], [])}, {"front": "p"}, {})
+        assert page.session.start_upload(["front"])
         page.show_outcome(Outcome("front", "front", OutcomeStatus.ERROR, message))
         assert page.details_text["front"] == message
-        assert page.retry_keys == ["front"]
+        assert page.session.retry_keys == ["front"]
         assert not history.last_successes()
         assert history.recent()[0][-1] == message
     finally:
@@ -2720,7 +2723,7 @@ def test_stop_after_current_weights_marks_remaining_unprocessed_and_resumes_fres
         assert "останов" in summary.lower()
         assert "не обработано" in summary.lower()
         assert "2" in summary
-        assert page.retry_keys == []
+        assert page.session.retry_keys == []
         assert not page.retry_button.isVisible()
 
         assert preparations == [["front", "back", "spare"]]
@@ -2731,7 +2734,7 @@ def test_stop_after_current_weights_marks_remaining_unprocessed_and_resumes_fres
         assert (
             page.status.text() == "Выгрузка: полностью — 3, частично — 0, ошибок — 0."
         )
-        assert page.retry_keys == []
+        assert page.session.retry_keys == []
         assert not page.retry_button.isVisible()
     finally:
         write_release.set()
@@ -3140,7 +3143,7 @@ def test_same_catalog_notices_in_preview_plan_exchange_and_journal(
             )
         )
         assert preview.skipped.count() == 4
-        page.active_keys = ["front"]
+        page.session.active_keys = ["front"]
         assert not page.finish_prepare(prepared, "")
         page.update_buttons()
         check(page.write_summary)
@@ -3184,7 +3187,7 @@ def test_warnings_do_not_require_confirmation(tmp_path, qt, mixed_catalog):
     write_json(storage.path, _diagnostics_settings_data())
     page = ExchangePage(storage, None)
     try:
-        page.active_keys = ["front"]
+        page.session.active_keys = ["front"]
         catalog = replace(
             mixed_catalog,
             skipped=[],
@@ -3237,7 +3240,7 @@ def test_prepare_records_trace_reference_not_report(
         assert "Подготовка проверена" in resolve_report(storage.path.parent, reference)
 
         page.settings = settings
-        page.active_keys = ["front"]
+        page.session.active_keys = ["front"]
         assert page.finish_prepare(result, reference)
 
         row = history.recent_detailed()[0]
@@ -3361,7 +3364,7 @@ def test_unexpected_background_errors_do_not_expose_payload(tmp_path, qt):
             + page._update_status.text()
         )
         exchange = window.exchange
-        exchange.active_keys = ["front"]
+        exchange.session.active_keys = ["front"]
         exchange.job_action = "prepare"
         exchange.job = failed_job(RuntimeError("PRIVATE"))
         exchange.collect_results()
@@ -3392,15 +3395,16 @@ def test_partial_history_failure_does_not_repeat_upload(tmp_path, qt, monkeypatc
 
     monkeypatch.setattr(history, "record", intermittent)
     try:
-        page.active_keys = ["front"]
+        page.session.active_keys = ["front"]
         page.action = "sync"
         page.finish_prepare(
             {"retail": CatalogResult([Product(1, 1, "Сыр", 1200)], [])}, ""
         )
+        assert page.session.start_upload(["front"])
         page.show_outcome(Outcome("front", "Весы", OutcomeStatus.SUCCESS, "Готово"))
         page.finish_upload()
         assert calls == ["prepare", "sync"] and len(history.recent()) == 1
-        assert not page.retry_keys and page.outcomes["front"].ok
+        assert not page.session.retry_keys and page.session.outcomes["front"].ok
         assert (
             "Журнал недоступен" in page.status.text()
             and "PRIVATE" not in page.status.text()
@@ -3574,12 +3578,12 @@ def test_install_protects_retry_after_failed_job(tmp_path, monkeypatch, qt, manu
         page.select_all()
         page.upload()
         wait_for(lambda: page.job is None)
-        assert set(page.retry_keys) == {"front", "back"}
+        assert set(page.session.retry_keys) == {"front", "back"}
         page.scale_group.setCurrentIndex(page.scale_group.findData("one"))
         now += 599
         page.retry()
         wait_for(lambda: page.job is None)
-        assert page.retry_keys == ["back"] and not page._retry_ready()
+        assert page.session.retry_keys == ["back"] and not page._retry_ready()
         window._update_preferences = replace(
             window._update_preferences, background=True, auto_install=True
         )
@@ -3599,7 +3603,7 @@ def test_install_protects_retry_after_failed_job(tmp_path, monkeypatch, qt, manu
             assert not window._manual_install and window._download_job is None
             window.defer_update()
             assert not window._install_timer.isActive()
-            assert page.retry_keys == ["back"]
+            assert page.session.retry_keys == ["back"]
             monkeypatch.setattr(
                 QMessageBox, "exec", lambda _: QMessageBox.StandardButton.Yes
             )
@@ -3838,13 +3842,13 @@ def test_update_download_shows_real_progress_and_waits_for_exchange(
         wait_for(lambda: window.update_message.text() == "Проверяем целостность…")
         assert window.update_progress.isHidden()
 
-        window.exchange.prepared_keys = ["front"]
+        window.exchange.session.prepared_keys = ["front"]
         finish.set()
         wait_for(lambda: window._download_job is None)
         window.try_install_update()
         assert "выгрузка ждёт подтверждения" in window.update_wait.text()
         assert not launched
-        window.exchange.prepared_keys.clear()
+        window.exchange.session.prepared_keys.clear()
         window.try_install_update()
         wait_for(lambda: window._download_job is None)
         assert checked == ["0.2.7"]

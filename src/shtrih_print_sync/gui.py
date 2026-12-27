@@ -11,7 +11,6 @@ from queue import Empty, SimpleQueue
 from threading import Event
 from time import monotonic, time
 from typing import Any
-from uuid import uuid4
 
 from filelock import Timeout
 from PySide6.QtCore import Qt, QTimer, QUrl, Signal
@@ -48,6 +47,7 @@ from PySide6.QtWidgets import (
 )
 
 from .admin import SettingsPage
+from .application.exchange_session import ExchangeSession
 from .application.results import (
     Action,
     HistoryAction,
@@ -118,7 +118,6 @@ from .windows_updates import (
 TITLE = "Выгрузка в весы ШТРИХ-ПРИНТ"
 UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000
 AUTO_INSTALL_GRACE_SECONDS = 30
-PREPARED_MAX_AGE_SECONDS = 10 * 60
 
 # Цветовая палитра по кругу Иттен: основной — приглушённая сосна-бирюза,
 # дополняющий — глина/терракота, ошибка — тёплая глина.
@@ -189,16 +188,8 @@ class ExchangePage(QWidget):
             self.last_success = history.last_successes() if history is not None else {}
         except sqlite3.Error:
             self.last_success = {}
-        self.prepared: dict[str, PreparationResult] | None = None
-        self.prepared_keys: list[str] = []
-        self.prepared_results: dict[str, PreparationResult] = {}
-        self.snapshot_keys: list[str] = []
-        self.snapshot_read_at: datetime | None = None
-        self.snapshot_deadline = 0.0
-        self.retry_keys: list[str] = []
-        self.active_keys: list[str] = []
+        self.session = ExchangeSession(lambda: monotonic())
         self.rows: dict[str, int] = {}
-        self.outcomes: dict[str, Outcome] = {}
         self.details_text: dict[str, str] = {}
         self.events: SimpleQueue[str | ScaleProgress | Outcome] = SimpleQueue()
         self.job: Future[Any] | None = None
@@ -206,9 +197,6 @@ class ExchangePage(QWidget):
         self.job_action = ""
         self.action: Action = "sync"
         self.history_failed = False
-        self.upload_run_id: str | None = None
-        self.check_run_id: str | None = None
-        self.upload_attempt = 0
         self.loading = False
         self.updating = False
         self.setup_section: str | None = None
@@ -350,17 +338,8 @@ class ExchangePage(QWidget):
         try:
             self.scales.setRowCount(0)
             self.rows.clear()
-            self.outcomes.clear()
+            self.session.reset()
             self.details_text.clear()
-            self.prepared = None
-            self.prepared_keys.clear()
-            self.prepared_results.clear()
-            self.snapshot_keys.clear()
-            self.snapshot_read_at = None
-            self.retry_keys.clear()
-            self.active_keys.clear()
-            self.upload_run_id = None
-            self.check_run_id = None
             self.settings = None
             if not self.storage.path.exists():
                 self.setup_section = "source"
@@ -495,39 +474,16 @@ class ExchangePage(QWidget):
         return item is not None and item.checkState() == Qt.CheckState.Checked
 
     def _catalog_for(self, key: str) -> PreparationResult | None:
-        if self.settings is None or self.prepared is None:
-            return None
-        return self.prepared.get(self.settings.scales[key].profile)
+        return self.session.catalog(key)
 
     def upload_keys(self) -> list[str]:
-        if not self.prepared:
-            return []
-        selected = set(self.selected_keys())
-        return [
-            key
-            for key in self.prepared_keys
-            if key in self.rows
-            and key in selected
-            and isinstance(self._catalog_for(key), CatalogResult)
-        ]
+        return self.session.eligible(self.selected_keys())
 
     def _retry_ready(self) -> list[str]:
-        selected = set(self.selected_keys())
-        return [
-            key
-            for key in self.retry_keys
-            if key in selected and isinstance(self._catalog_for(key), CatalogResult)
-        ]
+        return self.session.eligible(self.selected_keys(), retry=True)
 
     def pending_retry(self) -> tuple[str, int] | None:
-        """Попытка, которую ещё можно повторить, независимо от отметок весов."""
-        if self.upload_run_id is None or self._snapshot_expired():
-            return None
-        if any(
-            isinstance(self._catalog_for(key), CatalogResult) for key in self.retry_keys
-        ):
-            return self.upload_run_id, self.upload_attempt
-        return None
+        return self.session.pending_retry()
 
     def update_buttons(self) -> None:
         busy = self.job is not None
@@ -538,7 +494,7 @@ class ExchangePage(QWidget):
         retry = bool(retry_keys)
         confirm = ready and not busy
         stop = self.upload_stop
-        can_stop = busy and stop is not None and len(self.active_keys) > 1
+        can_stop = busy and stop is not None and len(self.session.active_keys) > 1
         self.selection_label.setText(f"Выбрано: {len(selected)}")
         selected_names = (
             [self.settings.scales[key].name for key in selected]
@@ -566,7 +522,7 @@ class ExchangePage(QWidget):
         self.stop_upload_button.setText(
             "Остановка запрошена…" if stopping else "Остановить после текущих весов"
         )
-        self.retry_button.setVisible(bool(self.retry_keys) and not ready)
+        self.retry_button.setVisible(bool(self.session.retry_keys) and not ready)
         self.retry_button.setText(f"Повторить выгрузку ({len(retry_keys)})")
         self.check_button.setVisible(bool(self.rows) and not ready)
         self.scales.setVisible(bool(self.rows))
@@ -623,8 +579,8 @@ class ExchangePage(QWidget):
             summary = f"Весов для повтора: {len(retry_keys)}."
         else:
             summary = ""
-        if summary and self.snapshot_read_at is not None:
-            read_at = self.snapshot_read_at.astimezone().strftime("%H:%M")
+        if summary and self.session.snapshot_read_at is not None:
+            read_at = self.session.snapshot_read_at.astimezone().strftime("%H:%M")
             summary += f" Цены из 1С на {read_at}."
         self.summary_label.setText(summary)
         self.summary_label.setVisible(bool(summary))
@@ -643,7 +599,7 @@ class ExchangePage(QWidget):
         self, ready_keys: list[str], retry_keys: list[str], selected: list[str]
     ) -> str:
         settings = self.settings
-        prepared = self.prepared
+        prepared = self.session.prepared
         keys = ready_keys or retry_keys
         if settings is None or prepared is None or not keys:
             return ""
@@ -725,7 +681,7 @@ class ExchangePage(QWidget):
         if self.loading or self.updating or item.column() != 0:
             return
         self.scale_group.setCurrentIndex(0)
-        if self.prepared_keys:
+        if self.session.prepared_keys:
             self.invalidate_prepare("Выбор весов изменён. Запустите новую выгрузку.")
         else:
             self.update_buttons()
@@ -742,7 +698,7 @@ class ExchangePage(QWidget):
         group = settings.scale_groups[group_key]
         keys = self.rows.keys() & set(group.members)
         self._replace_checked(keys)
-        if self.prepared_keys:
+        if self.session.prepared_keys:
             self.invalidate_prepare("Группа весов изменена. Запустите новую выгрузку.")
         else:
             self.update_buttons()
@@ -762,7 +718,7 @@ class ExchangePage(QWidget):
             return
         self.scale_group.setCurrentIndex(0)
         self._replace_checked(set(self.rows) if checked else set())
-        if self.prepared_keys:
+        if self.session.prepared_keys:
             self.invalidate_prepare("Выбор весов изменён. Запустите новую выгрузку.")
         else:
             self.update_buttons()
@@ -782,14 +738,7 @@ class ExchangePage(QWidget):
             self.updating = False
 
     def invalidate_prepare(self, message: str = "") -> None:
-        self.prepared = None
-        self.prepared_keys.clear()
-        self.prepared_results.clear()
-        self.upload_run_id = None
-        self.snapshot_keys.clear()
-        self.snapshot_read_at = None
-        self.retry_keys.clear()
-        self.outcomes.clear()
+        self.session.reset()
         self.reset_results()
         if message:
             self.status.setText(message)
@@ -802,25 +751,20 @@ class ExchangePage(QWidget):
         self.scales.clearSelection()
 
     def cancel_upload(self) -> None:
-        if self.job is None and self.prepared_keys:
+        if self.job is None and self.session.prepared_keys:
             self.invalidate_prepare("Выгрузка отменена. Данные на весах не изменены.")
 
     def upload(self) -> None:
         """Прочитать свежие данные либо подтвердить показанную частичную выгрузку."""
         if self.job is not None:
             return
-        if self.prepared_keys:
-            if self._snapshot_expired():
+        if self.session.prepared_keys:
+            if self.session.expired():
                 self._offer_fresh_group()
             else:
                 self._start_upload(self.upload_keys())
         else:
             self._start_prepare()
-
-    def _snapshot_expired(self) -> bool:
-        return (
-            self.snapshot_read_at is not None and monotonic() >= self.snapshot_deadline
-        )
 
     def _start_prepare(self, keys: list[str] | None = None) -> None:
         settings = self.settings
@@ -830,21 +774,11 @@ class ExchangePage(QWidget):
             keys = self.selected_keys()
         if not keys:
             return
-        self.prepared = None
-        self.prepared_keys.clear()
-        self.prepared_results.clear()
-        self.snapshot_keys = keys.copy()
-        self.upload_run_id = uuid4().hex
-        self.upload_attempt = 0
-        self.snapshot_read_at = datetime.now(UTC)
-        self.snapshot_deadline = monotonic() + PREPARED_MAX_AGE_SECONDS
-        self.retry_keys.clear()
-        self.outcomes.clear()
+        self.session.begin(keys)
         self.history_failed = False
         self.reset_results()
         self.job_action = "prepare"
         self.action = "sync"
-        self.active_keys = keys
         for key in keys:
             self.set_result(
                 key, "Подготовка…", detail="Идёт чтение товаров и цен из 1С."
@@ -871,7 +805,7 @@ class ExchangePage(QWidget):
     def retry(self) -> None:
         if self.job is not None or not self._retry_ready():
             return
-        if self._snapshot_expired():
+        if self.session.expired():
             self._offer_fresh_group()
             return
         self.history_failed = False
@@ -881,7 +815,7 @@ class ExchangePage(QWidget):
         settings = self.settings
         if settings is None:
             return
-        keys = self.snapshot_keys.copy()
+        keys = self.session.snapshot_keys.copy()
         yes, no = QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No
         message = QMessageBox(self)
         message.setWindowTitle("Цены устарели")
@@ -905,7 +839,7 @@ class ExchangePage(QWidget):
         if (
             settings is None
             or self.job is not None
-            or self.prepared is None
+            or self.session.prepared is None
             or not keys
         ):
             return
@@ -916,15 +850,12 @@ class ExchangePage(QWidget):
         ]
         if not keys:
             return
-        if retry:
-            self.upload_attempt += 1
+        if not self.session.start_upload(keys, retry=retry):
+            return
         self.job_action = "upload"
         self.action = "sync"
-        self.active_keys = keys
-        self.retry_keys = [key for key in self.retry_keys if key not in keys]
         self.scales.clearSelection()
         for key in keys:
-            self.outcomes.pop(key, None)
             self.set_result(
                 key,
                 "Ожидание выгрузки",
@@ -944,7 +875,7 @@ class ExchangePage(QWidget):
             self.storage.get_secret,
             self.events.put,
             self.events.put,
-            prepared=self.prepared,
+            prepared=self.session.prepared,
             diagnostics_directory=self.storage.path.parent,
             on_scale_progress=self.events.put,
             stop_requested=stop.is_set,
@@ -972,12 +903,10 @@ class ExchangePage(QWidget):
             return
         self.job_action = "check"
         self.action = "check"
-        self.check_run_id = uuid4().hex
-        self.active_keys = keys
+        self.session.begin_check(keys)
         self.history_failed = False
         self.scales.clearSelection()
         for key in keys:
-            self.outcomes.pop(key, None)
             self.set_result(
                 key, "Ожидание проверки", detail="Проверка связи не меняет весы."
             )
@@ -1051,7 +980,7 @@ class ExchangePage(QWidget):
         else:
             if action == "prepare":
                 if self.finish_prepare(*result):
-                    if self._snapshot_expired():
+                    if self.session.expired():
                         self.status.setText(
                             "Подготовка заняла слишком много времени. Получите цены заново."
                         )
@@ -1067,11 +996,8 @@ class ExchangePage(QWidget):
 
     def fail_job(self, message: str) -> None:
         if self.job_action == "prepare":
-            self.prepared = None
-            self.prepared_keys.clear()
-            self.prepared_results.clear()
-            self.retry_keys = []
-            for key in self.active_keys:
+            self.session.prepared_keys.clear()
+            for key in self.session.active_keys:
                 self.set_result(key, f"Ошибка подготовки · {message}", ERROR_COLOR)
                 self._record_failure("prepare", key, message)
             self.status.setText(f"Подготовка не выполнена. {message}")
@@ -1079,7 +1005,7 @@ class ExchangePage(QWidget):
             return
         self.mark_unfinished(message)
         if self.job_action == "upload":
-            self.prepared_keys.clear()
+            self.session.finish_upload()
             self.status.setText(
                 f"Выгрузка прервана. {message} "
                 "Повторите на весах с ошибками или запустите новую выгрузку."
@@ -1089,12 +1015,14 @@ class ExchangePage(QWidget):
         announce(self.status, self.status.text())
 
     def mark_unfinished(self, message: str = "Операция не вернула результат.") -> None:
-        for key in self.active_keys:
-            if key not in self.outcomes:
+        for key in self.session.active_keys:
+            if key not in (
+                self.session.checks if self.action == "check" else self.session.outcomes
+            ):
                 self.set_result(key, "Не выполнено", ERROR_COLOR, detail=message)
                 self._record_failure(self.action, key, message)
                 if self.action == "sync":
-                    self.add_retry(key)
+                    self.session.add_retry(key)
 
     def _record_failure(self, action: HistoryAction, key: str, message: str) -> None:
         assert self.settings is not None
@@ -1105,33 +1033,21 @@ class ExchangePage(QWidget):
             journal_target(key, scale),
         )
 
-    def add_retry(self, key: str) -> None:
-        if key not in self.retry_keys:
-            self.retry_keys.append(key)
-
     def finish_prepare(
         self, prepared: dict[str, PreparationResult], reference: str
     ) -> bool:
         settings = self.settings
         if settings is None:
             return False
-        self.prepared = dict(prepared) if isinstance(prepared, dict) else {}
-        self.prepared_keys = list(self.active_keys)
-        self.prepared_results.clear()
-        ready = 0
-        has_skips = False
-        for key in self.prepared_keys:
+        automatic = self.session.complete(
+            prepared,
+            {key: scale.profile for key, scale in settings.scales.items()},
+            {key: profile.source_id for key, profile in settings.profiles.items()},
+        )
+        for key in self.session.active_keys:
             profile = settings.scales[key].profile
-            result = self.prepared.get(profile)
-            if result is None:
-                result = PreparationError(
-                    "prepare",
-                    settings.profiles[profile].source_id,
-                    profile,
-                    "Ассортимент не подготовлен.",
-                )
-                self.prepared[profile] = result
-            self.prepared_results[key] = result
+            result = self.session.catalog(key)
+            assert result is not None
             if isinstance(result, PreparationError):
                 detail = result.message
                 self.set_result(
@@ -1141,10 +1057,8 @@ class ExchangePage(QWidget):
                     detail=detail,
                 )
             else:
-                ready += 1
                 message = f"Подготовлено · {len(result.products)} товаров"
                 if result.skipped:
-                    has_skips = True
                     message += f" · пропущено {len(result.skipped)}"
                 detail = (
                     f"Ассортимент: {profile_title(settings, profile)}.\n"
@@ -1173,16 +1087,14 @@ class ExchangePage(QWidget):
                 ),
                 journal_target(key, settings.scales[key]),
             )
-        if not ready:
+        if not self.session.prepared_keys:
             self.status.setText("Подготовка не удалась. Исправьте ошибки и повторите.")
             announce(self.status, self.status.text())
             row = self._first_row(self._failed_keys())
-            self.prepared_keys.clear()
-            self.snapshot_read_at = None
             if row is not None:
                 self.scales.selectRow(row)
             return False
-        if has_skips or ready < len(self.prepared_keys):
+        if not automatic:
             self.status.setText(
                 "Будет частичная выгрузка. Пропуски останутся без изменений."
             )
@@ -1196,8 +1108,8 @@ class ExchangePage(QWidget):
     def _failed_keys(self) -> list[str]:
         return [
             key
-            for key in self.prepared_keys
-            if isinstance(self.prepared_results.get(key), PreparationError)
+            for key in self.session.active_keys
+            if isinstance(self.session.catalog(key), PreparationError)
         ]
 
     def _first_row(self, keys: list[str]) -> int | None:
@@ -1211,19 +1123,19 @@ class ExchangePage(QWidget):
         self.mark_unfinished()
         delivered = [
             outcome
-            for key in self.active_keys
-            if (outcome := self.outcomes.get(key)) is not None and outcome.ok
+            for key in self.session.active_keys
+            if (outcome := self.session.outcomes.get(key)) is not None and outcome.ok
         ]
         partial = sum(outcome.partial for outcome in delivered)
         unprocessed = sum(
-            self.outcomes[key].unprocessed
-            for key in self.active_keys
-            if key in self.outcomes
+            self.session.outcomes[key].unprocessed
+            for key in self.session.active_keys
+            if key in self.session.outcomes
         )
         ok = len(delivered) - partial
         journal = " Журнал недоступен." if self.history_failed else ""
-        excluded = len(self.prepared_keys) - len(self.active_keys)
-        failed = len(self.active_keys) - len(delivered) - unprocessed
+        excluded = len(self.session.prepared_keys) - len(self.session.active_keys)
+        failed = len(self.session.active_keys) - len(delivered) - unprocessed
         summary = (
             f"Выгрузка: полностью — {ok}, частично — {partial}, ошибок — {failed}."
         )
@@ -1231,7 +1143,7 @@ class ExchangePage(QWidget):
             summary += f" Не подготовлено: {excluded}."
         if unprocessed:
             summary += f" Выгрузка остановлена. Не обработано: {unprocessed}."
-        if self.retry_keys:
+        if self.session.retry_keys:
             self.status.setText(
                 f"{summary} Повторите на отмеченных весах с ошибками "
                 f"или запустите новую выгрузку.{journal}"
@@ -1239,7 +1151,7 @@ class ExchangePage(QWidget):
         else:
             self.status.setText(summary + journal)
         announce(self.status, self.status.text())
-        self.prepared_keys.clear()
+        self.session.finish_upload()
 
     def _set_last_success(self, row: int, value: str | None) -> None:
         timestamp = local_time(value) if value else "—"
@@ -1251,12 +1163,12 @@ class ExchangePage(QWidget):
         self.mark_unfinished()
         ok = sum(
             1
-            for key in self.active_keys
-            if key in self.outcomes and self.outcomes[key].ok
+            for key in self.session.active_keys
+            if key in self.session.checks and self.session.checks[key].ok
         )
         journal = " Журнал недоступен." if self.history_failed else ""
         self.status.setText(
-            f"Проверка связи: успешно на {ok} из {len(self.active_keys)} устройств."
+            f"Проверка связи: успешно на {ok} из {len(self.session.active_keys)} устройств."
             f"{journal}"
         )
         announce(self.status, self.status.text())
@@ -1285,15 +1197,14 @@ class ExchangePage(QWidget):
     def show_outcome(self, outcome: Outcome) -> None:
         assert self.settings is not None
         key = outcome.key
+        if not self.session.record(outcome, check=self.action == "check"):
+            return
         target = journal_target(key, self.settings.scales[key])
-        self.outcomes[key] = outcome
         if self.action == "sync":
             if outcome.ok and not outcome.partial:
                 now = datetime.now(UTC).isoformat(timespec="seconds")
                 self.last_success[target] = now
                 self._set_last_success(self.rows[key], now)
-            elif not outcome.ok and not outcome.unprocessed:
-                self.add_retry(key)
         if outcome.unprocessed:
             self.set_result(key, "Не обработано", detail=outcome.message)
         elif outcome.ok:
@@ -1322,8 +1233,12 @@ class ExchangePage(QWidget):
     ) -> None:
         if self.history is None:
             return
-        run_id = self.check_run_id if action == "check" else self.upload_run_id
-        attempt = self.upload_attempt if action == "sync" else 0
+        run_id = (
+            self.session.check_run_id
+            if action == "check"
+            else self.session.upload_run_id
+        )
+        attempt = self.session.upload_attempt if action == "sync" else 0
         snapshot: dict[str, str] = {}
         if action in ("prepare", "sync") and self.settings is not None:
             scale = self.settings.scales.get(outcome.key)
@@ -1792,7 +1707,7 @@ class OperatorWindow(QMainWindow):
             can_install
             and enabled
             and not self.settings.dirty
-            and not self.exchange.prepared_keys
+            and not self.exchange.session.prepared_keys
             and self._download_job is None
             and self._update_job is None
         )
@@ -2010,7 +1925,7 @@ class OperatorWindow(QMainWindow):
     def _install_wait_reason(self, *, protect_retry: bool = True) -> str:
         if self.exchange.job is not None:
             return "идёт обмен с весами"
-        if self.exchange.prepared_keys:
+        if self.exchange.session.prepared_keys:
             return "выгрузка ждёт подтверждения"
         if self.settings_busy:
             return "выполняется операция в настройках"
