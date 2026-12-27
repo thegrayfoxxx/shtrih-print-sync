@@ -41,13 +41,13 @@ def current_checks(old: Snapshot, new: Snapshot) -> dict[str, set[str]]:
     sources = _unchanged(old["sources"], new["sources"], ("title",))
     mappings = {
         key
-        for key in _unchanged(old["mappings"], new["mappings"], ("title",))
+        for key in _unchanged(old["mappings"], new["mappings"])
         if isinstance(entry := new["mappings"][key], Mapping)
         and isinstance(source := entry.get("source"), str)
         and source in sources
     }
     profiles = set[str]()
-    for key in _unchanged(old["profiles"], new["profiles"], ("title",)):
+    for key in _unchanged(old["profiles"], new["profiles"]):
         entry = new["profiles"][key]
         if not isinstance(entry, Mapping):
             continue

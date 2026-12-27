@@ -25,6 +25,7 @@ def snapshot():
         ("sources", {"title": "Новое"}, set()),
         ("sources", {"url": "new"}, {"source", "mapping_sample", "profile", "label"}),
         ("mappings", {"sku": "new"}, {"mapping_sample", "profile", "label"}),
+        ("mappings", {"title": "Новое"}, {"mapping_sample", "profile", "label"}),
         ("profiles", {"filter": "new"}, {"profile", "label"}),
         ("scales", {"profile": "b"}, {"label"}),
         ("scales", {"host": "new"}, {"scale", "label"}),
