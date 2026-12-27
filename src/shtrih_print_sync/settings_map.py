@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .application.check_status import ScaleMapCheckStatus as ScaleMapCheckStatus
 from .icons import icon_button
 from .operator_widgets import label, table
 
@@ -40,15 +41,6 @@ UUID_TEXT = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
     r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
-
-
-class ScaleMapCheckStatus(StrEnum):
-    """Итог проверки для сводного состояния строки, отдельно от подписи."""
-
-    PASSED = "passed"
-    FAILED = "failed"
-    STALE = "stale"
-    PENDING = "pending"
 
 
 @dataclass(frozen=True)
