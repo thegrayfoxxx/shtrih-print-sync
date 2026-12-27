@@ -8,6 +8,11 @@ and credentials untouched.
 The installer installs only `ShtrihPrintSync.exe` and `LICENSE.txt`. It does not
 install, replace or modify DrvLP / `AddIn.DrvLP`.
 
+The Release workflow inspects the portable archive for the application theme,
+icons, version metadata, Europe/Moscow time zone and the SDK's `_driver_host.ps1`.
+It checks upgrades from 0.4.1, 0.5.0, 0.6.0 and 0.7.0 on separate disposable
+Windows runners. See the [upgrade checklist](../../docs/windows-upgrade-check.md).
+
 ## Icon
 
 `src\shtrih_print_sync\assets\icon.ico` is the multi-size Windows icon

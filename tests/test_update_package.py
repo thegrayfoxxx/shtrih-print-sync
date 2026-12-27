@@ -1,5 +1,7 @@
 import asyncio
+import base64
 import hashlib
+import importlib.util
 import json
 import socket
 from collections.abc import Callable, Generator
@@ -82,6 +84,29 @@ def signing_key(monkeypatch: pytest.MonkeyPatch) -> ed25519.Ed25519PrivateKey:
     )
     monkeypatch.setattr(update_package, "PUBLIC_KEY", raw)
     return key
+
+
+def test_release_signer_and_update_client_agree(tmp_path, monkeypatch, signing_key):
+    script = Path(__file__).resolve().parents[1] / "packaging/windows/sign_update.py"
+    spec = importlib.util.spec_from_file_location("sign_update", script)
+    assert spec is not None and spec.loader is not None
+    signer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(signer)
+    monkeypatch.setattr(signer, "PUBLIC_KEY", update_package.PUBLIC_KEY)
+    monkeypatch.setenv(
+        "UPDATE_SIGNING_KEY", base64.b64encode(signing_key.private_bytes_raw()).decode()
+    )
+    installer = tmp_path / update_package.INSTALLER_NAME
+    installer.write_bytes(b"synthetic installer")
+    manifest, signature = signer.sign_installer(VERSION, installer)
+    assert manifest.name == update_package.MANIFEST_NAME
+    assert signature.name == update_package.SIGNATURE_NAME
+    payload = manifest.read_bytes()
+    update_package._verify_manifest_signature(payload, signature.read_bytes())
+    digest, size = update_package._parse_manifest(payload, VERSION)
+    assert update_package._package_matches(
+        installer, expected_size=size, expected_sha256=digest
+    )
 
 
 def _manifest(

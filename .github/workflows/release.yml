@@ -85,12 +85,26 @@ jobs:
 
       - name: Smoke-test portable executable
         shell: pwsh
+        env:
+          APP_VERSION: ${{ steps.version.outputs.version }}
         run: |
           $ErrorActionPreference = 'Stop'
           $exe = Resolve-Path 'dist/windows/ShtrihPrintSync.exe'
           $archive = uv run --locked --group build pyi-archive_viewer -l $exe.Path
-          if ($LASTEXITCODE -ne 0 -or !($archive | Where-Object { $_ -like '*tzdata*zoneinfo*Europe*Moscow*' })) {
-            throw 'The packaged application is missing the Europe/Moscow time-zone resource.'
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect the portable executable.' }
+          $resources = @(
+            '*tzdata*zoneinfo*Europe*Moscow*',
+            '*shtrih_print_sync*theme.qss*',
+            '*shtrih_print_sync*assets*icon.svg*',
+            '*shtrih_print_sync*assets*icon-small.svg*',
+            '*shtrih_print_sync*assets*icon.ico*',
+            "*shtrih_print_sync-$env:APP_VERSION.dist-info*METADATA*",
+            '*shtrih_print_sdk*_driver_host.ps1*'
+          )
+          foreach ($pattern in $resources) {
+            if (!($archive -like $pattern)) {
+              throw "Missing portable resource: $pattern"
+            }
           }
           $env:QT_QPA_PLATFORM = 'offscreen'
           $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP ("shtrih-smoke-" + [guid]::NewGuid())
@@ -194,7 +208,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        baseline: ["0.4.1", "0.5.0", "0.6.0"]
+        baseline: ["0.4.1", "0.5.0", "0.6.0", "0.7.0"]
     runs-on: windows-latest
     permissions:
       contents: read
