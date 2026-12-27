@@ -14,9 +14,9 @@ from urllib.parse import parse_qs, unquote, urlsplit
 import pytest
 from shtrih_print_sdk import DeviceError, ExtendedPlu
 
-from shtrih_print_sync import jobs
+from shtrih_print_sync import jobs, odata
 from shtrih_print_sync.catalog import Product
-from shtrih_print_sync.config import MissingSku, Prices, load_settings
+from shtrih_print_sync.config import MissingSku, MultipleSku, Prices, load_settings
 from shtrih_print_sync.odata import EMPTY_GUID, UNF_PRICES, UNF_SKU, UNIT_CATALOG
 from shtrih_print_sync.scale import check_scale, open_scale
 
@@ -163,6 +163,12 @@ def odata_source(
                         )
                         expected = f"({KIND_FILTER}) and ({keys})"
                         rows = price_rows or []
+                        # При блокировке первого товара остаётся только второй.
+                        second = products[1]["Ref_Key"]
+                        single = f"({KIND_FILTER}) and (Product eq guid'{second}')"
+                        if query.get("$filter") == [single]:
+                            expected = single
+                            rows = [row for row in rows if row["Product"] == second]
                     else:
                         expected = "Code eq '166'"
                         rows = [{"Ref_Key": KILO, "Code": "166"}]
@@ -304,6 +310,74 @@ def test_unf_skip_preserves_existing_plu(tmp_path: Path, monkeypatch) -> None:
         with open_scale(counter, "30") as client:
             assert client.read_extended_plu(76).price_minor == sentinel.price_minor
             assert client.read_extended_plu(77).price_minor == 24950
+
+
+@requires_emulator
+def test_exchange_rule_strict_then_assigned(tmp_path: Path, monkeypatch) -> None:
+    port = int(os.environ["SHTRIH_TEST_EMULATOR_PORT"])
+    monkeypatch.setattr(jobs, "operation_lock", lambda _name: nullcontext())
+    with unf_shop(tmp_path, port, KILO, skip=False) as settings:
+        counter = settings.scales["counter"]
+        base = replace(
+            settings.profiles[counter.profile],
+            plu=None,
+            code=None,
+            exchange_rule="00000000-0000-0000-0000-000000000033",
+        )
+        read_rows = odata.read_rows
+
+        async def registers(db, entity, fields, condition, **kwargs):
+            if entity == odata.UNF_RULES:
+                return [{"ТипПодключаемогоОборудования": odata.SCALE_RULE_TYPE}]
+            if entity == UNF_SKU:
+                return [
+                    {
+                        "Номенклатура_Key": item["Ref_Key"],
+                        "SKU": number,
+                        "Характеристика_Key": EMPTY_GUID,
+                        "Партия_Key": EMPTY_GUID,
+                    }
+                    for item, number in [
+                        (SHOP_PRODUCT, 7801),
+                        (SHOP_PRODUCT, 7802),
+                        (WAREHOUSE_PRODUCT, 7901),
+                    ]
+                ]
+            if entity == odata.UNF_PLU:
+                return [
+                    {"КодТовараSKU": 7802, "КодТовараPLU": 78},
+                    {"КодТовараSKU": 7901, "КодТовараPLU": 79},
+                ]
+            return await read_rows(db, entity, fields, condition, **kwargs)
+
+        monkeypatch.setattr(odata, "read_rows", registers)
+        with open_scale(counter, "30") as client:
+            client.write_extended_plu(
+                ExtendedPlu(number=78, item_code=7802, name="Яблоки", price_minor=11111)
+            )
+        for policy in (MultipleSku.STOP, MultipleSku.ASSIGNED):
+            settings.profiles[counter.profile] = replace(base, multiple_sku=policy)
+            outcomes = []
+            jobs.run_scales(
+                settings,
+                ["counter"],
+                "sync",
+                UNF_SECRETS.__getitem__,
+                lambda _: None,
+                outcomes.append,
+                diagnostics_directory=tmp_path,
+            )
+            (outcome,) = outcomes
+            with open_scale(counter, "30") as client:
+                record = client.read_extended_plu(78)
+                if policy is MultipleSku.STOP:
+                    assert not outcome.ok and "несколько SKU" in outcome.message
+                    assert record.price_minor == 11111
+                else:
+                    assert outcome.ok and not outcome.partial, outcome.message
+                    assert "SKU 7802" in outcome.message and "ПЛУ 78" in outcome.message
+                    assert record.price_minor == 4900 and record.item_code == 7802
+                    assert client.read_extended_plu(79).price_minor == 24950
 
 
 def write_multisource_config(

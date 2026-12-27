@@ -82,6 +82,11 @@ class MissingSku(StrEnum):
     SKIP = "skip"
 
 
+class MultipleSku(StrEnum):
+    STOP = "stop"
+    ASSIGNED = "assigned"
+
+
 @dataclass(frozen=True)
 class Profile:
     entity: str
@@ -112,6 +117,7 @@ class Profile:
     shelf_life_unit: str | None = None
     description_field_required: bool = False
     shelf_life_field_required: bool = False
+    multiple_sku: MultipleSku = MultipleSku.STOP
 
 
 class ScaleTransport(StrEnum):
@@ -830,6 +836,20 @@ def load_profile(table: Mapping[str, object]) -> Profile:
                 "Для настройки «missing_sku» допустимы stop и skip."
             ) from None
 
+    # Сохранённые профили до появления настройки выбирали SKU по назначению.
+    multiple_sku = MultipleSku.ASSIGNED if exchange_rule else MultipleSku.STOP
+    if "multiple_sku" in table:
+        if not exchange_rule:
+            raise ValueError(
+                "Настройка «multiple_sku» требует правила УНФ «exchange_rule»."
+            )
+        try:
+            multiple_sku = MultipleSku(table["multiple_sku"])
+        except ValueError:
+            raise ValueError(
+                "Для настройки «multiple_sku» допустимы stop и assigned."
+            ) from None
+
     label = load_label_mapping(table)
     description_field = (
         label.description if isinstance(label.description, str) else None
@@ -865,6 +885,7 @@ def load_profile(table: Mapping[str, object]) -> Profile:
         product_groups=product_groups,
         include_subgroups=include_subgroups,
         missing_sku=missing_sku,
+        multiple_sku=multiple_sku,
         description_field=description_field,
         shelf_life_field=shelf_life_field,
         shelf_life_unit_field=shelf_life_unit_field,

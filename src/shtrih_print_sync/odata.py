@@ -15,6 +15,7 @@ from .catalog import (
     CatalogIssue,
     CatalogResult,
     CatalogValidationError,
+    IssueCode,
     Product,
     bounded_integer,
     label_lines,
@@ -28,6 +29,7 @@ from .config import (
     UNF_SHELF_LIFE_UNIT_FIELD,
     MissingPrice,
     MissingSku,
+    MultipleSku,
     Prices,
     Profile,
     iana_timezone,
@@ -259,12 +261,18 @@ def sku_codes(
 
 
 async def read_unf_codes(
-    infobase: Infobase, names: Mapping[str, str], rule: str, *, fixed: bool
+    infobase: Infobase,
+    names: Mapping[str, str],
+    rule: str,
+    *,
+    fixed: bool,
+    multiple_sku: MultipleSku = MultipleSku.ASSIGNED,
 ) -> tuple[dict[str, tuple[int, int]], list[CatalogIssue]]:
     if not await read_scale_rules(infobase, rule):
         raise ValueError("Выбранное правило обмена для весов не найдено или удалено.")
     skus = await read_unf_skus(infobase, list(names))
     by_sku: dict[int, list[Row]] = {}
+    base_skus: dict[str, set[int]] = {}
     seen: set[str] = set()
     issues: list[CatalogIssue] = []
     for row in skus:
@@ -280,6 +288,44 @@ async def read_unf_codes(
             )
         else:
             by_sku.setdefault(sku, []).append(row)
+            if (
+                row["Характеристика_Key"] == EMPTY_GUID
+                and row["Партия_Key"] == EMPTY_GUID
+            ):
+                base_skus.setdefault(key, set()).add(sku)
+
+    for sku, variants in by_sku.items():
+        if len(variants) == 1:
+            continue
+        keys = {str(UUID(product_key(row["Номенклатура_Key"]))) for row in variants}
+        if len(keys) == 1:
+            # Варианты одного товара важны только при назначении этого SKU.
+            continue
+        for key in sorted(keys):
+            issues.append(
+                CatalogIssue(
+                    "sku_ambiguous",
+                    "SKU",
+                    "В регистре найден неоднозначный SKU.",
+                    names[key],
+                    key,
+                    str(sku),
+                )
+            )
+    if multiple_sku == MultipleSku.STOP:
+        for key, numbers in base_skus.items():
+            if len(numbers) > 1:
+                issues.append(
+                    CatalogIssue(
+                        "sku_ambiguous",
+                        "SKU",
+                        "Найдено несколько SKU без характеристики и партии.",
+                        names[key],
+                        key,
+                        ", ".join(map(str, sorted(numbers))),
+                    )
+                )
+    blocked = {issue.product_key for issue in issues}
     assignments = await read_matching_rows(
         infobase,
         UNF_PLU,
@@ -293,25 +339,22 @@ async def read_unf_codes(
         variants = by_sku.get(sku)
         if not variants:
             raise ValueError("УНФ вернула ПЛУ для незапрошенного SKU.")
-        if len(variants) > 1:
-            keys = {
-                str(UUID(product_key(variant["Номенклатура_Key"])))
-                for variant in variants
-            }
-            for key in sorted(keys):
-                issues.append(
-                    CatalogIssue(
-                        "sku_ambiguous",
-                        "SKU",
-                        "В правиле найден неоднозначный SKU.",
-                        names[key],
-                        key,
-                        str(sku),
-                    )
-                )
-            continue
         variant = variants[0]
         key = str(UUID(product_key(variant["Номенклатура_Key"])))
+        if key in blocked:
+            continue
+        if len(variants) > 1:
+            issues.append(
+                CatalogIssue(
+                    "sku_ambiguous",
+                    "SKU",
+                    "Назначенный SKU относится к нескольким строкам товара.",
+                    names[key],
+                    key,
+                    str(sku),
+                )
+            )
+            continue
         if key in codes:
             issues.append(
                 CatalogIssue(
@@ -348,7 +391,21 @@ async def read_unf_codes(
             codes[key] = (plu, sku)
     blocked = {issue.product_key for issue in issues}
     for key, name in names.items():
-        if key in blocked or key in codes:
+        if key in blocked:
+            continue
+        if key in codes:
+            if len(base_skus[key]) > 1:
+                plu, sku = codes[key]
+                issues.append(
+                    CatalogIssue(
+                        "sku_selected_by_rule",
+                        "SKU",
+                        f"Из нескольких SKU выбран SKU {sku} по единственному назначению ПЛУ {plu}.",
+                        name,
+                        key,
+                        action="warning",
+                    )
+                )
             continue
         has_sku = key in seen
         issues.append(
@@ -809,6 +866,7 @@ async def read_catalog(
                 {key: str(row.get(profile.name) or "") for key, row in entries},
                 profile.exchange_rule,
                 fixed=profile.selected_products is not None,
+                multiple_sku=profile.multiple_sku,
             )
             issues.extend(exchange_issues)
     prices: dict[str, object] = {}
@@ -939,15 +997,17 @@ def validate_products(
         if issue.action == "skip"
     ]
     unassigned = {
-        issue.product_key for issue in problems if issue.field in {"SKU", "ПЛУ"}
+        issue.product_key
+        for issue in problems
+        if issue.category == "assignment" and issue.action != "warning"
     }
     skipped_assignments = {
         issue.product_key
         for issue in problems
-        if issue.action == "skip" and issue.field in {"SKU", "ПЛУ"}
+        if issue.action == "skip" and issue.category == "assignment"
     }
     price_problem_keys = {
-        issue.product_key for issue in problems if issue.field == "Цена за кг"
+        issue.product_key for issue in problems if issue.category == "price"
     }
     identifiers: dict[tuple[str, int], list[str]] = {}
     for number, (key, row) in enumerate(entries, start=1):
@@ -959,7 +1019,7 @@ def validate_products(
         display_name = name or f"№{number}"
 
         def checked[T](
-            issue_code: str,
+            issue_code: IssueCode,
             field: str,
             value: object,
             convert: Callable[[], T],
@@ -1164,7 +1224,7 @@ def validate_products(
         reason = (
             "Нет товаров с ценой за кг."
             if all(
-                issue.field == "Цена за кг"
+                issue.category == "price"
                 for issue in problems
                 if issue.action == "skip"
             )

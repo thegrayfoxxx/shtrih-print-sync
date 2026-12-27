@@ -708,6 +708,20 @@ def test_sku_rule_is_visible_and_persisted_for_a_bound_sku_mapping(
         _, draft = wizard.proposal()
         assert draft["missing_sku"] == "skip"
         assert draft["description_field"] == "LabelText"
+        policy = wizard.price_policies.multiple_sku
+        assert not policy.isVisible()
+        assert "multiple_sku" not in draft
+        legacy = dict(existing, exchange_rule="00000000-0000-0000-0000-000000000123")
+        del legacy["code_source"]
+        wizard.begin(schema, "Фрукты", existing=legacy, fixed_mapping=True)
+        assert policy.isVisible() and not rule.isVisible()
+        assert policy.currentData() == "assigned"
+        policy.setCurrentIndex(policy.findData("stop"))
+        assert wizard.has_changes
+        assert wizard.proposal()[1]["multiple_sku"] == "stop"
+        wizard.begin(schema, "Фрукты", existing=existing, fixed_mapping=True)
+        assert not policy.isVisible()
+        assert "multiple_sku" not in wizard.proposal()[1]
     finally:
         wizard.deleteLater()
 
@@ -1395,6 +1409,66 @@ def _vault(secrets: dict[str, str]) -> SimpleNamespace:
         set_password=lambda service, _user, value: secrets.__setitem__(service, value),
         delete_password=lambda service, _user: secrets.pop(service, None),
     )
+
+
+def test_admin_multiple_sku_defaults_save_and_invalidate_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qt: QApplication
+) -> None:
+    secrets = {
+        f"shtrih-print-sync:{key}": "test"
+        for key in (
+            "shop_user",
+            "shop_password",
+            "warehouse_user",
+            "warehouse_password",
+            "front",
+        )
+    }
+    monkeypatch.setattr(
+        "shtrih_print_sync.local.WinVaultKeyring", lambda: _vault(secrets)
+    )
+    storage = LocalSettings(tmp_path)
+    storage.set_admin_password("test-password")
+    data = _canonical_two_source_config()
+    mappings = data["mappings"]
+    assert isinstance(mappings, dict)
+    mapping = mappings["shop_mapping"]
+    del mapping["plu"], mapping["code"]
+    mapping.update(
+        product_key="Ref_Key", exchange_rule="00000000-0000-0000-0000-000000000033"
+    )
+    write_json(storage.path, data)
+    window = OperatorWindow(storage, None)
+    window.show()
+    try:
+        window.nav_buttons[2].click()
+        page = window.settings
+        page._auth_password.setText("test-password")
+        page._auth_button.click()
+        page.open_section("profiles")
+        page._open_profile_form("retail")
+        option = page._profile_price_policies.multiple_sku
+        assert option.isVisible() and option.currentData() == "assigned"
+        page._checked_profiles.add("retail")
+        option.setCurrentIndex(option.findData("stop"))
+        page._save_profile()
+        assert page._profile_form.isHidden(), page._profile_error.text()
+        assert "retail" not in page._checked_profiles
+        assert parse_settings(storage.read()).profiles["retail"].multiple_sku == "stop"
+        page._open_profile_form("retail")
+        assert option.currentData() == "stop"
+        option.setCurrentIndex(option.findData("assigned"))
+        page._cancel_profile()
+        page._open_profile_form(None)
+        page._profile_source.setCurrentIndex(page._profile_source.findData("shop"))
+        page._profile_mapping.setCurrentIndex(
+            page._profile_mapping.findData("shop_mapping")
+        )
+        assert option.isVisible() and option.currentData() == "stop"
+        page._cancel_profile()
+    finally:
+        window.close()
+        window.deleteLater()
 
 
 def test_admin_two_sources_show_labels_and_preview_uses_profile_source(

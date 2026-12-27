@@ -12,6 +12,7 @@ from shtrih_print_sync.settings_transfer import (
     MAPPING_V5_EXPORT_VERSION,
     PREVIOUS_EXPORT_VERSION,
     PROFILE_V4_EXPORT_VERSION,
+    PROFILE_V6_EXPORT_VERSION,
     SCALE_PASSWORD_REF,
     SOURCE_PASSWORD_REF,
     SOURCE_USERNAME_REF,
@@ -1158,3 +1159,73 @@ def test_export_rejects_invalid_v5_settings_atomically(
         export_settings(data, path)
 
     assert not path.exists()
+
+
+def multiple_sku_settings_data(value: str) -> dict[str, Any]:
+    data = settings_data()
+    mapping = data["mappings"]["retail_mapping"]
+    mapping.pop("plu")
+    mapping.pop("code")
+    mapping["product_key"] = "Ref_Key"
+    mapping["exchange_rule"] = "11111111-1111-1111-1111-111111111111"
+    data["profiles"]["retail"]["multiple_sku"] = value
+    return data
+
+
+@pytest.mark.parametrize("value", ["stop", "assigned"])
+def test_v6_roundtrip_preserves_multiple_sku_with_exchange_rule(
+    tmp_path: Path, value: str
+) -> None:
+    exported = tmp_path / "exported-v6.json"
+    reexported = tmp_path / "reexported-v6.json"
+    export_settings(multiple_sku_settings_data(value), exported)
+
+    raw = json.loads(exported.read_text(encoding="utf-8"))
+    assert PROFILE_V6_EXPORT_VERSION == 6
+    assert raw["version"] == 6
+    assert raw["profiles"]["retail"]["multiple_sku"] == value
+    assert "multiple_sku" not in raw["profiles"]["priced"]
+
+    imported = cast(dict[str, Any], read_settings_export(exported))
+    assert imported["profiles"]["retail"]["multiple_sku"] == value
+    assert "multiple_sku" not in imported["profiles"]["priced"]
+    assert parse_settings(imported).profiles["retail"].multiple_sku == value
+
+    export_settings(imported, reexported)
+    assert json.loads(reexported.read_text(encoding="utf-8")) == raw
+
+
+@pytest.mark.parametrize("version", [1, 2, 3, 4, 5])
+def test_older_exports_reject_multiple_sku_requiring_version_6(
+    tmp_path: Path, version: int
+) -> None:
+    path = tmp_path / "old-version.json"
+    if version == 1:
+        data = legacy_v1_settings_data()
+    elif version == 2:
+        data = old_v2_settings_data()
+    else:
+        data = settings_data()
+    data["profiles"]["retail"]["multiple_sku"] = "stop"
+    path.write_text(json.dumps({"version": version, **data}), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="версии 6"):
+        read_settings_export(path)
+
+
+@pytest.mark.parametrize("value", ["", "zero", "STOP", True, None, 42, ["stop"]])
+def test_export_and_read_reject_invalid_multiple_sku_atomically(
+    tmp_path: Path, value: object
+) -> None:
+    data = multiple_sku_settings_data("stop")
+    data["profiles"]["retail"]["multiple_sku"] = value
+    export_path = tmp_path / "must-not-exist.json"
+
+    with pytest.raises(ValueError, match="multiple_sku"):
+        export_settings(data, export_path)
+    assert not export_path.exists()
+
+    read_path = tmp_path / "invalid-v6.json"
+    read_path.write_text(json.dumps({"version": 6, **data}), encoding="utf-8")
+    with pytest.raises(ValueError, match="multiple_sku"):
+        read_settings_export(read_path)

@@ -141,6 +141,8 @@ def test_catalog_does_not_stop_on_short_page(send_second: bool) -> None:
         "skip_missing",
         "skip_unit",
         "skip_all",
+        "multiple_assigned",
+        "multiple_stop",
     ],
 )
 def test_unf_rule_loads_assigned_plu_sku_and_latest_price(monkeypatch, price_issue):
@@ -197,7 +199,7 @@ def test_unf_rule_loads_assigned_plu_sku_and_latest_price(monkeypatch, price_iss
                 assert f"Ref_Key eq guid'{rule}'" in condition
                 return [{"ТипПодключаемогоОборудования": odata.SCALE_RULE_TYPE}]
             case odata.UNF_SKU:
-                return [
+                rows = [
                     {
                         "SKU": "501",
                         "Номенклатура_Key": product,
@@ -211,6 +213,9 @@ def test_unf_rule_loads_assigned_plu_sku_and_latest_price(monkeypatch, price_iss
                         "Партия_Key": odata.EMPTY_GUID,
                     },
                 ]
+                if price_issue in {"multiple_assigned", "multiple_stop"}:
+                    rows.append(dict(rows[0], SKU="503"))
+                return rows
             case odata.UNF_PLU:
                 assert f"ПравилоОбмена_Key eq guid'{rule}'" in condition
                 assert "КодТовараSKU eq 501" in condition
@@ -236,6 +241,7 @@ def test_unf_rule_loads_assigned_plu_sku_and_latest_price(monkeypatch, price_iss
             "name": "Description",
             "product_key": "Ref_Key",
             "exchange_rule": rule,
+            **({"multiple_sku": "stop"} if price_issue == "multiple_stop" else {}),
             **({"long_names": "shorten"} if price_issue == "long_name" else {}),
             "prices": {
                 "entity": odata.UNF_PRICES,
@@ -253,6 +259,7 @@ def test_unf_rule_loads_assigned_plu_sku_and_latest_price(monkeypatch, price_iss
         "unit": "Яблоки.*не за килограмм",
         "tie": "несколько цен",
         "skip_all": "После проверок не осталось товаров.*Пропущено товаров: 2",
+        "multiple_stop": "Яблоки.*несколько SKU",
     }
     if price_issue in errors:
         message = errors[price_issue]
@@ -282,6 +289,11 @@ def test_unf_rule_loads_assigned_plu_sku_and_latest_price(monkeypatch, price_iss
         ]
         assert result.skipped == ["«Груши»: нет назначения ПЛУ в правиле УНФ."]
         assert result.price_periods == ((7, "2020-12-31T21:00:00+00:00"),)
+        if price_issue == "multiple_assigned":
+            assert any(
+                issue.code == "sku_selected_by_rule" and issue.action == "warning"
+                for issue in result.issues
+            )
         assert any(
             issue.code == "shelf_life_months_converted" for issue in result.issues
         )
@@ -581,6 +593,69 @@ def test_optional_label_fields_keep_missing_distinct_from_explicit_clear():
     assert result.products == [odata.Product(7, 12, "Яблоки", 800, 0, "")]
     result = odata.validate_products(profile, [("", row)], {}, {}, set())
     assert result.products == [odata.Product(7, 12, "Яблоки", 800)]
+
+
+@pytest.mark.parametrize(
+    "code", ["sku_missing", "sku_variant_only", "exchange_plu_missing"]
+)
+def test_assignment_skip_ignores_display_label(code):
+    profile = replace(
+        profile_for_price("inline", upload_zero_price=False),
+        plu=None,
+        code=None,
+        sku_as_plu=True,
+        product_key="Ref_Key",
+    )
+    skipped = odata.CatalogIssue(
+        code, "Назначение", "Нет кода", "Сыр", "a", action="skip"
+    )
+    result = odata.validate_products(
+        profile,
+        [("a", {"Description": "Сыр"}), ("b", {"Description": "Чай", "Price": 8})],
+        {"b": (2, 3)},
+        {},
+        set(),
+        issues=[skipped],
+    )
+    assert result.products == [odata.Product(2, 3, "Чай", 800)]
+    assert result.issues == (skipped,)
+
+
+def test_price_error_ignores_display_label_and_does_not_hide_other_errors():
+    profile = profile_for_price("external", upload_zero_price=False, skip_missing=True)
+    issue = odata.CatalogIssue("price_ambiguous", "Стоимость", "Две цены", "Чай", "a")
+    with pytest.raises(odata.CatalogValidationError) as error:
+        odata.validate_products(
+            profile,
+            [("a", {"Description": "Чай", "PLU": 1, "Code": -1})],
+            {},
+            {},
+            set(),
+            issues=[issue],
+        )
+    assert [item.code for item in error.value.issues] == [
+        "price_ambiguous",
+        "item_code_invalid",
+    ]
+
+
+def test_price_skip_preserves_blocking_errors_and_warnings():
+    profile = replace(
+        profile_for_price("inline", upload_zero_price=False),
+        missing_price=MissingPrice.SKIP,
+        shorten_names=True,
+        shelf_life_field="Life",
+        shelf_life_unit="months",
+    )
+    row = {"Description": "Я" * 60, "PLU": 1, "Code": -1, "Life": 2}
+    with pytest.raises(odata.CatalogValidationError) as error:
+        odata.validate_products(profile, [("a", row)], {}, {}, set())
+    assert [(item.code, item.action) for item in error.value.issues] == [
+        ("item_code_invalid", "block"),
+        ("name_shortened", "warning"),
+        ("price_skipped", "skip"),
+        ("shelf_life_months_converted", "warning"),
+    ]
 
 
 def test_one_report_collects_multiple_bad_fields_and_duplicate_identifiers():

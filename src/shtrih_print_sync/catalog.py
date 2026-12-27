@@ -8,6 +8,32 @@ LABEL_LINE_LENGTH = 28
 LABEL_NAME_LENGTH = 2 * LABEL_LINE_LENGTH
 MAX_SHELF_LIFE_DAYS = 9999
 
+type IssueCode = Literal[
+    "sku_missing",
+    "sku_variant_only",
+    "sku_ambiguous",
+    "sku_selected_by_rule",
+    "sku_invalid",
+    "exchange_plu_missing",
+    "exchange_plu_ambiguous",
+    "plu_invalid",
+    "price_period_invalid",
+    "price_ambiguous",
+    "price_invalid",
+    "price_skipped",
+    "price_zero_substitution",
+    "selected_product_missing",
+    "product_key_invalid",
+    "item_code_invalid",
+    "duplicate_identifier",
+    "name_missing",
+    "name_invalid",
+    "name_shortened",
+    "shelf_life_invalid",
+    "shelf_life_months_converted",
+    "description_invalid",
+]
+
 
 @dataclass(frozen=True)
 class Product:
@@ -21,7 +47,7 @@ class Product:
 
 @dataclass(frozen=True)
 class CatalogIssue:
-    code: str
+    code: IssueCode
     field: str
     reason: str
     product: str
@@ -29,6 +55,43 @@ class CatalogIssue:
     value: str = ""
     action: Literal["block", "skip", "warning"] = "block"
     remedy: str = ""
+
+    @property
+    def category(self) -> Literal["assignment", "price", "product"]:
+        # Исчерпывающий разбор: новый код должен получить категорию при проверке типов.
+        match self.code:
+            case (
+                "sku_missing"
+                | "sku_variant_only"
+                | "sku_ambiguous"
+                | "sku_selected_by_rule"
+                | "sku_invalid"
+                | "exchange_plu_missing"
+                | "exchange_plu_ambiguous"
+                | "plu_invalid"
+            ):
+                return "assignment"
+            case (
+                "price_period_invalid"
+                | "price_ambiguous"
+                | "price_invalid"
+                | "price_skipped"
+                | "price_zero_substitution"
+            ):
+                return "price"
+            case (
+                "selected_product_missing"
+                | "product_key_invalid"
+                | "item_code_invalid"
+                | "duplicate_identifier"
+                | "name_missing"
+                | "name_invalid"
+                | "name_shortened"
+                | "shelf_life_invalid"
+                | "shelf_life_months_converted"
+                | "description_invalid"
+            ):
+                return "product"
 
     def message(self) -> str:
         identity = f"Товар «{self.product}»" if self.product else "Товар без названия"

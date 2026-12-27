@@ -684,6 +684,7 @@ class SettingsPage(QWidget):
         for policy in (
             self._profile_price_policies.missing,
             self._profile_price_policies.missing_sku,
+            self._profile_price_policies.multiple_sku,
             self._profile_price_policies.wrong_unit,
         ):
             policy.currentIndexChanged.connect(
@@ -2644,7 +2645,8 @@ class SettingsPage(QWidget):
         self._profile_price_policies.show_units(prices.get("entity") == UNF_PRICES)
         self._profile_price_policies.show_sku(
             resolved.get("code_source") == "unf_sku"
-            and not resolved.get("exchange_rule")
+            and not resolved.get("exchange_rule"),
+            exchange_rule=bool(resolved.get("exchange_rule")),
         )
 
     def _profile_source_changed(self) -> None:
@@ -3945,6 +3947,10 @@ class SettingsPage(QWidget):
             "allow_zero_price",
             "long_names",
         ]
+        if old_fields.get("exchange_rule") and old_fields.get(
+            "exchange_rule"
+        ) == new_fields.get("exchange_rule"):
+            fields.append("multiple_sku")
         if keep_products:
             fields.extend(
                 (
@@ -4074,6 +4080,8 @@ class SettingsPage(QWidget):
                 flat = resolve_profile(
                     {"source": source_id, "mapping": mapping_id}, self._mappings
                 )
+                if flat.get("exchange_rule"):
+                    flat["multiple_sku"] = "stop"
                 if retarget and existing is not None:
                     old_mapping = (
                         self._mappings.get(self._profile_mapping_key(key) or "")

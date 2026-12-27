@@ -1,13 +1,15 @@
 """Перенос настроек между кассами без паролей и служебных данных.
 
-Файл экспорта — обычный JSON с полем ``version``. Текущий формат (версия 5)
+Файл экспорта — обычный JSON с полем ``version``. Базовый формат (версия 5)
 хранит источники 1С в разделе ``sources``, технические соответствия полей 1С в
 разделе ``mappings`` и бизнес-ассортименты в ``profiles``. Каждый профиль явно
 ссылается на источник (``profile.source``) и соответствие
 (``profile.mapping``), причём источник профиля совпадает с источником
 соответствия. Версия 4 добавила правила отбора и цен, версия 5 — политику
 отсутствующего SKU и поля описания и срока годности в сопоставлениях.
-При импорте принимаются также форматы версий 1–4: одиночный ``source``
+Версия 6 добавляет необязательное поле профиля ``multiple_sku`` и выводится
+только для профилей с этим полем; без него экспорт остаётся версии 5.
+При импорте принимаются также форматы версий 1–5: одиночный ``source``
 версии 1 становится источником ``default``, а старые профили с техническими
 полями переносятся в ``mappings`` штатной миграцией конфигурации.
 
@@ -43,6 +45,7 @@ EXPORT_VERSION = 5
 MAPPING_EXPORT_VERSION = 3
 PROFILE_V4_EXPORT_VERSION = 4
 MAPPING_V5_EXPORT_VERSION = 5
+PROFILE_V6_EXPORT_VERSION = 6
 PREVIOUS_EXPORT_VERSION = 2
 LEGACY_EXPORT_VERSION = 1
 
@@ -137,6 +140,9 @@ PROFILE_V4_FIELDS: Schema = {
 PROFILE_V5_FIELDS: Schema = {
     "missing_sku": (_string, "строкой"),
 }
+PROFILE_V6_FIELDS: Schema = {
+    "multiple_sku": (_string, "строкой"),
+}
 PROFILE_SCHEMA: Schema = {
     "source": (_string, "строкой"),
     "mapping": (_string, "строкой"),
@@ -149,6 +155,7 @@ PROFILE_SCHEMA: Schema = {
     "price_kind_title": (_string, "строкой"),
     **PROFILE_V4_FIELDS,
     **PROFILE_V5_FIELDS,
+    **PROFILE_V6_FIELDS,
 }
 PROFILE_PRICES_SCHEMA: Schema = {
     "filter": (_string, "строкой"),
@@ -291,6 +298,15 @@ def _sanitized_profile(
         raise ValueError(
             f"Настройки ассортимента «{key}» требуют формата экспорта версии "
             f"{MAPPING_V5_EXPORT_VERSION}."
+        )
+    if (
+        version is not None
+        and version < PROFILE_V6_EXPORT_VERSION
+        and PROFILE_V6_FIELDS.keys() & profile.keys()
+    ):
+        raise ValueError(
+            f"Настройки ассортимента «{key}» требуют формата экспорта версии "
+            f"{PROFILE_V6_EXPORT_VERSION}."
         )
     result = _allowed(profile, PROFILE_SCHEMA, f"profiles.{key}")
     if "prices" in profile:
@@ -466,6 +482,7 @@ def _normalize(data: Mapping[str, object], version: int | None) -> dict[str, obj
         MAPPING_EXPORT_VERSION,
         PROFILE_V4_EXPORT_VERSION,
         EXPORT_VERSION,
+        PROFILE_V6_EXPORT_VERSION,
     }:
         _validate_canonical_shape(data)
         return normalize_mappings(normalize_sources(data))
@@ -548,7 +565,16 @@ def export_settings(data: Mapping[str, object], path: Path) -> None:
     # Экспорт не содержит ссылок на секреты, поэтому отдельно проверяем его
     # с синтетическими ссылками.
     parse_settings(_with_placeholder_refs(settings))
-    write_json(path, {"version": EXPORT_VERSION, **settings})
+    profiles = _mapping(settings.get("profiles"), "profiles")
+    version = (
+        PROFILE_V6_EXPORT_VERSION
+        if any(
+            isinstance(profile, Mapping) and "multiple_sku" in profile
+            for profile in profiles.values()
+        )
+        else EXPORT_VERSION
+    )
+    write_json(path, {"version": version, **settings})
 
 
 def read_settings_export(path: Path) -> dict[str, object]:
@@ -561,7 +587,7 @@ def read_settings_export(path: Path) -> dict[str, object]:
     ссылками ``source`` и ``mapping``, а также ``scales`` с
     ``SCALE_PASSWORD_REF``. Перед атомарным сохранением замените каждую
     заглушку каждого источника и весов на реальную уникальную ссылку и
-    запросите соответствующие секреты. Файлы версий 1–4 поддерживаются.
+    запросите соответствующие секреты. Файлы версий 1–6 поддерживаются.
     Локальные настройки функция не изменяет.
     """
     try:
@@ -583,6 +609,7 @@ def read_settings_export(path: Path) -> dict[str, object]:
         MAPPING_EXPORT_VERSION,
         PROFILE_V4_EXPORT_VERSION,
         EXPORT_VERSION,
+        PROFILE_V6_EXPORT_VERSION,
     }:
         raise ValueError("Файл настроек: неподдерживаемая версия экспорта.")
     settings = _with_placeholder_refs(_sanitized_settings(raw, version))

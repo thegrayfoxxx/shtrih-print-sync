@@ -30,6 +30,7 @@ from .config import (
     MAPPING_TECHNICAL_FIELDS,
     MissingPrice,
     MissingSku,
+    MultipleSku,
     load_price_policies,
 )
 from .icons import glyph_icon, icon_button
@@ -102,6 +103,7 @@ _OWN_PROFILE_FIELDS = frozenset(
         "upload_zero_price",
         "missing_price",
         "missing_sku",
+        "multiple_sku",
         "prices",
         "long_names",
         "selected_products",
@@ -144,6 +146,17 @@ class PricePolicyFields(QWidget):
         self.missing_sku.addItem("Пропустить товар", MissingSku.SKIP.value)
         self.missing_sku.setToolTip(MISSING_SKU_HELP)
         self.form.addRow("Если нет подходящего SKU", self.missing_sku)
+        self.multiple_sku = QComboBox()
+        self.multiple_sku.addItem("Остановить выгрузку", MultipleSku.STOP.value)
+        self.multiple_sku.addItem(
+            "Использовать единственное назначение ПЛУ", MultipleSku.ASSIGNED.value
+        )
+        self.multiple_sku.setToolTip(
+            "Если у товара несколько SKU без характеристики и партии, можно выбрать "
+            "SKU по единственному назначению ПЛУ в правиле УНФ. Общий SKU двух "
+            "товаров или несколько назначений всегда блокируют выгрузку."
+        )
+        self.form.addRow("Если у товара несколько SKU", self.multiple_sku)
         self.hint = QLabel()
         self.hint.setObjectName("subtitle")
         self.hint.setWordWrap(True)
@@ -185,8 +198,9 @@ class PricePolicyFields(QWidget):
     def show_units(self, visible: bool) -> None:
         self.form.setRowVisible(self.wrong_unit, visible)
 
-    def show_sku(self, visible: bool) -> None:
+    def show_sku(self, visible: bool, *, exchange_rule: bool = False) -> None:
         self.form.setRowVisible(self.missing_sku, visible)
+        self.form.setRowVisible(self.multiple_sku, exchange_rule)
 
     def load(self, profile: dict[str, object]) -> None:
         prices = profile.get("prices")
@@ -203,6 +217,7 @@ class PricePolicyFields(QWidget):
             QSignalBlocker(self.missing),
             QSignalBlocker(self.allow_zero),
             QSignalBlocker(self.missing_sku),
+            QSignalBlocker(self.multiple_sku),
         ):
             if legacy:
                 if zero_index < 0:
@@ -214,11 +229,24 @@ class PricePolicyFields(QWidget):
             self.missing_sku.setCurrentIndex(
                 max(0, self.missing_sku.findData(missing_sku))
             )
+            default = (
+                MultipleSku.ASSIGNED
+                if profile.get("exchange_rule")
+                else MultipleSku.STOP
+            )
+            policy = profile.get("multiple_sku", default.value)
+            self.multiple_sku.setCurrentIndex(
+                max(0, self.multiple_sku.findData(policy))
+            )
         self._legacy_zero = legacy
         self.wrong_unit.setCurrentIndex(1 if skip_wrong_unit else 0)
         self._missing_changed()
 
     def save_to(self, profile: dict[str, object]) -> None:
+        if profile.get("exchange_rule"):
+            profile["multiple_sku"] = self.multiple_sku.currentData()
+        else:
+            profile.pop("multiple_sku", None)
         profile.pop("upload_zero_price", None)
         if self._legacy_active():
             profile["missing_price"] = MissingPrice.ZERO.value
@@ -739,6 +767,7 @@ class ProfileWizard(QWidget):
             self.price_kind,
             self.price_policies.missing,
             self.price_policies.missing_sku,
+            self.price_policies.multiple_sku,
             self.price_policies.wrong_unit,
         ):
             combo.currentIndexChanged.connect(self.invalidate)
@@ -805,6 +834,7 @@ class ProfileWizard(QWidget):
             self.price_kind,
             self.price_policies.missing,
             self.price_policies.missing_sku,
+            self.price_policies.multiple_sku,
             self.price_policies.wrong_unit,
             *self.goods.values(),
             *self.external.values(),
@@ -1372,7 +1402,7 @@ class ProfileWizard(QWidget):
             else "ПЛУ и код этикетки берутся из SKU УНФ."
         )
         self.sku_hint.setVisible(not self.fixed_mapping and (use_sku or rule))
-        self.price_policies.show_sku(use_sku)
+        self.price_policies.show_sku(use_sku, exchange_rule=rule)
         self.external["product_key"].setEnabled(not use_sku)
         for role in ("plu", "code"):
             self.goods[role].setEnabled(not use_sku and not rule)
@@ -1816,6 +1846,12 @@ class ProfileWizard(QWidget):
                 "не заменяется нулём."
             )
         lines = [codes, f"Цена за кг: {price}"]
+        if profile.get("exchange_rule"):
+            lines.append(
+                "При нескольких SKU используется единственное назначение ПЛУ."
+                if profile.get("multiple_sku") == MultipleSku.ASSIGNED
+                else "При нескольких SKU выгрузка останавливается."
+            )
         groups = profile.get("product_groups")
         if isinstance(groups, list) and groups:
             subgroups = " с вложенными" if profile.get("include_subgroups") else ""
