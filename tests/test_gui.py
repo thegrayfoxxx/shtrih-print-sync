@@ -1685,6 +1685,100 @@ def test_admin_scale_map_routes_saved_bindings_without_writes(
         window.discard_and_close()
 
 
+@pytest.mark.parametrize("scenario", ["edited", "reverted", "closed"])
+def test_mapping_check_waits_for_previous_read(tmp_path, monkeypatch, qt, scenario):
+    storage = LocalSettings(tmp_path)
+    storage.set_admin_password("test-password")
+    write_json(storage.path, _canonical_two_source_config())
+    gate = Event()
+    started = Event()
+    calls = []
+
+    async def sample(db, proposal):
+        calls.append(proposal["title"])
+        if len(calls) == 1:
+            started.set()
+            assert gate.wait(timeout=10)
+            if scenario != "edited":
+                raise ValueError("Ошибка старой проверки")
+            return "Старый ответ"
+        return "Новый ответ"
+
+    monkeypatch.setattr("shtrih_print_sync.admin.open_source", lambda *_: nullcontext())
+    monkeypatch.setattr("shtrih_print_sync.admin.sample_mapping", sample)
+    window = OperatorWindow(storage, None)
+    window.show()
+    page = window.settings
+    schema = PublishedSchema(
+        {
+            "Catalog_Goods": {
+                "Description": "Edm.String",
+                "PLU": "Edm.Int32",
+                "Code": "Edm.Int32",
+                "Price": "Edm.Decimal",
+            }
+        },
+        {},
+    )
+
+    def open_dialog():
+        page._show_mapping_form(
+            schema, "shop_mapping", "shop", page._mappings["shop_mapping"]
+        )
+        dialog = page._mapping_dialog
+        assert dialog is not None
+        return dialog
+
+    def draft_status():
+        check = page._mapping_draft_check
+        return check[0] if check is not None else None
+
+    try:
+        window.nav_buttons[2].click()
+        page._auth_password.setText("test-password")
+        page._auth_button.click()
+        monkeypatch.setattr(page, "_snapshot_secrets", lambda: lambda _: "test")
+        dialog = open_dialog()
+        original = dialog.title_edit.text()
+        dialog.check_button.click()
+        wait_for(started.is_set)
+        assert page._running and dialog.title_edit.isEnabled()
+        if scenario == "closed":
+            dialog.reject()
+            assert page._mapping_dialog is None
+        else:
+            dialog.title_edit.setText("Правка")
+            if scenario == "reverted":
+                dialog.title_edit.setText(original)
+            assert not dialog.check_button.isEnabled()
+            assert not dialog.save_button.isEnabled()
+            assert "Дождитесь" in dialog.sample_success.text()
+            dialog.check_button.click()
+            dialog.save_button.click()
+            assert page._mapping_dialog is dialog
+        gate.set()
+        wait_for(lambda: not page._running)
+        assert calls == [original]
+        assert not page._mapping_error.text()
+        assert not page._status.text()
+        assert draft_status() is None
+        if scenario == "closed":
+            dialog = open_dialog()
+        assert dialog.check_button.isEnabled() and dialog.save_button.isEnabled()
+        assert not dialog.sample_error.text()
+        assert "Старый ответ" not in dialog.sample_success.text()
+        dialog.check_button.click()
+        wait_for(lambda: not page._running)
+        assert calls == [original, dialog.title_edit.text()]
+        assert dialog.sample_success.text() == "Новый ответ"
+        assert draft_status() == ScaleMapCheckStatus.PASSED
+        dialog.reject()
+    finally:
+        gate.set()
+        wait_for(lambda: not page._running)
+        window.discard_and_close()
+
+
 def test_admin_scale_map_marks_mapping_check_stale_after_saved_field_change(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qt: QApplication
 ) -> None:

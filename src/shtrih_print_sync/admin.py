@@ -2115,6 +2115,9 @@ class SettingsPage(QWidget):
     def _check_mapping_sample(
         self, dialog: MappingEditorDialog, source_id: str
     ) -> None:
+        if self._running:
+            dialog.show_sample_error("Дождитесь окончания текущей операции.")
+            return
         mapping_id = self._editing_mapping
         self._mapping_draft_proposal = None
         self._mapping_draft_check = None
@@ -2131,12 +2134,13 @@ class SettingsPage(QWidget):
                 return await sample_mapping(infobase, proposal)
 
         def still_current() -> bool:
-            if self._mapping_dialog is not dialog:
+            if self._mapping_dialog is not dialog or dialog.discard_stale_sample(
+                proposal
+            ):
+                self._status.clear()
+                self._set_error(self._mapping_error, "")
                 return False
-            try:
-                return dialog.proposal() == proposal
-            except ValueError:
-                return False
+            return True
 
         def complete(status: ScaleMapCheckStatus, message: str = "") -> None:
             timestamp = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
@@ -2153,22 +2157,16 @@ class SettingsPage(QWidget):
                 )
 
         def show(result: Any) -> None:
-            if self._mapping_dialog is not dialog:
-                return
             if not still_current():
-                dialog.clear_sample()
                 return
             self._status.clear()
             dialog.show_sample_result(result)
             complete(ScaleMapCheckStatus.PASSED)
 
         def failed() -> None:
-            if self._mapping_dialog is not dialog:
+            if not still_current():
                 return
             message = self._mapping_error.text()
-            if not still_current():
-                dialog.clear_sample()
-                return
             dialog.show_sample_error(message)
             complete(ScaleMapCheckStatus.FAILED, message)
 

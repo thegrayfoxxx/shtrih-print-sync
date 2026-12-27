@@ -1000,6 +1000,8 @@ class MappingEditorDialog(QDialog):
             prices if isinstance(prices, Mapping) else {}
         )
         self._loading = True
+        self._checking_sample = False
+        self._sample_stale = False
         self._accepted_mapping: dict[str, object] | None = None
         self.setWindowTitle(TITLE)
         self.setMinimumSize(460, 320)
@@ -1834,17 +1836,40 @@ class MappingEditorDialog(QDialog):
             self._set_validation_error("")
 
     def _sample_pending(self) -> None:
+        self._checking_sample = True
+        self._sample_stale = False
         self.sample_error.hide()
         self.sample_success.setText("Проверка полей…")
         self.sample_success.show()
+        self.check_button.setText("Проверка полей…")
         self.check_button.setEnabled(False)
+        self.save_button.setEnabled(False)
 
     def _finish_sample(self) -> None:
+        self._checking_sample = False
+        self.check_button.setText("Проверить поля")
         self.check_button.setEnabled(True)
+        self.save_button.setEnabled(True)
+
+    def discard_stale_sample(self, proposal: Mapping[str, object]) -> bool:
+        """Завершить проверку, если поля редактировались после её запуска."""
+        try:
+            if not self._sample_stale and self.proposal() == proposal:
+                return False
+        except ValueError:
+            pass  # После правки обязательное поле может оказаться пустым.
+        self._finish_sample()
+        self.sample_success.setText("Поля изменены. Проверьте их ещё раз.")
+        return True
 
     def clear_sample(self) -> None:
         """Убрать устаревший результат проверки после изменения полей."""
-        self._finish_sample()
+        if self._checking_sample:
+            self._sample_stale = True
+            self.sample_success.setText(
+                "Поля изменены. Дождитесь окончания проверки и проверьте их ещё раз."
+            )
+            return
         self.sample_success.hide()
         self.sample_error.hide()
         self.sample_success.clear()
@@ -1875,6 +1900,8 @@ class MappingEditorDialog(QDialog):
         self.scroll_area.ensureWidgetVisible(self.sample_error)
 
     def _check_fields(self) -> None:
+        if self._checking_sample:
+            return
         try:
             self.proposal()
         except ValueError as error:
@@ -1886,6 +1913,8 @@ class MappingEditorDialog(QDialog):
         self.sample_requested.emit()
 
     def accept(self) -> None:
+        if self._checking_sample:
+            return
         try:
             mapping = self.proposal()
         except ValueError as error:
