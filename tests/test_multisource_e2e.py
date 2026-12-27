@@ -119,6 +119,7 @@ def odata_source(
     password: str,
     sku_rows: list[dict[str, object]] | None = None,
     price_rows: list[dict[str, object]] | None = None,
+    changed_products: list[dict[str, object]] | None = None,
 ) -> Generator[ODataFixture]:
     state = ODataFixture(username, password, products)
 
@@ -179,9 +180,13 @@ def odata_source(
                         selected = query["$select"][0].split(",")
                         rows = [{key: row[key] for key in selected} for row in rows]
                 skip = int(query.get("$skip", ["0"])[0])
-                body = (
-                    str(len(rows)) if is_count else json.dumps({"value": rows[skip:]})
-                )
+                if is_count:
+                    body = str(len(rows))
+                else:
+                    top = int(query["$top"][0])
+                    body = json.dumps({"value": rows[skip : skip + top]})
+                    if entity == "Catalog_Goods" and changed_products is not None:
+                        state.products = changed_products
             data = body.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Length", str(len(data)))
@@ -444,6 +449,63 @@ profile = "warehouse_vegetables"
 """,
         encoding="utf-8",
     )
+
+
+def test_changed_page_blocks_only_affected_profile(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(odata, "PAGE_SIZE", 1)
+    monkeypatch.setattr(jobs, "operation_lock", lambda _name: nullcontext())
+    with (
+        socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as trap,
+        odata_source(
+            [dict(SHOP_PRODUCT), dict(WAREHOUSE_PRODUCT)],
+            changed_products=[
+                dict(SHOP_PRODUCT, Price="50.00"),
+                dict(WAREHOUSE_PRODUCT),
+            ],
+            username="shop-user",
+            password="shop-password",
+        ) as shop,
+        odata_source(
+            [dict(WAREHOUSE_PRODUCT)],
+            username="warehouse-user",
+            password="warehouse-password",
+        ) as warehouse,
+    ):
+        trap.bind(("127.0.0.1", 0))
+        path = tmp_path / "config.toml"
+        write_multisource_config(
+            path, shop=shop, warehouse=warehouse, emulator_port=trap.getsockname()[1]
+        )
+        settings = load_settings(path)
+        secrets = {
+            **UNF_SECRETS,
+            "WAREHOUSE_ODATA_USER": "warehouse-user",
+            "WAREHOUSE_ODATA_PASSWORD": "warehouse-password",
+        }
+        prepared = asyncio.run(
+            jobs.prepare_upload(settings, ["counter", "backroom"], secrets.__getitem__)
+        )
+        other = prepared["warehouse_vegetables"]
+        assert (
+            not isinstance(other, str)
+            and other.products[0].price_kopecks == FAILED_PRICE
+        )
+        outcomes = []
+        jobs.run_scales(
+            settings,
+            ["counter"],
+            "sync",
+            secrets.__getitem__,
+            lambda _: None,
+            outcomes.append,
+            prepared=prepared,
+            diagnostics_directory=tmp_path,
+        )
+        (outcome,) = outcomes
+        assert not outcome.ok and "изменились во время чтения" in outcome.message
+        trap.setblocking(False)
+        with pytest.raises(BlockingIOError):
+            trap.recvfrom(4096)
 
 
 @requires_emulator

@@ -90,36 +90,48 @@ async def read_rows(
     if not metadata.keys:
         raise ValueError(f"{entity}: у ресурса нет ключей для постраничного чтения.")
 
-    raw_count = await infobase.get(f"{entity}/$count", odata_filter=odata_filter)
-    if type(raw_count) is not int or raw_count < 0:
-        raise ValueError(f"{entity}: 1С не вернула количество записей.")
     extra_fields: list[str] = []
     for group in optional_fields:
         if available.issuperset(group):
             extra_fields.extend(group)
     selected = tuple(dict.fromkeys((*metadata.keys, *fields, *extra_fields)))
-    rows: list[Row] = []
-    seen: set[tuple[object, ...]] = set()
-    while len(rows) < raw_count:
+    order = ",".join(metadata.keys)
+
+    async def count() -> int:
+        result = await infobase.get(f"{entity}/$count", odata_filter=odata_filter)
+        if type(result) is not int or result < 0:
+            raise ValueError(f"{entity}: 1С не вернула количество записей.")
+        return result
+
+    total = await count()
+
+    async def read_page(offset: int) -> list[Row]:
         page = await infobase.get(
             entity,
             select=selected,
             odata_filter=odata_filter,
-            orderby=",".join(metadata.keys),
-            skip=len(rows),
+            orderby=order,
+            skip=offset,
             top=PAGE_SIZE,
         )
         if not isinstance(page, dict) or not isinstance(
             value := page.get("value"), list
         ):
             raise ValueError(f"{entity}: некорректный ответ 1С.")
-        if not value or len(rows) + len(value) > raw_count:
+        if not value or offset + len(value) > total:
             raise ValueError(
                 f"{entity}: количество записей изменилось во время чтения."
             )
         for row in value:
             if not isinstance(row, dict) or any(field not in row for field in selected):
                 raise ValueError(f"{entity}: 1С не вернула все запрошенные поля.")
+        return value
+
+    rows: list[Row] = []
+    seen: set[tuple[object, ...]] = set()
+    pages = 0
+    while len(rows) < total:
+        for row in await read_page(len(rows)):
             keys = tuple(row[key] for key in metadata.keys)
             if (
                 any(type(key) not in (str, int, float, bool) for key in keys)
@@ -130,6 +142,30 @@ async def read_rows(
                 )
             seen.add(keys)
             rows.append(row)
+        pages += 1
+
+    if pages <= 1:
+        return rows
+
+    # $skip может пропустить товар при замене строк без изменения $count.
+    # Сравниваем по позиции в порядке ключей, независимо от размеров страниц.
+    seen.clear()
+    if await count() != total:
+        raise ValueError(f"{entity}: количество записей изменилось во время чтения.")
+    offset = 0
+    while offset < total:
+        for current in await read_page(offset):
+            previous = rows[offset]
+            if any(
+                type(current[field]) is not type(previous[field])
+                or current[field] != previous[field]
+                for field in selected
+            ):
+                raise ValueError(
+                    f"{entity}: данные 1С изменились во время чтения. "
+                    "Повторите подготовку после завершения изменений в 1С."
+                )
+            offset += 1
     return rows
 
 

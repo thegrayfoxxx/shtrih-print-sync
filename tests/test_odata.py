@@ -127,7 +127,7 @@ def test_catalog_does_not_stop_on_short_page(send_second: bool) -> None:
         finally:
             server.shutdown()
             worker.join()
-    assert offsets == [0, 1]
+    assert offsets == ([0, 1, 0, 1] if send_second else [0, 1])
 
 
 @pytest.mark.parametrize(
