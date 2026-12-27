@@ -1,14 +1,25 @@
-from collections.abc import Awaitable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from itertools import batched
 from typing import Protocol
 
 from python_1c_odata import Infobase
 
+from ...domain.settings import Source
 from ...domain.values import Row
 
 DEFAULT_PAGE_SIZE = 200
 PAGE_SIZE = DEFAULT_PAGE_SIZE
+
+
+def open_source(source: Source, get_secret: Callable[[str], str]) -> Infobase:
+    return Infobase(
+        source.server,
+        source.publication,
+        get_secret(source.username_env),
+        get_secret(source.password_env),
+        timeout=20,
+    )
 
 
 async def _odata_response[T](request: Awaitable[T]) -> T:

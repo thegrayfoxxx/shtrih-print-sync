@@ -1,10 +1,8 @@
 """Сборка проверенных моделей из отдельных разделов настроек."""
 
 from collections.abc import Mapping
-from functools import cache
 from ipaddress import IPv4Address
 from uuid import UUID
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from ...catalog import bounded_integer
 from ...domain.settings import (
@@ -23,6 +21,7 @@ from ...domain.settings import (
     ScaleTransport,
     Source,
 )
+from ...domain.timezones import iana_timezone as iana_timezone
 from ...domain.validation import (
     flag,
     identifier,
@@ -32,18 +31,6 @@ from ...domain.validation import (
     required,
     section,
 )
-
-
-@cache
-def iana_timezone(name: str) -> ZoneInfo:
-    """Часовой пояс IANA для дат цен без смещения."""
-    try:
-        return ZoneInfo(name)
-    except (ZoneInfoNotFoundError, ValueError):
-        raise ValueError(
-            f"«source.timezone»: неизвестный часовой пояс «{name}». "
-            "Укажите название IANA, например Europe/Moscow."
-        ) from None
 
 
 def load_timezone(table: Mapping[str, object]) -> str | None:

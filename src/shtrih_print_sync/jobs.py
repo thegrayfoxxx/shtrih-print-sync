@@ -13,6 +13,7 @@ from aiohttp import ClientError
 from filelock import FileLock
 from python_1c_odata import Infobase, ODataError
 
+from .application import preparation
 from .application.results import (
     Action,
     Outcome,
@@ -26,6 +27,7 @@ from .application.results import (
 from .catalog import CatalogResult
 from .config import DEFAULT_SOURCE_ID, Profile, Scale, Settings, Source
 from .diagnostics import Trace, error_summary, step
+from .infrastructure.odata.client import open_source
 from .odata import (
     product_group_paths,
     product_key,
@@ -66,16 +68,6 @@ def operation_lock(name: str) -> FileLock:
     directory = data_dir()
     directory.mkdir(parents=True, exist_ok=True)
     return FileLock(directory / f"{name}.lock", timeout=0)
-
-
-def open_source(source: Source, get_secret: SecretReader) -> Infobase:
-    return Infobase(
-        source.server,
-        source.publication,
-        get_secret(source.username_env),
-        get_secret(source.password_env),
-        timeout=20,
-    )
 
 
 def _safe_source_name(text: str) -> bool:
@@ -232,79 +224,44 @@ async def prepare_profiles(
     *,
     trace: Trace | None = None,
 ) -> dict[str, PreparationResult]:
-    profiles = list(dict.fromkeys(keys))
-    cutoff = datetime.now(UTC)
-    grouped: dict[str, list[str]] = {}
-    for key in profiles:
-        source_id = settings.profiles[key].source_id
-        grouped.setdefault(source_id, []).append(key)
+    def missing(message: str) -> None:
+        if trace is not None:
+            trace.note(f"Подготовка ассортимента: {message}", level="ERROR")
 
-    catalogs: dict[str, PreparationResult] = {}
-    for source_id, profile_keys in grouped.items():
-        source = settings.sources.get(source_id)
-        if source is None:
-            message = f"Не найден источник «{source_id}»."
-            if trace is not None:
-                trace.note(f"Подготовка ассортимента: {message}", level="ERROR")
-            for key in profile_keys:
-                catalogs[key] = PreparationError("source", source_id, key, message)
-            continue
+    async def read(
+        session: Infobase, key: str, profile: Profile, source: Source, cutoff: datetime
+    ) -> CatalogResult:
+        diagnostic = source_diagnostic_label(source, profile.source_id)
+        with step(trace, f"Чтение ассортимента «{key}» (источник {diagnostic})"):
+            return await read_catalog(
+                session, profile, trace=trace, timezone=source.timezone, cutoff=cutoff
+            )
+
+    def describe(
+        source: Source, source_id: str, key: str | None, error: Exception
+    ) -> str:
         diagnostic = source_diagnostic_label(source, source_id)
-        try:
-            async with open_source(source, get_secret) as infobase:
-                for key in profile_keys:
-                    try:
-                        with step(
-                            trace,
-                            f"Чтение ассортимента «{key}» (источник {diagnostic})",
-                        ):
-                            catalogs[key] = await read_catalog(
-                                infobase,
-                                settings.profiles[key],
-                                trace=trace,
-                                timezone=source.timezone,
-                                cutoff=cutoff,
-                            )
-                    except SOURCE_ERRORS as error:
-                        catalogs[key] = PreparationError(
-                            "catalog",
-                            source_id,
-                            key,
-                            source_error_message(source, error, source_id=source_id),
-                        )
-                        if trace is not None:
-                            trace.note(
-                                f"Профиль «{key}» (источник {diagnostic}): "
-                                f"{error_summary(error)}.",
-                                level="ERROR",
-                            )
-                    except Exception as error:
-                        catalogs[key] = PreparationError(
-                            "catalog",
-                            source_id,
-                            key,
-                            unexpected_error(
-                                f"Чтение ассортимента ({diagnostic})", error, trace
-                            ),
-                        )
-        except SOURCE_ERRORS as error:
-            message = source_error_message(source, error, source_id=source_id)
-            if trace is not None:
-                trace.note(
-                    f"Сеанс источника {diagnostic}: {error_summary(error)}.",
-                    level="ERROR",
-                )
-            for key in profile_keys:
-                catalogs.setdefault(
-                    key, PreparationError("session", source_id, key, message)
-                )
-        except Exception as error:
-            message = unexpected_error(f"Сеанс 1С ({diagnostic})", error, trace)
-            for key in profile_keys:
-                catalogs.setdefault(
-                    key, PreparationError("session", source_id, key, message)
-                )
-    return {key: catalogs[key] for key in profiles}
+        if not isinstance(error, SOURCE_ERRORS):
+            stage = "Сеанс 1С" if key is None else "Чтение ассортимента"
+            return unexpected_error(f"{stage} ({diagnostic})", error, trace)
+        if trace is not None:
+            stage = (
+                f"Сеанс источника {diagnostic}"
+                if key is None
+                else f"Профиль «{key}» (источник {diagnostic})"
+            )
+            trace.note(f"{stage}: {error_summary(error)}.", level="ERROR")
+        return source_error_message(source, error, source_id=source_id)
+
+    return await preparation.prepare_profiles(
+        settings,
+        keys,
+        cutoff=datetime.now(UTC),
+        connect=lambda source: open_source(source, get_secret),
+        read=read,
+        describe=describe,
+        missing=missing,
+    )
 
 
 async def prepare_upload(

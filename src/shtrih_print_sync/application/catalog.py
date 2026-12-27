@@ -6,13 +6,13 @@ from datetime import UTC, datetime
 from functools import partial
 from typing import Protocol
 
-from ..config import iana_timezone
 from ..diagnostics import Trace, step
 from ..domain.catalog import CatalogIssue, CatalogResult
 from ..domain.groups import catalog_entries, check_selected_products
 from ..domain.pricing import price_period, select_prices
 from ..domain.products import validate_products
 from ..domain.settings import MultipleSku, Prices, Profile
+from ..domain.timezones import iana_timezone
 from ..domain.unf import assigned_codes, index_skus, sku_codes, wrong_price_units
 from ..domain.values import Row
 

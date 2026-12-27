@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from enum import IntEnum
 from typing import Literal
 
-from ..catalog import CatalogIssue, CatalogResult, CatalogSummary, Product
+from ..domain.catalog import CatalogIssue, CatalogResult, CatalogSummary, Product
 
 type Action = Literal["check", "sync"]
 type HistoryAction = Literal["check", "sync", "prepare"]
