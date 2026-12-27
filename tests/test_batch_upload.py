@@ -158,6 +158,73 @@ class FakeScale:
         )
 
 
+@pytest.mark.parametrize("description", ["Новый состав", ""])
+def test_shared_message_blocks_plan_and_both_upload_modes(monkeypatch, description):
+    products = [
+        Product(1, 101, "Сыр", 12000, description=description),
+        Product(2, 102, "Молоко", 9000, description=None),
+    ]
+    fake = FakeScale(
+        replace(scale_module.planned_product(product), message_number=1)
+        for product in products
+    )
+    fake.messages[1, 1] = "Прежний состав"
+    monkeypatch.setattr(scale_module, "open_scale", lambda *_: nullcontext(fake))
+    device = replace(DEVICE, fast_load=True, upload_descriptions=True)
+    plan = scale_module.plan_scale(device, "1234", products)
+    assert [entry.status for entry in plan] == ["conflict", "unchanged"]
+    assert "отдельная ячейка" in plan[0].reason
+    for upload in (scale_module.upload_scale, scale_module.upload_scale_batch):
+        with pytest.raises(scale_module.UploadError, match="отдельная ячейка") as exc:
+            upload(device, "1234", products)
+        assert exc.value.result.not_sent == 2
+    assert fake.events == []
+    assert fake.messages == {(1, 1): "Прежний состав"}
+
+
+@pytest.mark.parametrize(
+    "upload", [scale_module.upload_scale, scale_module.upload_scale_batch]
+)
+def test_message_timeout_reopens_session_before_writing(monkeypatch, upload):
+    first, second = FakeScale(), FakeScale()
+    first.read_message_line = Mock(side_effect=ResponseTimeoutError())
+    clients = iter([first, second])
+    monkeypatch.setattr(
+        scale_module, "open_scale", lambda *_: nullcontext(next(clients))
+    )
+    device = replace(DEVICE, upload_descriptions=True, udp_read_retries=1)
+    product = Product(1, 101, "Сыр", 12000, description="Состав")
+    assert upload(device, "1234", [product]).written == 1
+    assert not first.events and not first.messages
+    assert second.messages == {(1, 1): "Состав"}
+    assert second.records[1].message_number == 1
+
+
+@pytest.mark.parametrize(
+    "command, code, absent",
+    [
+        ("read_extended_plu", 139, True),
+        ("read_extended_plu", 140, True),
+        ("read_extended_plu", 156, False),
+        ("find_plu_by_item_code", 139, True),
+        ("find_plu_by_item_code", 140, False),
+        ("find_plu_by_item_code", 156, True),
+    ],
+)
+def test_absent_codes_depend_on_command(monkeypatch, command, code, absent):
+    fake = FakeScale()
+    monkeypatch.setattr(fake, command, Mock(side_effect=DeviceError(command, code)))
+    monkeypatch.setattr(scale_module, "open_scale", lambda *_: nullcontext(fake))
+    products = [Product(1, 101, "Сыр", 12000)]
+    device = replace(DEVICE, verify_item_code=True)
+    if absent:
+        assert scale_module.plan_scale(device, "1234", products)[0].status == "new"
+    else:
+        with pytest.raises(scale_module.ScaleError, match=f"код {code}"):
+            scale_module.plan_scale(device, "1234", products)
+    assert not fake.events
+
+
 @pytest.mark.parametrize("batch", [False, True])
 @pytest.mark.parametrize("verify_plu", [False, True])
 @pytest.mark.parametrize("verify_messages", [False, True])
