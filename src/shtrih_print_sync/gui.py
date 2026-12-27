@@ -1505,6 +1505,7 @@ class OperatorWindow(QMainWindow):
         if self._install_target is not None and self._version is not None:
             cleanup_old_installers(self._data_directory, self._version)
         self._update: Update | None = None
+        self._updates_closed = False
         self._update_job: Future[ReleaseCheck] | None = None
         self._notes_job: Future[str] | None = None
         self._check_started = 0.0
@@ -1558,6 +1559,9 @@ class OperatorWindow(QMainWindow):
         self._refresh_update_link()
 
     def check_background_updates(self) -> None:
+        if self._updates_closed or not self._update_preferences.background:
+            self._background_update_timer.stop()
+            return
         self._background_update_timer.start(UPDATE_CHECK_INTERVAL_MS)
         if self._update_job is not None or self._download_job is not None:
             return
@@ -1578,7 +1582,11 @@ class OperatorWindow(QMainWindow):
         self.check_updates()
 
     def check_updates(self) -> None:
-        if self._update_job is not None or self._download_job is not None:
+        if (
+            self._updates_closed
+            or self._update_job is not None
+            or self._download_job is not None
+        ):
             return
         if not self._version or not VERSION.fullmatch(self._version):
             message = "Не удалось определить текущую версию."
@@ -1602,8 +1610,19 @@ class OperatorWindow(QMainWindow):
         assert self._version is not None
         update = check.release.update_for(self._version)
         if update != self._update:
+            # Запущенные задачи могут завершиться позже. Их результаты и очередь
+            # прогресса относятся только к предыдущему выпуску.
+            self._download_events = SimpleQueue()
+            self._download_job = None
+            self._notes_job = None
+            self._verifying_installer = False
             self._downloaded_installer = None
             self._manual_install = False
+            self._confirmed_retry_loss = None
+            self._auto_install_after = 0.0
+            self._notes_text.clear()
+            if self._notes_dialog.isVisible():
+                self._notes_dialog.reject()
         self._update = update
         if update is None:
             message = "Новых стабильных версий нет."
@@ -1651,6 +1670,8 @@ class OperatorWindow(QMainWindow):
         self.settings.set_update_diagnostics("\n".join(lines))
 
     def collect_update(self) -> None:
+        if self._updates_closed:
+            return
         notes = self._notes_job
         if notes is not None and notes.done():
             self._notes_job = None
@@ -1747,6 +1768,8 @@ class OperatorWindow(QMainWindow):
         )
 
     def _refresh_update_link(self) -> None:
+        if self._updates_closed:
+            return
         available = self._update is not None
         enabled = available and self.exchange.job is None and not self.settings_busy
         notice = (
@@ -1827,7 +1850,7 @@ class OperatorWindow(QMainWindow):
 
     def show_release_notes(self) -> None:
         update = self._update
-        if update is None or self._notes_job is not None:
+        if self._updates_closed or update is None or self._notes_job is not None:
             return
         self._notes_dialog.setWindowTitle(f"Что нового в версии {update.version}")
         self._notes_text.setPlainText("Загружаем список изменений…")
@@ -1839,7 +1862,8 @@ class OperatorWindow(QMainWindow):
         self._refresh_update_link()
 
     def install_update(self) -> None:
-        if self._update is None or self._install_target is None:
+        update = self._update
+        if self._updates_closed or update is None or self._install_target is None:
             return
         retry = self.exchange.pending_retry()
         if retry is not None:
@@ -1853,7 +1877,7 @@ class OperatorWindow(QMainWindow):
             )
             message.setStandardButtons(yes | no)
             message.setDefaultButton(no)
-            if message.exec() != yes:
+            if message.exec() != yes or self._updates_closed or self._update != update:
                 self._manual_install = False
                 self._confirmed_retry_loss = None
                 self._refresh_update_link()
@@ -1869,7 +1893,8 @@ class OperatorWindow(QMainWindow):
     def try_install_update(self) -> None:
         update, target = self._update, self._install_target
         if (
-            update is None
+            self._updates_closed
+            or update is None
             or target is None
             or self._download_job is not None
             or self._update_job is not None
@@ -1918,7 +1943,8 @@ class OperatorWindow(QMainWindow):
     def _launch_verified_update(self, installer: Path) -> None:
         target, update = self._install_target, self._update
         if (
-            target is None
+            self._updates_closed
+            or target is None
             or update is None
             or self._version is None
             or not (self._manual_install or self._auto_install_enabled())
@@ -2067,6 +2093,7 @@ class OperatorWindow(QMainWindow):
             self.close_discard.show()
         else:
             self.exchange.executor.shutdown(wait=False)
+            self._updates_closed = True
             self._update_timer.stop()
             self._background_update_timer.stop()
             self._install_timer.stop()

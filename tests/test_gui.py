@@ -3575,6 +3575,92 @@ def test_install_protects_retry_after_failed_job(tmp_path, monkeypatch, qt, manu
             window.discard_and_close()
 
 
+@pytest.mark.parametrize(
+    "operation",
+    ["download", "verify", "notes", "close", "later", "disable", "portable"],
+)
+def test_update_job_cannot_apply_after_state_change(
+    tmp_path, monkeypatch, qt, operation
+):
+    entered, finish = Event(), Event()
+    launched = []
+    installer = tmp_path / "old.exe"
+    monkeypatch.setattr(
+        "shtrih_print_sync.gui.installer_target",
+        lambda: None if operation == "portable" else tmp_path,
+    )
+    monkeypatch.setattr("shtrih_print_sync.gui.installed_version", lambda: "0.2.6")
+    monkeypatch.setattr("shtrih_print_sync.gui.operation_lock", lambda _: nullcontext())
+    monkeypatch.setattr(
+        "shtrih_print_sync.gui.launch_installer", lambda *args: launched.append(args)
+    )
+
+    async def download(*args, **kwargs):
+        entered.set()
+        assert finish.wait(5)
+        if "on_progress" in kwargs:
+            kwargs["on_progress"](UpdateProgress("OLD PROGRESS"))
+        return installer
+
+    async def notes(*args):
+        entered.set()
+        assert finish.wait(5)
+        return "OLD NOTES"
+
+    monkeypatch.setattr("shtrih_print_sync.gui.download_update", download)
+    monkeypatch.setattr("shtrih_print_sync.gui.verify_downloaded_update", download)
+    monkeypatch.setattr("shtrih_print_sync.gui.read_release_notes", notes)
+    window = OperatorWindow(LocalSettings(tmp_path), None)
+    window.show()
+    try:
+        window._update_preferences = replace(
+            window._update_preferences, background=True, auto_install=True
+        )
+        window._show_update_check(
+            CachedReleaseCheck(int(time.time()), ReleaseCheck("0.2.7", 302))
+        )
+        if operation == "notes":
+            window.show_release_notes()
+        else:
+            if operation != "download":
+                window._downloaded_installer = installer
+            window.try_install_update()
+        if operation == "portable":
+            window.install_update()
+            assert window._download_job is None and not entered.is_set()
+            return
+        wait_for(entered.is_set)
+        if operation == "later":
+            window.defer_update()
+        elif operation == "disable":
+            window._update_preferences = replace(
+                window._update_preferences, background=False
+            )
+            window.check_background_updates()
+            assert not window._background_update_timer.isActive()
+        elif operation == "close":
+            window.discard_and_close()
+        else:
+            window._show_update_check(
+                CachedReleaseCheck(int(time.time()), ReleaseCheck("0.2.8", 302))
+            )
+        finish.set()
+        window._update_executor.shutdown(wait=True)
+        window.collect_update()
+        assert not launched and not window._update_timer.isActive()
+        if operation in ("download", "verify", "notes"):
+            assert window._downloaded_installer is None
+            assert "0.2.8" in window.update_message.text()
+            assert "OLD NOTES" not in window._notes_text.toPlainText()
+            assert not window._notes_dialog.isVisible()
+            assert window.update_install.isEnabled()
+        else:
+            assert not window._install_timer.isActive()
+    finally:
+        finish.set()
+        window.discard_and_close()
+
+
 @pytest.mark.parametrize("failure", ["write", "launch", "broken"])
 def test_handoff_blocks_automatic_retry(tmp_path, monkeypatch, qt, failure):
     launched = []
