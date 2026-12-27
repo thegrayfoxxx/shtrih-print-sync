@@ -198,8 +198,8 @@ def test_retry_selects_only_failed_scales(
             )
 
     catalog = prepared["retail"]
-    monkeypatch.setattr("shtrih_print_sync.gui.prepare_upload", prepare)
-    monkeypatch.setattr("shtrih_print_sync.gui.run_scales", exchange)
+    monkeypatch.setattr("shtrih_print_sync.ui.exchange.prepare_upload", prepare)
+    monkeypatch.setattr("shtrih_print_sync.ui.exchange.run_scales", exchange)
     monkeypatch.setattr(
         "shtrih_print_sync.admin.operation_lock", lambda _name: nullcontext()
     )
@@ -270,11 +270,11 @@ def test_retry_selects_only_failed_scales(
         back.setCheckState(Qt.CheckState.Unchecked)
         assert not app.retry_button.isEnabled()
         assert not app.write_summary
-        assert "повтор" in window._install_wait_reason()
+        assert "повтор" in window.updates._install_wait_reason()
         back.setCheckState(Qt.CheckState.Checked)
         app.retry_button.click()
         wait_for(lambda: app.job is None)
-        assert not window._install_wait_reason()
+        assert not window.updates._install_wait_reason()
         assert len(runs) == 2 and runs[1] == ["back"]
         assert len(preparations) == 3
         assert not app.retry_button.isEnabled()
@@ -511,7 +511,7 @@ def test_write_summary_separates_assortments_and_excludes_failed_scales(
                 )
             )
 
-    monkeypatch.setattr("shtrih_print_sync.gui.run_scales", exchange)
+    monkeypatch.setattr("shtrih_print_sync.ui.exchange.run_scales", exchange)
     try:
         page.upload_button.click()
         wait_for(lambda: page.job is None)
@@ -575,8 +575,8 @@ def test_stale_retry_prepares_all_original_scales_instead_of_writing_old_prices(
                 )
             )
 
-    monkeypatch.setattr("shtrih_print_sync.gui.prepare_upload", prepare)
-    monkeypatch.setattr("shtrih_print_sync.gui.run_scales", exchange)
+    monkeypatch.setattr("shtrih_print_sync.ui.exchange.prepare_upload", prepare)
+    monkeypatch.setattr("shtrih_print_sync.ui.exchange.run_scales", exchange)
     try:
         page.select_all()
         page.upload_button.click()
@@ -627,8 +627,8 @@ def test_scale_group_only_selects_enabled_devices_until_upload_is_pressed(
         writes.append(keys)
         on_result(Outcome("front", "front", OutcomeStatus.SUCCESS, "Тест"))
 
-    monkeypatch.setattr("shtrih_print_sync.gui.prepare_upload", prepare)
-    monkeypatch.setattr("shtrih_print_sync.gui.run_scales", exchange)
+    monkeypatch.setattr("shtrih_print_sync.ui.exchange.prepare_upload", prepare)
+    monkeypatch.setattr("shtrih_print_sync.ui.exchange.run_scales", exchange)
     try:
         assert page.selected_keys() == []
         found = page.scale_group.findData("counter")
@@ -2578,8 +2578,8 @@ def test_stop_upload_button_is_visible_only_during_sync_write(
                 )
             )
 
-    monkeypatch.setattr("shtrih_print_sync.gui.prepare_upload", prepare)
-    monkeypatch.setattr("shtrih_print_sync.gui.run_scales", exchange)
+    monkeypatch.setattr("shtrih_print_sync.ui.exchange.prepare_upload", prepare)
+    monkeypatch.setattr("shtrih_print_sync.ui.exchange.run_scales", exchange)
     page.show()
     try:
         button = page.stop_upload_button
@@ -2685,8 +2685,8 @@ def test_stop_after_current_weights_marks_remaining_unprocessed_and_resumes_fres
         finally:
             write_release.set()
 
-    monkeypatch.setattr("shtrih_print_sync.gui.prepare_upload", prepare)
-    monkeypatch.setattr("shtrih_print_sync.gui.run_scales", exchange)
+    monkeypatch.setattr("shtrih_print_sync.ui.exchange.prepare_upload", prepare)
+    monkeypatch.setattr("shtrih_print_sync.ui.exchange.run_scales", exchange)
     page.show()
     try:
         page.select_all()
@@ -3231,7 +3231,7 @@ def test_prepare_records_trace_reference_not_report(
         trace.note("Подготовка проверена")
         return prepared
 
-    monkeypatch.setattr("shtrih_print_sync.gui.prepare_upload", prepare)
+    monkeypatch.setattr("shtrih_print_sync.ui.exchange.prepare_upload", prepare)
     page = ExchangePage(storage, history)
     try:
         result, reference = page._prepare(settings, ["front"], storage.get_secret)
@@ -3290,10 +3290,36 @@ def test_diagnostics_settings_persist_from_gui(
         window.discard_and_close()
 
 
+def test_navigation_and_close_wait_for_settings_operation(tmp_path, qt):
+    window = OperatorWindow(LocalSettings(tmp_path), None)
+    window.show()
+    try:
+        window.activateWindow()
+        wait_for(window.isActiveWindow)
+        window.navigate(2)
+        window.settings_busy_changed(True)
+        window.navigate(1)
+        assert window.pages.currentWidget() is window.settings
+        assert not window.close()
+        assert window.close_notice.isVisible()
+        assert not window.updates._updates_closed
+        window.settings_busy_changed(False)
+        window.navigate(1)
+        assert window.pages.currentWidget() is window.journal
+        assert window.journal.search.hasFocus()
+    finally:
+        window.settings_busy_changed(False)
+        window.discard_and_close()
+    assert window.updates._updates_closed
+    assert not window.updates._background_update_timer.isActive()
+
+
 def test_offline_help_keyboard_navigation_and_version(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qt: QApplication
 ) -> None:
-    monkeypatch.setattr("shtrih_print_sync.gui.installed_version", lambda: "0.2.8")
+    monkeypatch.setattr(
+        "shtrih_print_sync.ui.window.installed_version", lambda: "0.2.8"
+    )
     storage = LocalSettings(tmp_path)
     storage.set_admin_password("test-password")
     config = _diagnostics_settings_data()
@@ -3311,7 +3337,7 @@ def test_offline_help_keyboard_navigation_and_version(
         assert window.help_page.version_label.text() == "Установленная версия: 0.2.8"
         assert window.help_page.scroll_area.hasFocus()
         assert not window.settings._unlocked
-        assert window._update_job is None
+        assert window.updates._update_job is None
 
         QTest.keyClick(window, Qt.Key.Key_2, Qt.KeyboardModifier.ControlModifier)
         assert window.pages.currentWidget() is window.journal
@@ -3351,15 +3377,15 @@ def test_unexpected_background_errors_do_not_expose_payload(tmp_path, qt):
         page._copy_last_report()
         text = qt.clipboard().text()
         assert "Чтение данных" in text and "RuntimeError" in text
-        window._notes_job = failed_job(KeyError("SECRET"))
-        window._update_job = failed_job(RuntimeError("PRIVATE"))
-        window._download_job = failed_job(OSError("PRIVATE"))
-        window.collect_update()
-        assert "KeyError" in window._notes_text.toPlainText()
+        window.updates._notes_job = failed_job(KeyError("SECRET"))
+        window.updates._update_job = failed_job(RuntimeError("PRIVATE"))
+        window.updates._download_job = failed_job(OSError("PRIVATE"))
+        window.updates.collect_update()
+        assert "KeyError" in window.updates._notes_text.toPlainText()
         assert "RuntimeError" in page._update_diagnostics
         assert "установщик" in page._update_status.text()
         text += (
-            window._notes_text.toPlainText()
+            window.updates._notes_text.toPlainText()
             + page._update_diagnostics
             + page._update_status.text()
         )
@@ -3448,11 +3474,17 @@ def test_manual_update_check_shows_banner_and_opens_release(
         opened.append(url.toString())
         return True
 
-    monkeypatch.setattr("shtrih_print_sync.gui.installed_version", lambda: "0.1.0")
-    monkeypatch.setattr("shtrih_print_sync.gui.check_for_update", check)
-    monkeypatch.setattr("shtrih_print_sync.gui.read_release_notes", notes)
     monkeypatch.setattr(
-        "shtrih_print_sync.gui.QDesktopServices",
+        "shtrih_print_sync.ui.window.installed_version", lambda: "0.1.0"
+    )
+    monkeypatch.setattr(
+        "shtrih_print_sync.ui.update_controller.check_for_update", check
+    )
+    monkeypatch.setattr(
+        "shtrih_print_sync.ui.update_controller.read_release_notes", notes
+    )
+    monkeypatch.setattr(
+        "shtrih_print_sync.ui.update_controller.QDesktopServices",
         SimpleNamespace(openUrl=open_url),
     )
     storage = LocalSettings(tmp_path)
@@ -3461,7 +3493,7 @@ def test_manual_update_check_shows_banner_and_opens_release(
     page = window.settings
     window.show()
     try:
-        assert window._update_job is None
+        assert window.updates._update_job is None
         assert page._update_status.text() == ""
         window.nav_buttons[2].click()
         assert page._auth_panel.isVisible()
@@ -3477,37 +3509,38 @@ def test_manual_update_check_shows_banner_and_opens_release(
 
         page._check_update.click()
         wait_for(lambda: checked == ["0.1.0"])
-        assert window._update_job is not None
+        assert window.updates._update_job is not None
         assert page._update_status.text() == "Проверяем обновления…"
         assert not page._check_update.isEnabled()
         assert window.isEnabled()
 
         gate.set()
-        wait_for(lambda: window._update_job is None)
+        wait_for(lambda: window.updates._update_job is None)
         assert page._update_status.text() == "Доступна версия 0.2.0."
-        assert window.update_message.text() == "Доступна версия 0.2.0."
-        assert window.update_notice.isVisible()
-        assert window.update_release.isEnabled()
+        assert window.updates.update_message.text() == "Доступна версия 0.2.0."
+        assert window.updates.update_notice.isVisible()
+        assert window.updates.update_release.isEnabled()
         assert page._open_release.isVisible()
         assert page._open_release.isEnabled()
 
-        window.update_notes.click()
-        wait_for(lambda: window._notes_job is None)
-        assert window._notes_dialog.isVisible()
+        window.updates.update_notes.click()
+        wait_for(lambda: window.updates._notes_job is None)
+        assert window.updates._notes_dialog.isVisible()
         assert (
-            window._notes_text.toPlainText() == "Изменения <b>показываются текстом</b>."
+            window.updates._notes_text.toPlainText()
+            == "Изменения <b>показываются текстом</b>."
         )
-        window._notes_dialog.accept()
+        window.updates._notes_dialog.accept()
         page._release_notes.click()
-        wait_for(lambda: window._notes_job is None)
-        assert "GitHub не ответил" in window._notes_text.toPlainText()
+        wait_for(lambda: window.updates._notes_job is None)
+        assert "GitHub не ответил" in window.updates._notes_text.toPlainText()
         assert page._update_status.text() == "Доступна версия 0.2.0."
-        window._notes_dialog.accept()
+        window.updates._notes_dialog.accept()
         page._open_release.click()
-        window.update_release.click()
+        window.updates.update_release.click()
         assert opened == [release_url, release_url]
-        window.update_later.click()
-        assert not window.update_notice.isVisible()
+        window.updates.update_later.click()
+        assert not window.updates.update_notice.isVisible()
         assert "отложено до перезапуска" in page._update_wait.text()
         assert page._release_notes.isVisible()
         cached = load_cached_check(tmp_path)
@@ -3521,14 +3554,14 @@ def test_manual_update_check_shows_banner_and_opens_release(
 
     restarted = OperatorWindow(storage, History(tmp_path / "updates.sqlite3"))
     try:
-        restarted.start_update_checks()
-        assert restarted._update_job is None
+        restarted.updates.start_update_checks()
+        assert restarted.updates._update_job is None
         assert checked == ["0.1.0"]
         assert restarted.settings._update_status.text() == "Доступна версия 0.2.0."
         assert "предыдущей успешной проверки" in restarted.settings._update_diagnostics
 
-        restarted.check_updates()
-        wait_for(lambda: restarted._update_job is None)
+        restarted.updates.check_updates()
+        wait_for(lambda: restarted.updates._update_job is None)
         assert checked == ["0.1.0", "0.1.0"]
     finally:
         restarted.discard_and_close()
@@ -3547,12 +3580,20 @@ def test_install_protects_retry_after_failed_job(tmp_path, monkeypatch, qt, manu
     launched = []
     downloads = []
     installer = tmp_path / "setup.exe"
-    monkeypatch.setattr("shtrih_print_sync.gui.monotonic", lambda: now)
-    monkeypatch.setattr("shtrih_print_sync.gui.installer_target", lambda: tmp_path)
-    monkeypatch.setattr("shtrih_print_sync.gui.installed_version", lambda: "0.2.6")
-    monkeypatch.setattr("shtrih_print_sync.gui.operation_lock", lambda _: nullcontext())
+    monkeypatch.setattr("shtrih_print_sync.ui.exchange.monotonic", lambda: now)
+    monkeypatch.setattr("shtrih_print_sync.ui.update_controller.monotonic", lambda: now)
     monkeypatch.setattr(
-        "shtrih_print_sync.gui.launch_installer", lambda path, _: launched.append(path)
+        "shtrih_print_sync.ui.update_controller.installer_target", lambda: tmp_path
+    )
+    monkeypatch.setattr(
+        "shtrih_print_sync.ui.window.installed_version", lambda: "0.2.6"
+    )
+    monkeypatch.setattr(
+        "shtrih_print_sync.ui.update_controller.operation_lock", lambda _: nullcontext()
+    )
+    monkeypatch.setattr(
+        "shtrih_print_sync.ui.update_controller.launch_installer",
+        lambda path, _: launched.append(path),
     )
 
     async def prepare(*args, **kwargs):
@@ -3567,10 +3608,14 @@ def test_install_protects_retry_after_failed_job(tmp_path, monkeypatch, qt, manu
         downloads.append(installer)
         return installer
 
-    monkeypatch.setattr("shtrih_print_sync.gui.prepare_upload", prepare)
-    monkeypatch.setattr("shtrih_print_sync.gui.run_scales", exchange)
-    monkeypatch.setattr("shtrih_print_sync.gui.download_update", download)
-    monkeypatch.setattr("shtrih_print_sync.gui.verify_downloaded_update", download)
+    monkeypatch.setattr("shtrih_print_sync.ui.exchange.prepare_upload", prepare)
+    monkeypatch.setattr("shtrih_print_sync.ui.exchange.run_scales", exchange)
+    monkeypatch.setattr(
+        "shtrih_print_sync.ui.update_controller.download_update", download
+    )
+    monkeypatch.setattr(
+        "shtrih_print_sync.ui.update_controller.verify_downloaded_update", download
+    )
     window = OperatorWindow(storage, None)
     window.show()
     page = window.exchange
@@ -3584,61 +3629,64 @@ def test_install_protects_retry_after_failed_job(tmp_path, monkeypatch, qt, manu
         page.retry()
         wait_for(lambda: page.job is None)
         assert page.session.retry_keys == ["back"] and not page._retry_ready()
-        window._update_preferences = replace(
-            window._update_preferences, background=True, auto_install=True
+        window.updates._update_preferences = replace(
+            window.updates._update_preferences, background=True, auto_install=True
         )
-        window._show_update_check(
+        window.updates._show_update_check(
             CachedReleaseCheck(int(time.time()), ReleaseCheck("0.2.7", 302))
         )
-        window._refresh_update_link()
-        assert "повтор" in window.update_wait.text()
-        assert window.update_install.isEnabled()
-        window.try_install_update()
-        assert window._download_job is None and not downloads
+        window.updates.refresh()
+        assert "повтор" in window.updates.update_wait.text()
+        assert window.updates.update_install.isEnabled()
+        window.updates.try_install_update()
+        assert window.updates._download_job is None and not downloads
         if manual:
             monkeypatch.setattr(
                 QMessageBox, "exec", lambda _: QMessageBox.StandardButton.No
             )
-            window.update_install.click()
-            assert not window._manual_install and window._download_job is None
-            window.defer_update()
-            assert not window._install_timer.isActive()
+            window.updates.update_install.click()
+            assert (
+                not window.updates._manual_install
+                and window.updates._download_job is None
+            )
+            window.updates.defer_update()
+            assert not window.updates._install_timer.isActive()
             assert page.session.retry_keys == ["back"]
             monkeypatch.setattr(
                 QMessageBox, "exec", lambda _: QMessageBox.StandardButton.Yes
             )
-            window.install_update()
-            wait_for(lambda: window._download_job is None)
+            window.updates.install_update()
+            wait_for(lambda: window.updates._download_job is None)
             assert downloads == [installer]
             # Новая выгрузка во время обновления требует нового согласия.
             page.select_all()
             page.upload()
             wait_for(lambda: page.job is None)
-            window._launch_verified_update(installer)
-            assert not launched and "повтор" in window._install_wait_reason()
-            window.update_install.click()
+            window.updates._launch_verified_update(installer)
+            assert not launched and "повтор" in window.updates._install_wait_reason()
+            window.updates.update_install.click()
         else:
-            window._launch_verified_update(installer)
+            window.updates._launch_verified_update(installer)
             assert not launched
             now += 1
-            assert not window._install_wait_reason()
-            window.try_install_update()
-            wait_for(lambda: window._download_job is None)
+            assert not window.updates._install_wait_reason()
+            window.updates.try_install_update()
+            wait_for(lambda: window.updates._download_job is None)
             assert downloads == [installer]
-            now = window._auto_install_after
+            now = window.updates._auto_install_after
             window.settings._edited_forms.add("profile")
-            window._launch_verified_update(installer)
+            window.updates._launch_verified_update(installer)
             assert not launched
             window.settings._edited_forms.clear()
-            window._notes_dialog.open()
-            window._launch_verified_update(installer)
+            window.updates._notes_dialog.open()
+            window.updates._launch_verified_update(installer)
             assert not launched
-            window._notes_dialog.reject()
-            window.try_install_update()
+            window.updates._notes_dialog.reject()
+            window.updates.try_install_update()
         wait_for(lambda: bool(launched))
-        assert launched == [installer] and not window._install_timer.isActive()
+        assert launched == [installer] and not window.updates._install_timer.isActive()
     finally:
-        window._update_executor.shutdown(wait=True)
+        window.updates._update_executor.shutdown(wait=True)
         if window.isVisible():
             window.discard_and_close()
 
@@ -3654,13 +3702,18 @@ def test_update_job_cannot_apply_after_state_change(
     launched = []
     installer = tmp_path / "old.exe"
     monkeypatch.setattr(
-        "shtrih_print_sync.gui.installer_target",
+        "shtrih_print_sync.ui.update_controller.installer_target",
         lambda: None if operation == "portable" else tmp_path,
     )
-    monkeypatch.setattr("shtrih_print_sync.gui.installed_version", lambda: "0.2.6")
-    monkeypatch.setattr("shtrih_print_sync.gui.operation_lock", lambda _: nullcontext())
     monkeypatch.setattr(
-        "shtrih_print_sync.gui.launch_installer", lambda *args: launched.append(args)
+        "shtrih_print_sync.ui.window.installed_version", lambda: "0.2.6"
+    )
+    monkeypatch.setattr(
+        "shtrih_print_sync.ui.update_controller.operation_lock", lambda _: nullcontext()
+    )
+    monkeypatch.setattr(
+        "shtrih_print_sync.ui.update_controller.launch_installer",
+        lambda *args: launched.append(args),
     )
 
     async def download(*args, **kwargs):
@@ -3675,55 +3728,61 @@ def test_update_job_cannot_apply_after_state_change(
         assert finish.wait(5)
         return "OLD NOTES"
 
-    monkeypatch.setattr("shtrih_print_sync.gui.download_update", download)
-    monkeypatch.setattr("shtrih_print_sync.gui.verify_downloaded_update", download)
-    monkeypatch.setattr("shtrih_print_sync.gui.read_release_notes", notes)
+    monkeypatch.setattr(
+        "shtrih_print_sync.ui.update_controller.download_update", download
+    )
+    monkeypatch.setattr(
+        "shtrih_print_sync.ui.update_controller.verify_downloaded_update", download
+    )
+    monkeypatch.setattr(
+        "shtrih_print_sync.ui.update_controller.read_release_notes", notes
+    )
     window = OperatorWindow(LocalSettings(tmp_path), None)
     window.show()
     try:
-        window._update_preferences = replace(
-            window._update_preferences, background=True, auto_install=True
+        window.updates._update_preferences = replace(
+            window.updates._update_preferences, background=True, auto_install=True
         )
-        window._show_update_check(
+        window.updates._show_update_check(
             CachedReleaseCheck(int(time.time()), ReleaseCheck("0.2.7", 302))
         )
         if operation == "notes":
-            window.show_release_notes()
+            window.updates.show_release_notes()
         else:
             if operation != "download":
-                window._downloaded_installer = installer
-            window.try_install_update()
+                window.updates._downloaded_installer = installer
+            window.updates.try_install_update()
         if operation == "portable":
-            window.install_update()
-            assert window._download_job is None and not entered.is_set()
+            window.updates.install_update()
+            assert window.updates._download_job is None and not entered.is_set()
             return
         wait_for(entered.is_set)
         if operation == "later":
-            window.defer_update()
+            window.updates.defer_update()
         elif operation == "disable":
-            window._update_preferences = replace(
-                window._update_preferences, background=False
+            window.updates._update_preferences = replace(
+                window.updates._update_preferences, background=False
             )
-            window.check_background_updates()
-            assert not window._background_update_timer.isActive()
+            window.updates.check_background_updates()
+            assert not window.updates._background_update_timer.isActive()
         elif operation == "close":
             window.discard_and_close()
         else:
-            window._show_update_check(
+            window.updates._show_update_check(
                 CachedReleaseCheck(int(time.time()), ReleaseCheck("0.2.8", 302))
             )
         finish.set()
-        window._update_executor.shutdown(wait=True)
-        window.collect_update()
-        assert not launched and not window._update_timer.isActive()
+        window.updates._update_executor.shutdown(wait=True)
+        window.updates.collect_update()
+        assert not launched and not window.updates._update_timer.isActive()
         if operation in ("download", "verify", "notes"):
-            assert window._downloaded_installer is None
-            assert "0.2.8" in window.update_message.text()
-            assert "OLD NOTES" not in window._notes_text.toPlainText()
-            assert not window._notes_dialog.isVisible()
-            assert window.update_install.isEnabled()
+            assert window.updates._downloaded_installer is None
+            assert "0.2.8" in window.updates.update_message.text()
+            assert "OLD NOTES" not in window.updates._notes_text.toPlainText()
+            assert not window.updates._notes_dialog.isVisible()
+            assert window.updates.update_install.isEnabled()
         else:
-            assert not window._install_timer.isActive()
+            assert not window.updates._install_timer.isActive()
     finally:
         finish.set()
         window.discard_and_close()
@@ -3732,15 +3791,23 @@ def test_update_job_cannot_apply_after_state_change(
 @pytest.mark.parametrize("failure", ["write", "launch", "broken"])
 def test_handoff_blocks_automatic_retry(tmp_path, monkeypatch, qt, failure):
     launched = []
-    monkeypatch.setattr("shtrih_print_sync.gui.installer_target", lambda: tmp_path)
-    monkeypatch.setattr("shtrih_print_sync.gui.installed_version", lambda: "0.2.6")
-    monkeypatch.setattr("shtrih_print_sync.gui.operation_lock", lambda _: nullcontext())
+    monkeypatch.setattr(
+        "shtrih_print_sync.ui.update_controller.installer_target", lambda: tmp_path
+    )
+    monkeypatch.setattr(
+        "shtrih_print_sync.ui.window.installed_version", lambda: "0.2.6"
+    )
+    monkeypatch.setattr(
+        "shtrih_print_sync.ui.update_controller.operation_lock", lambda _: nullcontext()
+    )
 
     def launch(*args):
         launched.append(args)
         raise OSError("PRIVATE")
 
-    monkeypatch.setattr("shtrih_print_sync.gui.launch_installer", launch)
+    monkeypatch.setattr(
+        "shtrih_print_sync.ui.update_controller.launch_installer", launch
+    )
     marker = tmp_path / "update-handoff.json"
     if failure == "broken":
         marker.write_text("{", encoding="utf-8")
@@ -3748,22 +3815,22 @@ def test_handoff_blocks_automatic_retry(tmp_path, monkeypatch, qt, failure):
         window = OperatorWindow(LocalSettings(tmp_path), None)
         window.show()
         try:
-            window._update_preferences = replace(
-                window._update_preferences, background=True, auto_install=True
+            window.updates._update_preferences = replace(
+                window.updates._update_preferences, background=True, auto_install=True
             )
             check = CachedReleaseCheck(int(time.time()), ReleaseCheck("0.2.7", 302))
-            window._show_update_check(check)
+            window.updates._show_update_check(check)
             if attempt == 0 and failure != "broken":
                 if failure == "write":
                     marker.mkdir()
-                window._launch_verified_update(tmp_path / "setup.exe")
-            window._refresh_update_link()
-            assert window.isVisible() and window.update_release.isVisible()
-            assert not window._auto_install_enabled()
-            assert not window._install_timer.isActive()
-            window.try_install_update()
-            assert window._download_job is None
-            message = window.update_message.text()
+                window.updates._launch_verified_update(tmp_path / "setup.exe")
+            window.updates.refresh()
+            assert window.isVisible() and window.updates.update_release.isVisible()
+            assert not window.updates._auto_install_enabled()
+            assert not window.updates._install_timer.isActive()
+            window.updates.try_install_update()
+            assert window.updates._download_job is None
+            message = window.updates.update_message.text()
             assert "PRIVATE" not in message and "вручную" in message
             if failure == "launch":
                 assert "запустить" in message and "не завершилась" not in message
@@ -3786,13 +3853,18 @@ def test_update_download_shows_real_progress_and_waits_for_exchange(
     finish = Event()
     launched = []
     installer = tmp_path / "setup.exe"
-    monkeypatch.setattr("shtrih_print_sync.gui.installer_target", lambda: tmp_path)
-    monkeypatch.setattr("shtrih_print_sync.gui.installed_version", lambda: "0.2.6")
     monkeypatch.setattr(
-        "shtrih_print_sync.gui.operation_lock", lambda _name: nullcontext()
+        "shtrih_print_sync.ui.update_controller.installer_target", lambda: tmp_path
     )
     monkeypatch.setattr(
-        "shtrih_print_sync.gui.launch_installer",
+        "shtrih_print_sync.ui.window.installed_version", lambda: "0.2.6"
+    )
+    monkeypatch.setattr(
+        "shtrih_print_sync.ui.update_controller.operation_lock",
+        lambda _name: nullcontext(),
+    )
+    monkeypatch.setattr(
+        "shtrih_print_sync.ui.update_controller.launch_installer",
         lambda path, target: launched.append((path, target)),
     )
 
@@ -3805,7 +3877,9 @@ def test_update_download_shows_real_progress_and_waits_for_exchange(
         assert finish.wait(timeout=10)
         return installer
 
-    monkeypatch.setattr("shtrih_print_sync.gui.download_update", download_update)
+    monkeypatch.setattr(
+        "shtrih_print_sync.ui.update_controller.download_update", download_update
+    )
     checked = []
 
     async def verify_downloaded_update(update, data_directory):
@@ -3815,42 +3889,45 @@ def test_update_download_shows_real_progress_and_waits_for_exchange(
         return installer
 
     monkeypatch.setattr(
-        "shtrih_print_sync.gui.verify_downloaded_update", verify_downloaded_update
+        "shtrih_print_sync.ui.update_controller.verify_downloaded_update",
+        verify_downloaded_update,
     )
     window = OperatorWindow(
         LocalSettings(tmp_path), History(tmp_path / "progress.sqlite3")
     )
     window.show()
     try:
-        window._show_update_check(
+        window.updates._show_update_check(
             CachedReleaseCheck(int(time.time()), ReleaseCheck("0.2.7", 302))
         )
-        window._refresh_update_link()
-        window.update_install.click()
-        wait_for(lambda: window.update_message.text() == "Проверяем подпись…")
+        window.updates.refresh()
+        window.updates.update_install.click()
+        wait_for(lambda: window.updates.update_message.text() == "Проверяем подпись…")
         download.set()
         message = "Скачиваем установщик: 50% (2,0 из 4,0 МиБ)"
-        wait_for(lambda: window.update_message.text() == message)
+        wait_for(lambda: window.updates.update_message.text() == message)
         assert window.settings._update_status.text() == message
-        assert window.update_progress.isVisible()
+        assert window.updates.update_progress.isVisible()
         assert (
-            window.update_progress.value()
+            window.updates.update_progress.value()
             == window.settings._update_progress.value()
             == 50
         )
         verify.set()
-        wait_for(lambda: window.update_message.text() == "Проверяем целостность…")
-        assert window.update_progress.isHidden()
+        wait_for(
+            lambda: window.updates.update_message.text() == "Проверяем целостность…"
+        )
+        assert window.updates.update_progress.isHidden()
 
         window.exchange.session.prepared_keys = ["front"]
         finish.set()
-        wait_for(lambda: window._download_job is None)
-        window.try_install_update()
-        assert "выгрузка ждёт подтверждения" in window.update_wait.text()
+        wait_for(lambda: window.updates._download_job is None)
+        window.updates.try_install_update()
+        assert "выгрузка ждёт подтверждения" in window.updates.update_wait.text()
         assert not launched
         window.exchange.session.prepared_keys.clear()
-        window.try_install_update()
-        wait_for(lambda: window._download_job is None)
+        window.updates.try_install_update()
+        wait_for(lambda: window.updates._download_job is None)
         assert checked == ["0.2.7"]
         if valid_at_launch:
             assert launched == [(installer, tmp_path)]
@@ -3858,12 +3935,12 @@ def test_update_download_shows_real_progress_and_waits_for_exchange(
         else:
             assert not launched
             assert window.isVisible()
-            assert window.update_message.text() == "Установщик повреждён."
+            assert window.updates.update_message.text() == "Установщик повреждён."
     finally:
         download.set()
         verify.set()
         finish.set()
-        window._update_executor.shutdown(wait=True)
+        window.updates._update_executor.shutdown(wait=True)
         if window.isVisible():
             window.discard_and_close()
 
@@ -3883,10 +3960,14 @@ def test_update_check_failure_keeps_application_usable(
         checked.append(current_version)
         raise UpdateCheckError(message, http_status=429)
 
-    monkeypatch.setattr("shtrih_print_sync.gui.installed_version", lambda: "0.1.0")
-    monkeypatch.setattr("shtrih_print_sync.gui.check_for_update", check)
     monkeypatch.setattr(
-        "shtrih_print_sync.gui.QDesktopServices",
+        "shtrih_print_sync.ui.window.installed_version", lambda: "0.1.0"
+    )
+    monkeypatch.setattr(
+        "shtrih_print_sync.ui.update_controller.check_for_update", check
+    )
+    monkeypatch.setattr(
+        "shtrih_print_sync.ui.update_controller.QDesktopServices",
         SimpleNamespace(openUrl=lambda url: opened.append(url.toString()) or True),
     )
     cached = CachedReleaseCheck(12345, ReleaseCheck("0.1.0", 302))
@@ -3903,11 +3984,11 @@ def test_update_check_failure_keeps_application_usable(
         page.open_section("updates")
 
         page._check_update.click()
-        wait_for(lambda: window._update_job is None)
+        wait_for(lambda: window.updates._update_job is None)
         assert checked == ["0.1.0"]
         assert page._update_status.text() == message
         assert page._check_update.isEnabled()
-        assert not window.update_notice.isVisible()
+        assert not window.updates.update_notice.isVisible()
         assert page._open_release.isVisible()
         assert page._open_release.isEnabled()
         page._open_release.click()

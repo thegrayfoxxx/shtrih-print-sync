@@ -1,7 +1,7 @@
 """Общие элементы страниц окна оператора."""
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QAccessible, QAccessibleAnnouncementEvent, QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QHeaderView,
@@ -17,6 +17,11 @@ ERROR_COLOR = QColor("#A84E44")
 PARTIAL_COLOR = QColor("#825C23")
 OK_COLOR = QColor("#457B6D")
 RESULT_COLOR = QColor("#6E6053")
+
+
+def announce(widget: QWidget, message: str) -> None:
+    if QAccessible.isActive():
+        QAccessible.updateAccessibility(QAccessibleAnnouncementEvent(widget, message))
 
 
 def local_time(value: str) -> str:
