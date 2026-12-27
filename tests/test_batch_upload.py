@@ -18,9 +18,11 @@ from shtrih_print_sdk import (
 
 from shtrih_print_sync import jobs
 from shtrih_print_sync import scale as scale_module
+from shtrih_print_sync.application.results import PreparationError
 from shtrih_print_sync.catalog import CatalogResult, Product
 from shtrih_print_sync.config import Profile, Scale, ScaleTransport, Settings, Source
 from shtrih_print_sync.diagnostics import resolve_report
+from shtrih_print_sync.presentation.formatting import format_write_plan
 
 DEVICE = Scale("Весы", "127.0.0.1", 1111, 0, "unused", "retail")
 SOURCE = Source("http://127.0.0.1", "base", "USER", "PASSWORD")
@@ -341,7 +343,7 @@ def test_write_plan_lists_conflicts_and_changes_without_writing(tmp_path, monkey
     assert "уже используется в ПЛУ 7" in result.entries[4].reason
     assert "превышает вместимость" in result.entries[5].reason
     assert result.skipped == ("Без цены",)
-    plan = jobs.format_write_plan(result)
+    plan = format_write_plan(result)
     assert "119,00 → 0,00 ₽/кг" in plan
     assert "обычная этикетка не печатается" in plan
     assert fake.records == saved and fake.events == []
@@ -382,7 +384,7 @@ def test_write_plan_includes_source_assortment_and_price_kind_context(
     assert result.source_title == "Основная 1С"
     assert result.assortment_title == "Розничный ассортимент"
     assert result.price_kind_title == "Розничная"
-    plan = jobs.format_write_plan(result)
+    plan = format_write_plan(result)
     assert (
         "Источник 1С: Основная 1С · Ассортимент: Розничный ассортимент · "
         "Вид цены: Розничная"
@@ -406,7 +408,11 @@ def test_write_plan_preparation_failure_keeps_source_and_assortment_context(
     monkeypatch.setattr(jobs, "operation_lock", lambda _name: nullcontext())
 
     async def prepare(settings, keys, get_secret, *, trace):
-        return {"retail": "Основная 1С: Нет связи с 1С."}
+        return {
+            "retail": PreparationError(
+                "session", "default", "retail", "Основная 1С: Нет связи с 1С."
+            )
+        }
 
     monkeypatch.setattr(jobs, "prepare_upload", prepare)
     (result,) = jobs.plan_scales(
@@ -420,7 +426,7 @@ def test_write_plan_preparation_failure_keeps_source_and_assortment_context(
     assert result.source_title == "Основная 1С"
     assert result.assortment_title == "Розничный ассортимент"
     assert result.price_kind_title == ""
-    plan = jobs.format_write_plan(result)
+    plan = format_write_plan(result)
     assert "Источник 1С: Основная 1С · Ассортимент: Розничный ассортимент" in plan
     assert "Вид цены:" not in plan
     assert "План не построен: 1С: Основная 1С: Нет связи с 1С." in plan
@@ -434,7 +440,7 @@ def test_format_write_plan_omits_uuid_price_kind_from_direct_outcome():
         assortment_title="Розница",
         price_kind_title="00000000-0000-0000-0000-000000000003",
     )
-    plan = jobs.format_write_plan(outcome)
+    plan = format_write_plan(outcome)
 
     assert "Источник 1С: Основная 1С · Ассортимент: Розница" in plan
     assert "Вид цены:" not in plan

@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from shtrih_print_sync.jobs import Outcome
+from shtrih_print_sync.application.results import Outcome, OutcomeStatus
 from shtrih_print_sync.local import (
     HISTORY_RESULTS,
     HISTORY_RUNS,
@@ -38,10 +38,14 @@ def outcome(
     return Outcome(
         name.lower(),
         name,
-        ok,
+        OutcomeStatus.UNPROCESSED
+        if unprocessed
+        else OutcomeStatus.PARTIAL
+        if partial
+        else OutcomeStatus.SUCCESS
+        if ok
+        else OutcomeStatus.ERROR,
         message,
-        partial=partial,
-        unprocessed=unprocessed,
     )
 
 

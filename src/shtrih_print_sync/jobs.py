@@ -3,19 +3,28 @@
 import asyncio
 import os
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
-from typing import Literal
 from uuid import UUID
 
 from aiohttp import ClientError
 from filelock import FileLock
 from python_1c_odata import Infobase, ODataError
 
-from .catalog import CatalogIssue, CatalogResult, CatalogSummary
-from .config import DEFAULT_SOURCE_ID, Profile, Settings, Source
+from .application.results import (
+    Action,
+    Outcome,
+    OutcomeStatus,
+    PreparationError,
+    PreparationResult,
+    ScalePlanOutcome,
+    ScaleProgress,
+    catalog_status,
+)
+from .catalog import CatalogResult
+from .config import DEFAULT_SOURCE_ID, Profile, Scale, Settings, Source
 from .diagnostics import Trace, error_summary, step
 from .odata import (
     product_group_paths,
@@ -26,10 +35,15 @@ from .odata import (
     read_rows,
     resolve_groups,
 )
-from .presentation.formatting import catalog_notes, warning_lines, warning_overview
+from .presentation.formatting import (
+    catalog_notes,
+    display_price_kind_title,
+    format_upload,
+    warning_lines,
+    warning_overview,
+)
 from .scale import (
     ScaleError,
-    WritePlanEntry,
     check_scale,
     plan_scale,
     upload_scale,
@@ -37,62 +51,8 @@ from .scale import (
 )
 
 type SecretReader = Callable[[str], str]
-type Action = Literal["check", "sync"]
-type HistoryAction = Literal["check", "sync", "prepare"]
-
 SOURCE_ERRORS = (ClientError, ODataError, OSError, ValueError)
 UNPROCESSED_MESSAGE = "Не обработано: выгрузка остановлена по запросу кассира."
-
-
-@dataclass(frozen=True)
-class Outcome:
-    key: str
-    name: str
-    ok: bool
-    message: str
-    diagnostics: str = ""
-    partial: bool = False
-    unprocessed: bool = False
-
-
-@dataclass(frozen=True)
-class ScaleProgress:
-    key: str
-    message: str
-    index: int
-    total: int
-
-
-@dataclass(frozen=True)
-class ScalePlanOutcome:
-    key: str
-    name: str
-    entries: tuple[WritePlanEntry, ...] = ()
-    skipped: tuple[str, ...] = ()
-    error: str = ""
-    source_title: str = ""
-    assortment_title: str = ""
-    price_kind_title: str = ""
-    excluded: tuple[str, ...] = ()
-    inactive_exclusions: int = 0
-    issues: tuple[CatalogIssue, ...] = ()
-    price_periods: tuple[tuple[int, str], ...] = ()
-    zero_price_count: int | None = None
-
-    @property
-    def summary(self) -> CatalogSummary:
-        zeros = self.zero_price_count
-        if zeros is None:
-            zeros = sum(entry.product.price_kopecks == 0 for entry in self.entries)
-        return CatalogSummary.build(
-            zeros, self.skipped, self.excluded, self.inactive_exclusions, self.issues
-        )
-
-    @property
-    def ok(self) -> bool:
-        return not self.error and all(
-            entry.status != "conflict" for entry in self.entries
-        )
 
 
 def data_dir() -> Path:
@@ -161,22 +121,11 @@ def profile_source_title(settings: Settings, profile_key: str) -> str:
     return source_id if source_id != DEFAULT_SOURCE_ID else "1С"
 
 
-def _display_price_kind_title(value: str) -> str:
-    title = value.strip()
-    if not title:
-        return ""
-    try:
-        UUID(title)
-    except ValueError:
-        return title
-    return ""
-
-
 def profile_price_kind_title(settings: Settings, profile_key: str) -> str:
     profile = settings.profiles.get(profile_key)
     if profile is None or not isinstance(profile.price_kind_title, str):
         return ""
-    return _display_price_kind_title(profile.price_kind_title)
+    return display_price_kind_title(profile.price_kind_title)
 
 
 def source_for_profile(
@@ -282,7 +231,7 @@ async def prepare_profiles(
     get_secret: SecretReader,
     *,
     trace: Trace | None = None,
-) -> dict[str, CatalogResult | str]:
+) -> dict[str, PreparationResult]:
     profiles = list(dict.fromkeys(keys))
     cutoff = datetime.now(UTC)
     grouped: dict[str, list[str]] = {}
@@ -290,7 +239,7 @@ async def prepare_profiles(
         source_id = settings.profiles[key].source_id
         grouped.setdefault(source_id, []).append(key)
 
-    catalogs: dict[str, CatalogResult | str] = {}
+    catalogs: dict[str, PreparationResult] = {}
     for source_id, profile_keys in grouped.items():
         source = settings.sources.get(source_id)
         if source is None:
@@ -298,7 +247,7 @@ async def prepare_profiles(
             if trace is not None:
                 trace.note(f"Подготовка ассортимента: {message}", level="ERROR")
             for key in profile_keys:
-                catalogs[key] = message
+                catalogs[key] = PreparationError("source", source_id, key, message)
             continue
         diagnostic = source_diagnostic_label(source, source_id)
         try:
@@ -317,8 +266,11 @@ async def prepare_profiles(
                                 cutoff=cutoff,
                             )
                     except SOURCE_ERRORS as error:
-                        catalogs[key] = source_error_message(
-                            source, error, source_id=source_id
+                        catalogs[key] = PreparationError(
+                            "catalog",
+                            source_id,
+                            key,
+                            source_error_message(source, error, source_id=source_id),
                         )
                         if trace is not None:
                             trace.note(
@@ -327,8 +279,13 @@ async def prepare_profiles(
                                 level="ERROR",
                             )
                     except Exception as error:
-                        catalogs[key] = unexpected_error(
-                            f"Чтение ассортимента ({diagnostic})", error, trace
+                        catalogs[key] = PreparationError(
+                            "catalog",
+                            source_id,
+                            key,
+                            unexpected_error(
+                                f"Чтение ассортимента ({diagnostic})", error, trace
+                            ),
                         )
         except SOURCE_ERRORS as error:
             message = source_error_message(source, error, source_id=source_id)
@@ -338,11 +295,15 @@ async def prepare_profiles(
                     level="ERROR",
                 )
             for key in profile_keys:
-                catalogs.setdefault(key, message)
+                catalogs.setdefault(
+                    key, PreparationError("session", source_id, key, message)
+                )
         except Exception as error:
             message = unexpected_error(f"Сеанс 1С ({diagnostic})", error, trace)
             for key in profile_keys:
-                catalogs.setdefault(key, message)
+                catalogs.setdefault(
+                    key, PreparationError("session", source_id, key, message)
+                )
     return {key: catalogs[key] for key in profiles}
 
 
@@ -352,17 +313,24 @@ async def prepare_upload(
     get_secret: SecretReader,
     *,
     trace: Trace | None = None,
-) -> dict[str, CatalogResult | str]:
+) -> dict[str, PreparationResult]:
     profiles = [settings.scales[key].profile for key in keys]
     try:
         with step(trace, "Подготовка ассортимента из 1С"):
             return await prepare_profiles(settings, profiles, get_secret, trace=trace)
     except SOURCE_ERRORS as error:
-        return dict.fromkeys(profiles, describe_error(error))
+        message = describe_error(error)
     except Exception as error:
-        return dict.fromkeys(
-            profiles, unexpected_error("Подготовка выгрузки", error, trace)
+        message = unexpected_error("Подготовка выгрузки", error, trace)
+    return {
+        key: PreparationError(
+            "prepare",
+            settings.profiles[key].source_id if key in settings.profiles else "",
+            key,
+            message,
         )
+        for key in profiles
+    }
 
 
 def plan_scales(
@@ -392,12 +360,12 @@ def plan_scales(
             assortment_title = profile_title(settings, scale.profile)
             price_kind_title = profile_price_kind_title(settings, scale.profile)
             catalog = catalogs[scale.profile]
-            if isinstance(catalog, str):
+            if isinstance(catalog, PreparationError):
                 outcomes.append(
                     ScalePlanOutcome(
                         key,
                         scale.name,
-                        error=f"1С: {catalog}",
+                        error=f"1С: {catalog.message}",
                         source_title=source_title,
                         assortment_title=assortment_title,
                         price_kind_title=price_kind_title,
@@ -442,92 +410,6 @@ def plan_scales(
     return outcomes
 
 
-def format_write_plan(
-    outcome: ScalePlanOutcome, *, include_warnings: bool = True
-) -> str:
-    heading = f"{outcome.name} — план записи без изменения весов"
-    price_kind_title = _display_price_kind_title(outcome.price_kind_title)
-    context = " · ".join(
-        part
-        for part in (
-            f"Источник 1С: {outcome.source_title.strip()}"
-            if outcome.source_title.strip()
-            else "",
-            f"Ассортимент: {outcome.assortment_title.strip()}"
-            if outcome.assortment_title.strip()
-            else "",
-            f"Вид цены: {price_kind_title}" if price_kind_title else "",
-        )
-        if part
-    )
-    summary = outcome.summary
-    if outcome.error:
-        lines = [heading]
-        if context:
-            lines.append(context)
-        lines.append(f"План не построен: {outcome.error}")
-        if notes := catalog_notes(summary, include_warnings=include_warnings):
-            lines.extend(("", notes))
-        return "\n".join(lines)
-
-    titles = {
-        "new": "Новые",
-        "changed": "Изменятся",
-        "unchanged": "Совпадают",
-        "conflict": "Конфликты",
-    }
-    sections: dict[str, list[str]] = {status: [] for status in titles}
-    price_periods = dict(outcome.price_periods)
-    for entry in outcome.entries:
-        product = entry.product
-        line = f"ПЛУ {product.plu} · код {product.code} · {product.name}"
-        if entry.status != "conflict":
-            price = _plan_price(product.price_kopecks)
-            if (
-                entry.previous_price is not None
-                and entry.previous_price != product.price_kopecks
-            ):
-                price = f"{_plan_price(entry.previous_price)} → {price}"
-            line += f" · {price} ₽/кг"
-            if period := price_periods.get(product.plu):
-                line += f" · цена действует с {period}"
-        if entry.reason:
-            line += f" · {entry.reason}"
-        sections[entry.status].append(line)
-
-    totals = " · ".join(
-        f"{title}: {len(sections[status])}" for status, title in titles.items()
-    )
-    exclusion_totals = ""
-    if outcome.excluded:
-        exclusion_totals += f" · Исключено вручную: {len(outcome.excluded)}"
-    if outcome.inactive_exclusions:
-        exclusion_totals += (
-            f" · Исключений вне текущего отбора: {outcome.inactive_exclusions}"
-        )
-    lines = [heading]
-    if context:
-        lines.append(context)
-    lines.append(
-        totals + f" · Пропущено по правилам: {len(outcome.skipped)}" + exclusion_totals
-    )
-    if sections["conflict"]:
-        lines.append(
-            "Сначала устраните конфликты: обычная выгрузка на эти весы остановится до записи."
-        )
-    if notes := catalog_notes(summary, include_warnings=include_warnings):
-        lines.extend(("", notes))
-    for status in ("conflict", "new", "changed", "unchanged"):
-        if sections[status]:
-            lines.extend(("", titles[status] + ":", *sections[status]))
-    return "\n".join(lines)
-
-
-def _plan_price(kopecks: int) -> str:
-    rubles, kopecks = divmod(kopecks, 100)
-    return f"{rubles},{kopecks:02d}"
-
-
 def run_scales(
     settings: Settings,
     keys: list[str],
@@ -536,7 +418,7 @@ def run_scales(
     on_progress: Callable[[str], None],
     on_result: Callable[[Outcome], None],
     *,
-    prepared: dict[str, CatalogResult | str] | None = None,
+    prepared: dict[str, PreparationResult] | None = None,
     diagnostics_directory: Path | None = None,
     on_scale_progress: Callable[[ScaleProgress], None] | None = None,
     stop_requested: Callable[[], bool] | None = None,
@@ -552,7 +434,7 @@ def run_scales(
             on_scale_progress(ScaleProgress(key, message, index, total))
 
     with operation_lock("exchange"):
-        catalogs: dict[str, CatalogResult | str] = {}
+        catalogs: dict[str, PreparationResult] = {}
         if action == "sync":
             if prepared is None:
                 on_progress("Чтение товаров и цен из 1С…")
@@ -577,121 +459,125 @@ def run_scales(
                     Outcome(
                         key,
                         scale.name,
-                        False,
+                        OutcomeStatus.UNPROCESSED,
                         UNPROCESSED_MESSAGE,
-                        unprocessed=True,
                     )
                 )
                 continue
             on_progress(
                 f"{scale.name}: {'проверка связи' if action == 'check' else 'выгрузка'}…"
             )
-            title = "Проверка связи" if action == "check" else "Выгрузка на весы"
-            partial_result = False
-            summary = None
-            with Trace(title, directory, transport=scale.transport.value) as trace:
-                trace.note(
-                    f"Порт весов: {scale.port}. Локальный порт: {scale.local_port or 'авто'}."
-                )
-                try:
-                    with trace.step(title):
-                        if action == "check":
-                            report_scale(key, index, "Подключение к весам…")
-                            capacity = check_scale(
-                                scale, get_secret(scale.password_env), trace=trace
-                            )
-                            message = f"На связи, вместимость — {capacity} ПЛУ."
-                            trace.note(f"Вместимость: {capacity} ПЛУ.")
-                        else:
-                            catalog = catalogs.get(
-                                scale.profile, "Ассортимент не подготовлен."
-                            )
-                            if isinstance(catalog, str):
-                                raise ValueError(catalog)
-                            summary = catalog.summary
-                            if overview := warning_overview(summary):
-                                trace.note(overview, level="WARNING")
-                            if summary.skipped:
-                                trace.note(
-                                    f"Пропущено товаров: {len(summary.skipped)}.",
-                                    level="WARNING",
-                                )
-                            if summary.excluded:
-                                trace.note(
-                                    f"Исключено вручную товаров: {len(summary.excluded)}."
-                                )
-                            if summary.inactive_exclusions:
-                                trace.note(
-                                    f"Исключений вне текущего отбора: {summary.inactive_exclusions}."
-                                )
-                            mode = (
-                                "пакетный" if scale.batch_upload else "последовательный"
-                            )
-                            trace.note(f"Режим выгрузки: {mode}.")
-                            lookup_scope = (
-                                "для пустых ПЛУ"
-                                if scale.lookup_new_plu_only
-                                else "для всех ПЛУ"
-                            )
-                            if not scale.verify_item_code:
-                                lookup_scope = "выключен"
-                            trace.note(
-                                f"Поиск по коду: {lookup_scope}. "
-                                f"Таймаут ответа: {scale.timeout:g} с.",
-                                level="DEBUG",
-                            )
-                            upload = (
-                                upload_scale_batch
-                                if scale.batch_upload
-                                else upload_scale
-                            )
-                            if on_scale_progress is None:
-                                result = upload(
-                                    scale,
-                                    get_secret(scale.password_env),
-                                    catalog.products,
-                                    trace=trace,
-                                )
-                            else:
-                                result = upload(
-                                    scale,
-                                    get_secret(scale.password_env),
-                                    catalog.products,
-                                    trace=trace,
-                                    on_progress=partial(report_scale, key, index),
-                                )
-                            label = "Подтверждено"
-                            if result.accepted:
-                                label = "Обработано" if result.confirmed else "Принято"
-                            message = (
-                                f"{label} {result.confirmed + result.accepted}, записано {result.written} "
-                                f"({mode} режим).\n{result.summary()}"
-                            )
-                            if not scale.verify_plu:
-                                message += " Контрольное чтение ПЛУ отключено."
-                            if scale.upload_descriptions and not scale.verify_messages:
-                                message += " Контрольное чтение описаний отключено."
-                            trace.note(message)
-                            partial_result = bool(summary.skipped)
-                except (OSError, ValueError, ScaleError) as error:
-                    ok, message = False, describe_error(error)
-                except Exception as error:
-                    ok, message = False, unexpected_error(title, error, trace)
-                else:
-                    ok = True
-            if summary is not None:
-                if notes := catalog_notes(summary, include_warnings=on_warning is None):
-                    message += "\n\n" + notes
-                if on_warning is not None:
-                    for warning in warning_lines(summary):
-                        on_warning(scale.name, warning)
             on_result(
-                Outcome(
+                _run_scale(
                     key,
-                    scale.name,
-                    ok,
-                    message,
-                    trace.reference,
-                    partial=ok and partial_result,
+                    scale,
+                    action,
+                    get_secret,
+                    catalogs.get(scale.profile),
+                    directory,
+                    partial(report_scale, key, index)
+                    if on_scale_progress is not None
+                    else None,
+                    on_warning,
                 )
             )
+
+
+def _run_scale(
+    key: str,
+    scale: Scale,
+    action: Action,
+    get_secret: SecretReader,
+    catalog: PreparationResult | None,
+    directory: Path,
+    progress: Callable[[str], None] | None,
+    on_warning: Callable[[str, str], None] | None,
+) -> Outcome:
+    title = "Проверка связи" if action == "check" else "Выгрузка на весы"
+    status = OutcomeStatus.SUCCESS
+    summary = None
+    with Trace(title, directory, transport=scale.transport.value) as trace:
+        trace.note(
+            f"Порт весов: {scale.port}. Локальный порт: {scale.local_port or 'авто'}."
+        )
+        try:
+            with trace.step(title):
+                if action == "check":
+                    if progress is not None:
+                        progress("Подключение к весам…")
+                    capacity = check_scale(
+                        scale, get_secret(scale.password_env), trace=trace
+                    )
+                    message = f"На связи, вместимость — {capacity} ПЛУ."
+                    trace.note(f"Вместимость: {capacity} ПЛУ.")
+                else:
+                    if catalog is None:
+                        raise ValueError("Ассортимент не подготовлен.")
+                    if isinstance(catalog, PreparationError):
+                        raise ValueError(catalog.message)
+                    summary = catalog.summary
+                    if overview := warning_overview(summary):
+                        trace.note(overview, level="WARNING")
+                    if summary.skipped:
+                        trace.note(
+                            f"Пропущено товаров: {len(summary.skipped)}.",
+                            level="WARNING",
+                        )
+                    if summary.excluded:
+                        trace.note(
+                            f"Исключено вручную товаров: {len(summary.excluded)}."
+                        )
+                    if summary.inactive_exclusions:
+                        trace.note(
+                            f"Исключений вне текущего отбора: {summary.inactive_exclusions}."
+                        )
+                    mode = "пакетный" if scale.batch_upload else "последовательный"
+                    trace.note(f"Режим выгрузки: {mode}.")
+                    lookup_scope = (
+                        "для пустых ПЛУ"
+                        if scale.lookup_new_plu_only
+                        else "для всех ПЛУ"
+                    )
+                    if not scale.verify_item_code:
+                        lookup_scope = "выключен"
+                    trace.note(
+                        f"Поиск по коду: {lookup_scope}. "
+                        f"Таймаут ответа: {scale.timeout:g} с.",
+                        level="DEBUG",
+                    )
+                    upload = upload_scale_batch if scale.batch_upload else upload_scale
+                    if progress is None:
+                        result = upload(
+                            scale,
+                            get_secret(scale.password_env),
+                            catalog.products,
+                            trace=trace,
+                        )
+                    else:
+                        result = upload(
+                            scale,
+                            get_secret(scale.password_env),
+                            catalog.products,
+                            trace=trace,
+                            on_progress=progress,
+                        )
+                    message = format_upload(
+                        result,
+                        mode,
+                        verify_plu=scale.verify_plu,
+                        verify_descriptions=not scale.upload_descriptions
+                        or scale.verify_messages,
+                    )
+                    trace.note(message)
+                    status = catalog_status(catalog)
+        except (OSError, ValueError, ScaleError) as error:
+            status, message = OutcomeStatus.ERROR, describe_error(error)
+        except Exception as error:
+            status, message = OutcomeStatus.ERROR, unexpected_error(title, error, trace)
+    if summary is not None:
+        if notes := catalog_notes(summary, include_warnings=on_warning is None):
+            message += "\n\n" + notes
+        if on_warning is not None:
+            for warning in warning_lines(summary):
+                on_warning(scale.name, warning)
+    return Outcome(key, scale.name, status, message, trace.reference)

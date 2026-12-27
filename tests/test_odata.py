@@ -14,6 +14,7 @@ import pytest
 from python_1c_odata import Infobase
 
 from shtrih_print_sync import jobs, odata
+from shtrih_print_sync.application.results import PreparationError
 from shtrih_print_sync.catalog import CatalogResult
 from shtrih_print_sync.config import (
     MissingPrice,
@@ -1121,7 +1122,13 @@ def test_prepare_profiles_two_sources_uses_one_cutoff_and_isolates_profiles(
     assert isinstance(catalogs["ok_main"], CatalogResult)
     assert catalogs["ok_main"].skipped == ["Catalog_Goods"]
     error = catalogs["broken_main"]
-    assert isinstance(error, str)
+    assert isinstance(error, PreparationError)
+    assert (error.stage, error.source_id, error.profile) == (
+        "catalog",
+        "main",
+        "broken_main",
+    )
+    error = error.message
     assert "Основная" in error
     assert "main.example" not in error
     assert "mainbase" not in error
@@ -1243,13 +1250,13 @@ def test_prepare_profiles_isolates_open_and_close_failures(
     assert list(catalogs) == ["close_ok", "open_profile", "close_bad", "good_profile"]
     assert isinstance(catalogs["close_ok"], CatalogResult)
     assert isinstance(catalogs["good_profile"], CatalogResult)
-    assert isinstance(catalogs["open_profile"], str)
-    assert "Недоступная" in catalogs["open_profile"]
-    assert "open.example" not in catalogs["open_profile"]
-    assert "openbase" not in catalogs["open_profile"]
-    assert isinstance(catalogs["close_bad"], str)
-    assert "Закрывающаяся" in catalogs["close_bad"]
-    assert "нет цены" in catalogs["close_bad"]
+    assert isinstance(catalogs["open_profile"], PreparationError)
+    assert "Недоступная" in catalogs["open_profile"].message
+    assert "open.example" not in catalogs["open_profile"].message
+    assert "openbase" not in catalogs["open_profile"].message
+    assert isinstance(catalogs["close_bad"], PreparationError)
+    assert "Закрывающаяся" in catalogs["close_bad"].message
+    assert "нет цены" in catalogs["close_bad"].message
     assert "TOP-SECRET" not in report
     assert "CLOSE_PASSWORD" not in report
     assert "open.example" not in report

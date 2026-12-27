@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 from filelock import FileLock
 
+from shtrih_print_sync.application.results import Outcome, OutcomeStatus
 from shtrih_print_sync.config import (
     DEFAULT_SOURCE_ID,
     ScaleGroup,
@@ -16,7 +17,6 @@ from shtrih_print_sync.diagnostic_settings import (
     load_log_settings,
     save_log_settings,
 )
-from shtrih_print_sync.jobs import Outcome
 from shtrih_print_sync.local import (
     History,
     HistoryStatus,
@@ -72,9 +72,11 @@ def test_history_records_unprocessed_without_changing_last_success(
     tmp_path: Path,
 ) -> None:
     history = History(tmp_path / "history.sqlite3")
-    history.record("sync", Outcome("scale", "Весы", True, "Записано"), "scale")
+    history.record(
+        "sync", Outcome("scale", "Весы", OutcomeStatus.SUCCESS, "Записано"), "scale"
+    )
     last_success = history.last_successes()
-    result = Outcome("scale", "Весы", False, "Не обработано", unprocessed=True)
+    result = Outcome("scale", "Весы", OutcomeStatus.UNPROCESSED, "Не обработано")
     history.record("sync", result, "scale")
 
     assert history.last_successes() == last_success
@@ -534,7 +536,7 @@ def test_history_records_snapshot_titles_and_keeps_detailed_tuples(
     history = History(tmp_path / "history.sqlite3")
     history.record(
         "prepare",
-        Outcome("front", "Прилавок", True, "Подготовлено"),
+        Outcome("front", "Прилавок", OutcomeStatus.SUCCESS, "Подготовлено"),
         "front",
         run_id="run",
         source_title="Основная 1С",
@@ -542,7 +544,7 @@ def test_history_records_snapshot_titles_and_keeps_detailed_tuples(
     )
     history.record(
         "sync",
-        Outcome("front", "Прилавок", True, "Записано"),
+        Outcome("front", "Прилавок", OutcomeStatus.SUCCESS, "Записано"),
         "front",
         run_id="run",
         source_title="Основная 1С",

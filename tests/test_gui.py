@@ -18,6 +18,17 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 from shtrih_print_sync import cli, jobs
+from shtrih_print_sync.application.results import (
+    Action,
+    Outcome,
+    OutcomeStatus,
+    PreparationError,
+    PreparationResult,
+    ScalePlanOutcome,
+    ScaleProgress,
+    UploadResult,
+    WritePlanEntry,
+)
 from shtrih_print_sync.catalog import CatalogIssue, CatalogResult, Product
 from shtrih_print_sync.config import (
     MissingPrice,
@@ -35,13 +46,7 @@ from shtrih_print_sync.gui import (
     initialize_style,
     journal_target,
 )
-from shtrih_print_sync.jobs import (
-    Action,
-    Outcome,
-    ScalePlanOutcome,
-    ScaleProgress,
-    SecretReader,
-)
+from shtrih_print_sync.jobs import SecretReader
 from shtrih_print_sync.local import (
     History,
     HistoryStatus,
@@ -51,6 +56,7 @@ from shtrih_print_sync.local import (
 )
 from shtrih_print_sync.odata import EMPTY_GUID, UNIT_CATALOG
 from shtrih_print_sync.operator_widgets import local_time
+from shtrih_print_sync.presentation.formatting import format_write_plan, upload_summary
 from shtrih_print_sync.product_groups import ProductGroupFields
 from shtrih_print_sync.profile_discovery import Fields, NamedReference, PublishedSchema
 from shtrih_print_sync.profile_wizard import (
@@ -58,7 +64,6 @@ from shtrih_print_sync.profile_wizard import (
     PricePolicyFields,
     ProfileWizard,
 )
-from shtrih_print_sync.scale import UploadResult, WritePlanEntry
 from shtrih_print_sync.settings_map import (
     ScaleMapAction,
     ScaleMapCheckStatus,
@@ -156,14 +161,21 @@ def test_retry_selects_only_failed_scales(
         on_progress: Callable[[str], None],
         on_result: Callable[[Outcome], None],
         *,
-        prepared: dict[str, CatalogResult | str] | None = None,
+        prepared: dict[str, PreparationResult] | None = None,
         diagnostics_directory: Path | None = None,
         on_scale_progress: Callable[[ScaleProgress], None] | None = None,
         stop_requested: Callable[[], bool] | None = None,
     ) -> None:
         if action == "check":
             for key in keys:
-                on_result(Outcome(key, settings.scales[key].name, True, "На связи."))
+                on_result(
+                    Outcome(
+                        key,
+                        settings.scales[key].name,
+                        OutcomeStatus.SUCCESS,
+                        "На связи.",
+                    )
+                )
             return
         assert prepared is not None
         assert prepared["retail"] is catalog
@@ -177,7 +189,11 @@ def test_retry_selects_only_failed_scales(
             ok = key == "front" or len(runs) > 1
             on_result(
                 Outcome(
-                    key, settings.scales[key].name, ok, "Тест", "Отчёт без секретов"
+                    key,
+                    settings.scales[key].name,
+                    OutcomeStatus.SUCCESS if ok else OutcomeStatus.ERROR,
+                    "Тест",
+                    "Отчёт без секретов",
                 )
             )
 
@@ -465,7 +481,9 @@ def test_write_summary_separates_assortments_and_excludes_failed_scales(
         {
             "retail": CatalogResult([apples], ["Без цены"]),
             "bakery": CatalogResult([apples, bread], []),
-            "other": "Ассортимент не прочитан",
+            "other": PreparationError(
+                "catalog", "default", "other", "Ассортимент не прочитан"
+            ),
         },
         "",
     )
@@ -488,9 +506,8 @@ def test_write_summary_separates_assortments_and_excludes_failed_scales(
                 Outcome(
                     key,
                     settings.scales[key].name,
-                    True,
+                    OutcomeStatus.PARTIAL if key == "retail" else OutcomeStatus.SUCCESS,
                     "Тест",
-                    partial=key == "retail",
                 )
             )
 
@@ -551,7 +568,9 @@ def test_stale_retry_prepares_all_original_scales_instead_of_writing_old_prices(
                 Outcome(
                     key,
                     settings.scales[key].name,
-                    len(runs) > 1 or key == "front",
+                    OutcomeStatus.SUCCESS
+                    if len(runs) > 1 or key == "front"
+                    else OutcomeStatus.ERROR,
                     "Тест",
                 )
             )
@@ -606,7 +625,7 @@ def test_scale_group_only_selects_enabled_devices_until_upload_is_pressed(
 
     def exchange(settings, keys, action, get_secret, on_progress, on_result, **kwargs):
         writes.append(keys)
-        on_result(Outcome("front", "front", True, "Тест"))
+        on_result(Outcome("front", "front", OutcomeStatus.SUCCESS, "Тест"))
 
     monkeypatch.setattr("shtrih_print_sync.gui.prepare_upload", prepare)
     monkeypatch.setattr("shtrih_print_sync.gui.run_scales", exchange)
@@ -2061,7 +2080,9 @@ def test_import_recovery_and_reexport(tmp_path, qt, monkeypatch, version):
         {"user": "login", "password": "old", "front": "30"},
     )
     history = History(tmp_path / "history.sqlite3")
-    history.record("check", Outcome("front", "Весы", True, "На связи"), "front")
+    history.record(
+        "check", Outcome("front", "Весы", OutcomeStatus.SUCCESS, "На связи"), "front"
+    )
     before = history.recent()
     window = OperatorWindow(storage, history)
     try:
@@ -2477,11 +2498,11 @@ def test_partial_write_is_an_error_in_details_and_journal(tmp_path, qt):
     page = ExchangePage(storage, history)
     try:
         page.action = "sync"
-        summary = UploadResult(
-            0, 0, partial=1, accepted_lines=1, total_lines=2
-        ).summary()
+        summary = upload_summary(
+            UploadResult(0, 0, partial=1, accepted_lines=1, total_lines=2)
+        )
         message = f"Выгрузка не завершена.\n{summary}"
-        page.show_outcome(Outcome("front", "front", False, message))
+        page.show_outcome(Outcome("front", "front", OutcomeStatus.ERROR, message))
         assert page.details_text["front"] == message
         assert page.retry_keys == ["front"]
         assert not history.last_successes()
@@ -2532,7 +2553,14 @@ def test_stop_upload_button_is_visible_only_during_sync_write(
             finally:
                 check_release.set()
             for key in keys:
-                on_result(Outcome(key, settings.scales[key].name, True, "На связи."))
+                on_result(
+                    Outcome(
+                        key,
+                        settings.scales[key].name,
+                        OutcomeStatus.SUCCESS,
+                        "На связи.",
+                    )
+                )
             return
         assert callable(stop_requested)
         write_started.set()
@@ -2541,7 +2569,11 @@ def test_stop_upload_button_is_visible_only_during_sync_write(
         finally:
             write_release.set()
         for key in keys:
-            on_result(Outcome(key, settings.scales[key].name, True, "Записано."))
+            on_result(
+                Outcome(
+                    key, settings.scales[key].name, OutcomeStatus.SUCCESS, "Записано."
+                )
+            )
 
     monkeypatch.setattr("shtrih_print_sync.gui.prepare_upload", prepare)
     monkeypatch.setattr("shtrih_print_sync.gui.run_scales", exchange)
@@ -2612,12 +2644,24 @@ def test_stop_after_current_weights_marks_remaining_unprocessed_and_resumes_fres
         if len(runs) > 1:
             assert not stop_requested()
             for key in keys:
-                on_result(Outcome(key, settings.scales[key].name, True, "Записано."))
+                on_result(
+                    Outcome(
+                        key,
+                        settings.scales[key].name,
+                        OutcomeStatus.SUCCESS,
+                        "Записано.",
+                    )
+                )
             return
         write_started.set()
         try:
             on_result(
-                Outcome(keys[0], settings.scales[keys[0]].name, True, "Записано.")
+                Outcome(
+                    keys[0],
+                    settings.scales[keys[0]].name,
+                    OutcomeStatus.SUCCESS,
+                    "Записано.",
+                )
             )
             deadline = time.monotonic() + 10
             while not stop_requested():
@@ -2631,9 +2675,8 @@ def test_stop_after_current_weights_marks_remaining_unprocessed_and_resumes_fres
                     Outcome(
                         key,
                         settings.scales[key].name,
-                        False,
+                        OutcomeStatus.UNPROCESSED,
                         f"Не обработано: остановлено до записи ({key}).",
-                        unprocessed=True,
                     )
                 )
         finally:
@@ -2699,8 +2742,12 @@ def test_stop_after_current_weights_marks_remaining_unprocessed_and_resumes_fres
 @pytest.mark.parametrize("close", [False, True])
 def test_background_report_keeps_original_run(tmp_path, qt, monkeypatch, close):
     history = History(tmp_path / "journal.sqlite3")
-    history.record("check", Outcome("a", "Первый", True, "Другой"), "a")
-    history.record("check", Outcome("b", "Второй", True, "Выбран", "trace:b"), "b")
+    history.record(
+        "check", Outcome("a", "Первый", OutcomeStatus.SUCCESS, "Другой"), "a"
+    )
+    history.record(
+        "check", Outcome("b", "Второй", OutcomeStatus.SUCCESS, "Выбран", "trace:b"), "b"
+    )
     window = OperatorWindow(LocalSettings(tmp_path), history)
     journal = window.journal
     journal.reload()
@@ -2746,7 +2793,11 @@ def test_background_report_keeps_original_run(tmp_path, qt, monkeypatch, close):
 @pytest.mark.parametrize("choice", ["save", "cancel", "error", "exact"])
 def test_report_limit_in_utf8_bytes(tmp_path, qt, monkeypatch, choice):
     history = History(tmp_path / "journal.sqlite3")
-    history.record("check", Outcome("key", "Весы", True, "Итог", "Сведения"), "key")
+    history.record(
+        "check",
+        Outcome("key", "Весы", OutcomeStatus.SUCCESS, "Итог", "Сведения"),
+        "key",
+    )
     journal = JournalPage(history)
     journal.reload()
     journal.copy_report.click()
@@ -2786,7 +2837,11 @@ def test_report_failure_preserves_summary_and_hides_exception(
     tmp_path, qt, monkeypatch
 ):
     history = History(tmp_path / "journal.sqlite3")
-    history.record("sync", Outcome("key", "Весы", True, "Готово", "trace:test"), "key")
+    history.record(
+        "sync",
+        Outcome("key", "Весы", OutcomeStatus.SUCCESS, "Готово", "trace:test"),
+        "key",
+    )
     journal = JournalPage(history)
     journal.reload()
 
@@ -2811,7 +2866,9 @@ def test_journal_copies_resolved_trace_and_result(
     assert stored.startswith("trace:")
 
     history = History(tmp_path / "journal.sqlite3")
-    history.record("check", Outcome("key", "Весы", True, "Итог", stored), "key")
+    history.record(
+        "check", Outcome("key", "Весы", OutcomeStatus.SUCCESS, "Итог", stored), "key"
+    )
     journal = JournalPage(history)
     journal.reload()
 
@@ -2829,7 +2886,9 @@ def test_journal_copies_resolved_trace_and_result(
 def test_journal_keeps_legacy_plain_report(tmp_path: Path, qt: QApplication) -> None:
     stored = "Старый отчёт без ссылки"
     history = History(tmp_path / "journal.sqlite3")
-    history.record("check", Outcome("key", "Весы", True, "Итог", stored), "key")
+    history.record(
+        "check", Outcome("key", "Весы", OutcomeStatus.SUCCESS, "Итог", stored), "key"
+    )
     journal = JournalPage(history)
     journal.reload()
 
@@ -2853,7 +2912,9 @@ def test_journal_explains_lost_trace_after_rotation(
         segment.unlink()
 
     history = History(tmp_path / "journal.sqlite3")
-    history.record("check", Outcome("key", "Весы", True, "Итог", stored), "key")
+    history.record(
+        "check", Outcome("key", "Весы", OutcomeStatus.SUCCESS, "Итог", stored), "key"
+    )
     journal = JournalPage(history)
     journal.reload()
 
@@ -2923,24 +2984,27 @@ def test_journal_search_and_filters_include_preparation_failures(
     history = History(tmp_path / "journal.sqlite3")
     history.record(
         "prepare",
-        Outcome("front", "Прилавок", True, "Товары получены"),
+        Outcome("front", "Прилавок", OutcomeStatus.SUCCESS, "Товары получены"),
         "front",
         run_id="upload",
     )
     history.record(
         "prepare",
-        Outcome("back", "Склад", False, "Нет цен для СКЛАДА"),
+        Outcome("back", "Склад", OutcomeStatus.ERROR, "Нет цен для СКЛАДА"),
         "back",
         run_id="upload",
     )
     history.record(
         "sync",
-        Outcome("front", "Прилавок", True, "Записано"),
+        Outcome("front", "Прилавок", OutcomeStatus.SUCCESS, "Записано"),
         "front",
         run_id="upload",
     )
     history.record(
-        "check", Outcome("back", "Склад", True, "На связи"), "back", run_id="check"
+        "check",
+        Outcome("back", "Склад", OutcomeStatus.SUCCESS, "На связи"),
+        "back",
+        run_id="check",
     )
     journal = JournalPage(history)
     journal.reload()
@@ -3083,7 +3147,7 @@ def test_same_catalog_notices_in_preview_plan_exchange_and_journal(
         check(history.recent()[0][-1])
         (plan,) = jobs.plan_scales(settings, ["front"], cli.secret)
         assert plan.ok is not offline
-        check(jobs.format_write_plan(plan))
+        check(format_write_plan(plan))
         page.action = "sync"
         jobs.run_scales(
             settings,
@@ -3333,7 +3397,7 @@ def test_partial_history_failure_does_not_repeat_upload(tmp_path, qt, monkeypatc
         page.finish_prepare(
             {"retail": CatalogResult([Product(1, 1, "Сыр", 1200)], [])}, ""
         )
-        page.show_outcome(Outcome("front", "Весы", True, "Готово"))
+        page.show_outcome(Outcome("front", "Весы", OutcomeStatus.SUCCESS, "Готово"))
         page.finish_upload()
         assert calls == ["prepare", "sync"] and len(history.recent()) == 1
         assert not page.retry_keys and page.outcomes["front"].ok
@@ -3493,7 +3557,7 @@ def test_install_protects_retry_after_failed_job(tmp_path, monkeypatch, qt, manu
     def exchange(settings, keys, action, get_secret, progress, result, **kwargs):
         if len(keys) == 2:
             raise RuntimeError("Обрыв обмена")
-        result(Outcome("front", "front", True, "Тест"))
+        result(Outcome("front", "front", OutcomeStatus.SUCCESS, "Тест"))
 
     async def download(*args, **kwargs):
         downloads.append(installer)

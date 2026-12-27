@@ -48,16 +48,22 @@ from PySide6.QtWidgets import (
 )
 
 from .admin import SettingsPage
+from .application.results import (
+    Action,
+    HistoryAction,
+    Outcome,
+    OutcomeStatus,
+    PreparationError,
+    PreparationResult,
+    ScaleProgress,
+    catalog_status,
+)
 from .catalog import CatalogResult
 from .config import Scale, Settings, normalize_mappings, parse_settings
 from .diagnostics import Trace
 from .help_page import HelpPage
 from .icons import app_icon, glyph_icon, icon_button
 from .jobs import (
-    Action,
-    HistoryAction,
-    Outcome,
-    ScaleProgress,
     data_dir,
     describe_error,
     operation_lock,
@@ -183,9 +189,9 @@ class ExchangePage(QWidget):
             self.last_success = history.last_successes() if history is not None else {}
         except sqlite3.Error:
             self.last_success = {}
-        self.prepared: dict[str, CatalogResult | str] | None = None
+        self.prepared: dict[str, PreparationResult] | None = None
         self.prepared_keys: list[str] = []
-        self.prepared_results: dict[str, CatalogResult | str] = {}
+        self.prepared_results: dict[str, PreparationResult] = {}
         self.snapshot_keys: list[str] = []
         self.snapshot_read_at: datetime | None = None
         self.snapshot_deadline = 0.0
@@ -488,7 +494,7 @@ class ExchangePage(QWidget):
         item = self.scales.item(row, 0)
         return item is not None and item.checkState() == Qt.CheckState.Checked
 
-    def _catalog_for(self, key: str) -> CatalogResult | str | None:
+    def _catalog_for(self, key: str) -> PreparationResult | None:
         if self.settings is None or self.prepared is None:
             return None
         return self.prepared.get(self.settings.scales[key].profile)
@@ -855,7 +861,7 @@ class ExchangePage(QWidget):
 
     def _prepare(
         self, settings: Settings, keys: list[str], get_secret
-    ) -> tuple[dict[str, CatalogResult | str], str]:
+    ) -> tuple[dict[str, PreparationResult], str]:
         with Trace("Подготовка выгрузки", self.storage.path.parent) as trace:
             result = asyncio.run(
                 prepare_upload(settings, keys, get_secret, trace=trace)
@@ -1094,7 +1100,9 @@ class ExchangePage(QWidget):
         assert self.settings is not None
         scale = self.settings.scales[key]
         self.record_outcome(
-            action, Outcome(key, scale.name, False, message), journal_target(key, scale)
+            action,
+            Outcome(key, scale.name, OutcomeStatus.ERROR, message),
+            journal_target(key, scale),
         )
 
     def add_retry(self, key: str) -> None:
@@ -1102,7 +1110,7 @@ class ExchangePage(QWidget):
             self.retry_keys.append(key)
 
     def finish_prepare(
-        self, prepared: dict[str, CatalogResult | str], reference: str
+        self, prepared: dict[str, PreparationResult], reference: str
     ) -> bool:
         settings = self.settings
         if settings is None:
@@ -1116,14 +1124,19 @@ class ExchangePage(QWidget):
             profile = settings.scales[key].profile
             result = self.prepared.get(profile)
             if result is None:
-                result = "Ассортимент не подготовлен."
+                result = PreparationError(
+                    "prepare",
+                    settings.profiles[profile].source_id,
+                    profile,
+                    "Ассортимент не подготовлен.",
+                )
                 self.prepared[profile] = result
             self.prepared_results[key] = result
-            if isinstance(result, str):
-                detail = result
+            if isinstance(result, PreparationError):
+                detail = result.message
                 self.set_result(
                     key,
-                    f"Ошибка подготовки · {first_line(result)}",
+                    f"Ошибка подготовки · {first_line(detail)}",
                     ERROR_COLOR,
                     detail=detail,
                 )
@@ -1154,10 +1167,9 @@ class ExchangePage(QWidget):
                 Outcome(
                     key,
                     settings.scales[key].name,
-                    not isinstance(result, str),
+                    catalog_status(result),
                     detail,
                     reference,
-                    partial=isinstance(result, CatalogResult) and bool(result.skipped),
                 ),
                 journal_target(key, settings.scales[key]),
             )
@@ -1185,7 +1197,7 @@ class ExchangePage(QWidget):
         return [
             key
             for key in self.prepared_keys
-            if isinstance(self.prepared_results.get(key), str)
+            if isinstance(self.prepared_results.get(key), PreparationError)
         ]
 
     def _first_row(self, keys: list[str]) -> int | None:

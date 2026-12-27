@@ -15,6 +15,7 @@ import pytest
 from shtrih_print_sdk import DeviceError, ExtendedPlu
 
 from shtrih_print_sync import jobs, odata
+from shtrih_print_sync.application.results import PreparationError
 from shtrih_print_sync.catalog import Product
 from shtrih_print_sync.config import MissingSku, MultipleSku, Prices, load_settings
 from shtrih_print_sync.odata import EMPTY_GUID, UNF_PRICES, UNF_SKU, UNIT_CATALOG
@@ -278,7 +279,7 @@ def test_unf_prices_without_period(tmp_path: Path, monkeypatch, mode: str) -> No
             catalog = asyncio.run(
                 jobs.prepare_upload(settings, ["counter"], UNF_SECRETS.__getitem__)
             )["shop_fruits"]
-            assert not isinstance(catalog, str), catalog
+            assert not isinstance(catalog, PreparationError), catalog
             expected = [Product(77, 7702, "Груши", 24950)]
             if mode == "kg":
                 expected.insert(0, Product(76, 7601, "Яблоки", 4900))
@@ -489,7 +490,7 @@ def test_changed_page_blocks_only_affected_profile(tmp_path: Path, monkeypatch) 
         )
         other = prepared["warehouse_vegetables"]
         assert (
-            not isinstance(other, str)
+            not isinstance(other, PreparationError)
             and other.products[0].price_kopecks == FAILED_PRICE
         )
         outcomes = []
@@ -574,8 +575,8 @@ def test_sources_isolate_profiles_and_continue_after_one_source_fails(
         assert set(catalogs) == {"shop_fruits", "warehouse_vegetables"}
         shop_catalog = catalogs["shop_fruits"]
         warehouse_catalog = catalogs["warehouse_vegetables"]
-        assert not isinstance(shop_catalog, str), shop_catalog
-        assert not isinstance(warehouse_catalog, str), warehouse_catalog
+        assert not isinstance(shop_catalog, PreparationError), shop_catalog
+        assert not isinstance(warehouse_catalog, PreparationError), warehouse_catalog
         assert shop_catalog.products == [
             Product(GOOD_PLU, GOOD_CODE, "Яблоки", GOOD_PRICE)
         ]
@@ -711,9 +712,9 @@ def test_omitted_product_does_not_change_existing_plu(
                 jobs.prepare_upload(settings, ["counter"], secrets.__getitem__)
             )["shop_fruits"]
             assert (
-                isinstance(blocked, str)
-                and "Груши" in blocked
-                and "Не найден SKU" in blocked
+                isinstance(blocked, PreparationError)
+                and "Груши" in blocked.message
+                and "Не найден SKU" in blocked.message
             )
             settings.profiles["shop_fruits"] = replace(
                 profile, missing_sku=MissingSku.SKIP
@@ -736,7 +737,7 @@ def test_omitted_product_does_not_change_existing_plu(
             jobs.prepare_upload(settings, ["counter"], secrets.__getitem__)
         )
         catalog = prepared["shop_fruits"]
-        assert not isinstance(catalog, str), catalog
+        assert not isinstance(catalog, PreparationError), catalog
         if missing_sku:
             assert not catalog.excluded
             assert len(catalog.skipped) == 1 and "Груши" in catalog.skipped[0]

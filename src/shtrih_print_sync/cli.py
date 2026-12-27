@@ -7,12 +7,11 @@ from pathlib import Path
 
 from filelock import Timeout
 
+from .application.results import Outcome
 from .config import Settings, Source, load_settings, secret
 from .jobs import (
     SOURCE_ERRORS,
-    Outcome,
     describe_error,
-    format_write_plan,
     open_source,
     plan_scales,
     preview_catalog,
@@ -23,7 +22,7 @@ from .jobs import (
     unexpected_error,
 )
 from .odata import entity_metadata
-from .presentation.formatting import catalog_notes, warning_lines
+from .presentation.formatting import catalog_notes, format_write_plan, warning_lines
 
 
 async def show_metadata(source: Source, entity: str | None) -> None:

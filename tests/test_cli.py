@@ -6,9 +6,14 @@ from types import SimpleNamespace
 import pytest
 
 from shtrih_print_sync import cli, jobs
+from shtrih_print_sync.application.results import (
+    Outcome,
+    OutcomeStatus,
+    ScalePlanOutcome,
+    UploadResult,
+    WritePlanEntry,
+)
 from shtrih_print_sync.catalog import CatalogIssue, CatalogResult, Product
-from shtrih_print_sync.jobs import Outcome, ScalePlanOutcome
-from shtrih_print_sync.scale import UploadResult, WritePlanEntry
 
 
 @pytest.mark.parametrize(
@@ -35,7 +40,12 @@ def test_sync_exit_codes(monkeypatch, capsys, statuses, expected, strict):
         for key, status in zip(keys, statuses, strict=True):
             result(
                 Outcome(
-                    key, key, status != "error", status, partial=status == "partial"
+                    key,
+                    key,
+                    OutcomeStatus.SUCCESS
+                    if status == "ok"
+                    else OutcomeStatus[status.upper()],
+                    status,
                 )
             )
 

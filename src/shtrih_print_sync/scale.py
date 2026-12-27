@@ -7,7 +7,6 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from textwrap import wrap
 from time import monotonic
-from typing import Literal
 
 from shtrih_print_sdk import (
     CatalogEntryResult,
@@ -23,9 +22,11 @@ from shtrih_print_sdk import (
 )
 from shtrih_print_sdk import ScaleError as SDKError
 
+from .application.results import UploadResult, WritePlanEntry
 from .catalog import Product, bounded_integer, label_lines, validate_catalog
 from .config import Scale, ScaleTransport
 from .diagnostics import Trace, error_summary, step
+from .presentation.formatting import upload_summary
 
 
 class ScaleError(Exception):
@@ -36,67 +37,12 @@ class PluConflict(ScaleError):
     """Запись конкретного ПЛУ заблокирована проверкой."""
 
 
-type WritePlanStatus = Literal["new", "changed", "unchanged", "conflict"]
-
-
-@dataclass(frozen=True)
-class WritePlanEntry:
-    product: Product
-    status: WritePlanStatus
-    previous_price: int | None = None
-    reason: str = ""
-
-
 @dataclass(frozen=True)
 class CheckedRecord:
     previous: ExtendedPlu | None
     target: ExtendedPlu | None
     conflict: str = ""
     message_changes: tuple[MessageLine, ...] = ()
-
-
-@dataclass(frozen=True)
-class UploadResult:
-    """Подтверждены совпавшие и сверенные, записаны сверенные и принятые."""
-
-    confirmed: int
-    written: int
-    accepted: int = 0
-    partial: int = 0
-    unknown: int = 0
-    not_sent: int = 0
-    failed: int = 0
-    verified_lines: int = 0
-    accepted_lines: int = 0
-    total_lines: int = 0
-
-    @property
-    def verified(self) -> int:
-        return self.written - self.accepted
-
-    @property
-    def matched(self) -> int:
-        return self.confirmed - self.verified
-
-    def summary(self) -> str:
-        text = (
-            f"Совпало: {self.matched}. Записано и сверено: {self.verified}. "
-            f"Принято без сверки: {self.accepted}."
-        )
-        for label, count in (
-            ("Частично записано", self.partial),
-            ("Результат неизвестен", self.unknown),
-            ("Не отправлено на запись", self.not_sent),
-            ("Отклонено или не прошло сверку", self.failed),
-        ):
-            if count:
-                text += f" {label}: {count}."
-        if self.total_lines:
-            text += (
-                f" Строк описаний: сверено {self.verified_lines}, "
-                f"принято без сверки {self.accepted_lines}, к записи {self.total_lines}."
-            )
-        return text
 
 
 class UploadError(ScaleError):
@@ -946,7 +892,7 @@ def _upload_scale(
                     report_write(len(group))
     except (SDKError, ScaleError, OSError) as error:
         result = log.result(checked) if checked else UploadResult(0, 0, not_sent=total)
-        progress = f"Выгрузка не завершена. Подтверждено {result.confirmed} из {total}.\n{result.summary()}"
+        progress = f"Выгрузка не завершена. Подтверждено {result.confirmed} из {total}.\n{upload_summary(result)}"
         message = (
             f"Открытие канала: {describe_sdk_error(error)}"
             if isinstance(error, SDKError)

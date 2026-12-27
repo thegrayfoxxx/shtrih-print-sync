@@ -15,11 +15,11 @@ from shtrih_print_sdk import (
 )
 
 from shtrih_print_sync import diagnostics, scale
+from shtrih_print_sync.application.results import Outcome, OutcomeStatus
 from shtrih_print_sync.catalog import Product
 from shtrih_print_sync.config import Scale, ScaleTransport
 from shtrih_print_sync.diagnostic_settings import LogSettings
 from shtrih_print_sync.diagnostics import Trace, resolve_report, resolve_reports
-from shtrih_print_sync.jobs import Outcome
 from shtrih_print_sync.local import History
 
 DEVICE = Scale("Весы", "127.0.0.1", 1111, 0, "password", "test")
@@ -448,7 +448,9 @@ def test_history_keeps_legacy_rows_and_stores_reports_separately(tmp_path):
         )
     history = History(path)
     assert history.recent_detailed()[0][-1] == ""
-    history.record("check", Outcome("key", "Весы", False, "Итог", "Отчёт"), "key")
+    history.record(
+        "check", Outcome("key", "Весы", OutcomeStatus.ERROR, "Итог", "Отчёт"), "key"
+    )
     assert history.recent()[0][-1] == "Итог"
     assert history.recent_detailed()[0][-1] == "Отчёт"
     assert "key" in history.last_successes()

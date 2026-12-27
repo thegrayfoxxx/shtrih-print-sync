@@ -37,6 +37,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .application.results import ScalePlanOutcome
 from .catalog import CatalogResult, bounded_integer
 from .config import (
     DEFAULT_SOURCE_ID,
@@ -68,10 +69,8 @@ from .diagnostics import Trace
 from .icons import glyph_icon, icon_button
 from .jobs import (
     SOURCE_ERRORS,
-    ScalePlanOutcome,
     SecretReader,
     describe_error,
-    format_write_plan,
     list_product_groups,
     list_products,
     open_source,
@@ -83,6 +82,7 @@ from .jobs import (
 from .local import CLEANUP_WARNING, LocalSettings
 from .mapping_editor import MappingEditorDialog, sample_mapping
 from .odata import UNF_PRICES, entity_metadata
+from .presentation.formatting import format_write_plan
 from .profile_discovery import PublishedSchema, discover_schema
 from .profile_wizard import (
     CatalogPreview,

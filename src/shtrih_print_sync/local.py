@@ -9,14 +9,13 @@ from collections.abc import Iterable, Mapping
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from enum import IntEnum
 from pathlib import Path
 
 from filelock import FileLock, Timeout
 from keyring.backends.Windows import WinVaultKeyring
 
+from .application.results import HistoryAction, Outcome, OutcomeStatus
 from .config import normalize_sources, parse_settings, section, write_json
-from .jobs import HistoryAction, Outcome
 
 VAULT_SERVICE = "shtrih-print-sync"
 CLEANUP_WARNING = (
@@ -325,11 +324,8 @@ def journal_time(value: str) -> datetime | None:
         return None
 
 
-class HistoryStatus(IntEnum):
-    ERROR = 0
-    SUCCESS = 1
-    PARTIAL = 2
-    UNPROCESSED = 3
+# Совместимость с прежним именем статуса в журнале.
+HistoryStatus = OutcomeStatus
 
 
 @dataclass(frozen=True)
@@ -427,11 +423,6 @@ class History:
         assortment_title: str = "",
     ) -> None:
         completed_at = datetime.now(UTC).isoformat(timespec="seconds")
-        status = HistoryStatus.ERROR
-        if outcome.unprocessed:
-            status = HistoryStatus.UNPROCESSED
-        elif outcome.ok:
-            status = HistoryStatus.PARTIAL if outcome.partial else HistoryStatus.SUCCESS
         with closing(sqlite3.connect(self.path)) as database, database:
             database.execute(
                 "INSERT INTO results (completed_at, target, name, action, ok, message, "
@@ -442,7 +433,7 @@ class History:
                     target,
                     outcome.name,
                     action,
-                    status,
+                    int(outcome.status),
                     outcome.message,
                     outcome.diagnostics,
                     run_id,
