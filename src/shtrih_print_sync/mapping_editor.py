@@ -54,7 +54,14 @@ from .config import (
     SHELF_LIFE_UNITS as SHELF_LIFE_UNIT_VALUES,
 )
 from .icons import icon_button
-from .odata import UNF_CATALOG, UNF_PRICES, UNF_SKU
+from .odata import (
+    UNF_CATALOG,
+    UNF_PRICES,
+    UNF_SKU,
+    UNIT_CATALOG,
+    is_unf_price_register,
+    unf_price_problem,
+)
 from .profile_discovery import (
     CATALOG_NAMES,
     LINK,
@@ -543,6 +550,10 @@ def _problems_for_mapping(
             )
         else:
             price_fields = schema.registers[register]
+            if problem := unf_price_problem(
+                register, price_fields, schema.catalogs.get(UNIT_CATALOG)
+            ):
+                problems.append(problem)
             for key, role, allowed in _PRICE_REGISTER_ROLES:
                 value = _text(prices.get(key))
                 if problem := _role_problem(
@@ -876,10 +887,15 @@ async def sample_mapping(
             price_checks.append(("period", period, "период цены", PERIOD_TYPES))
         try:
             register_fields, register_keys = await _entity_metadata(infobase, register)
+            units = None
+            if is_unf_price_register(register):
+                units, _ = await _entity_metadata(infobase, UNIT_CATALOG)
         except ValueError as error:
             problems.append(str(error))
         else:
             problems.extend(_sample_problems(register_fields, register, price_checks))
+            if problem := unf_price_problem(register, register_fields, units):
+                problems.append(problem)
     if problems:
         raise ValueError(" ".join(dict.fromkeys(problems)))
 

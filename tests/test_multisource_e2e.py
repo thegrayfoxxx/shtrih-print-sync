@@ -2,6 +2,7 @@ import asyncio
 import base64
 import json
 import os
+import socket
 from collections.abc import Generator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
@@ -15,8 +16,8 @@ from shtrih_print_sdk import DeviceError, ExtendedPlu
 
 from shtrih_print_sync import jobs
 from shtrih_print_sync.catalog import Product
-from shtrih_print_sync.config import MissingSku, load_settings
-from shtrih_print_sync.odata import EMPTY_GUID, UNF_SKU
+from shtrih_print_sync.config import MissingSku, Prices, load_settings
+from shtrih_print_sync.odata import EMPTY_GUID, UNF_PRICES, UNF_SKU, UNIT_CATALOG
 from shtrih_print_sync.scale import check_scale, open_scale
 
 requires_emulator = pytest.mark.skipif(
@@ -61,6 +62,29 @@ FAILED_PRICE = 24950
 FAILED_SENTINEL_CODE = 999072
 FAILED_SENTINEL_PRICE = 11111
 
+UNF_METADATA = f"""\
+  <EntityType Name="Prices">
+    <Key><PropertyRef Name="Seq"/></Key>
+    <Property Name="Seq" Type="Edm.Int32"/>
+    <Property Name="Product" Type="Edm.Guid"/>
+    <Property Name="Kind" Type="Edm.Guid"/>
+    <Property Name="Price" Type="Edm.Decimal"/>
+    <Property Name="Характеристика_Key" Type="Edm.Guid"/>
+    <Property Name="ЕдиницаИзмерения" Type="Edm.String"/>
+    <Property Name="ЕдиницаИзмерения_Type" Type="Edm.String"/>
+  </EntityType>
+  <EntityType Name="Unit">
+    <Key><PropertyRef Name="Ref_Key"/></Key>
+    <Property Name="Ref_Key" Type="Edm.Guid"/>
+    <Property Name="Code" Type="Edm.String"/>
+  </EntityType>
+  <EntitySet Name="{UNF_PRICES}" EntityType="Prices"/>
+  <EntitySet Name="{UNIT_CATALOG}" EntityType="Unit"/>
+"""
+KILO = "00000000-0000-0000-0000-000000000166"
+PIECE = "00000000-0000-0000-0000-000000000796"
+KIND_FILTER = "Kind eq guid'00000000-0000-0000-0000-000000000001'"
+
 
 @dataclass
 class ODataFixture:
@@ -94,6 +118,7 @@ def odata_source(
     username: str,
     password: str,
     sku_rows: list[dict[str, object]] | None = None,
+    price_rows: list[dict[str, object]] | None = None,
 ) -> Generator[ODataFixture]:
     state = ODataFixture(username, password, products)
 
@@ -109,6 +134,8 @@ def odata_source(
                 return
             if url.path.endswith("/$metadata"):
                 body = METADATA
+                if price_rows is not None:
+                    body = body.replace("</Schema>", UNF_METADATA + "</Schema>")
                 if sku_rows is not None:
                     body = body.replace(
                         "</Schema>",
@@ -128,7 +155,24 @@ def odata_source(
                 is_count = path[-1] == "$count"
                 entity = path[-2] if is_count else path[-1]
                 rows = (sku_rows or []) if entity == UNF_SKU else state.products
-                skip = int(parse_qs(url.query).get("$skip", ["0"])[0])
+                query = parse_qs(url.query)
+                if entity in (UNF_PRICES, UNIT_CATALOG):
+                    if entity == UNF_PRICES:
+                        keys = " or ".join(
+                            f"Product eq guid'{row['Ref_Key']}'" for row in products
+                        )
+                        expected = f"({KIND_FILTER}) and ({keys})"
+                        rows = price_rows or []
+                    else:
+                        expected = "Code eq '166'"
+                        rows = [{"Ref_Key": KILO, "Code": "166"}]
+                    if query.get("$filter") != [expected]:
+                        self.send_error(400)
+                        return
+                    if not is_count:
+                        selected = query["$select"][0].split(",")
+                        rows = [{key: row[key] for key in selected} for row in rows]
+                skip = int(query.get("$skip", ["0"])[0])
                 body = (
                     str(len(rows)) if is_count else json.dumps({"value": rows[skip:]})
                 )
@@ -151,6 +195,115 @@ def odata_source(
         finally:
             server.shutdown()
             worker.join(timeout=5)
+
+
+@contextmanager
+def unf_shop(tmp_path: Path, port: int, unit: str, *, skip: bool):
+    products: list[dict[str, object]] = [
+        {**SHOP_PRODUCT, "PLU": 76, "Code": 7601},
+        {**WAREHOUSE_PRODUCT, "PLU": 77, "Code": 7702},
+    ]
+    prices: list[dict[str, object]] = [
+        {
+            "Seq": index,
+            "Product": product["Ref_Key"],
+            "Price": "49.00" if index == 1 else product["Price"],
+            "Характеристика_Key": EMPTY_GUID,
+            "ЕдиницаИзмерения": unit if index == 1 else KILO,
+            "ЕдиницаИзмерения_Type": f"StandardODATA.{UNIT_CATALOG}",
+        }
+        for index, product in enumerate(products, start=1)
+    ]
+    with odata_source(
+        products, username="shop-user", password="shop-password", price_rows=prices
+    ) as shop:
+        path = tmp_path / "config.toml"
+        write_multisource_config(path, shop=shop, warehouse=shop, emulator_port=port)
+        settings = load_settings(path)
+        settings.profiles["shop_fruits"] = replace(
+            settings.profiles["shop_fruits"],
+            price=None,
+            product_key="Ref_Key",
+            prices=Prices(
+                UNF_PRICES, "Product", "Price", KIND_FILTER, skip_wrong_unit=skip
+            ),
+        )
+        yield settings
+
+
+UNF_SECRETS = {
+    "SHOP_ODATA_USER": "shop-user",
+    "SHOP_ODATA_PASSWORD": "shop-password",
+    "COUNTER_PASSWORD": "30",
+}
+
+
+@pytest.mark.parametrize("mode", ["stop", "skip", "kg"])
+def test_unf_prices_without_period(tmp_path: Path, monkeypatch, mode: str) -> None:
+    monkeypatch.setattr(jobs, "operation_lock", lambda _name: nullcontext())
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as trap:
+        trap.bind(("127.0.0.1", 0))
+        unit = KILO if mode == "kg" else PIECE
+        with unf_shop(
+            tmp_path, trap.getsockname()[1], unit, skip=mode == "skip"
+        ) as settings:
+            if mode == "stop":
+                outcomes = []
+                jobs.run_scales(
+                    settings,
+                    ["counter"],
+                    "sync",
+                    UNF_SECRETS.__getitem__,
+                    lambda _: None,
+                    outcomes.append,
+                    diagnostics_directory=tmp_path,
+                )
+                (result,) = outcomes
+                assert not result.ok and "не за килограмм" in result.message
+                trap.setblocking(False)
+                with pytest.raises(BlockingIOError):
+                    trap.recvfrom(4096)
+                return
+            catalog = asyncio.run(
+                jobs.prepare_upload(settings, ["counter"], UNF_SECRETS.__getitem__)
+            )["shop_fruits"]
+            assert not isinstance(catalog, str), catalog
+            expected = [Product(77, 7702, "Груши", 24950)]
+            if mode == "kg":
+                expected.insert(0, Product(76, 7601, "Яблоки", 4900))
+                assert not catalog.skipped
+            else:
+                assert len(catalog.skipped) == 1
+                assert "не за килограмм" in catalog.skipped[0]
+            assert catalog.products == expected
+
+
+@requires_emulator
+def test_unf_skip_preserves_existing_plu(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(jobs, "operation_lock", lambda _name: nullcontext())
+    port = int(os.environ["SHTRIH_TEST_EMULATOR_PORT"])
+    with unf_shop(tmp_path, port, PIECE, skip=True) as settings:
+        counter = settings.scales["counter"]
+        sentinel = ExtendedPlu(
+            number=76, item_code=7601, name="Старые яблоки", price_minor=11111
+        )
+        with open_scale(counter, "30") as client:
+            client.write_extended_plu(sentinel)
+        outcomes = []
+        jobs.run_scales(
+            settings,
+            ["counter"],
+            "sync",
+            UNF_SECRETS.__getitem__,
+            lambda _: None,
+            outcomes.append,
+            diagnostics_directory=tmp_path,
+        )
+        (result,) = outcomes
+        assert result.ok and result.partial and "не за килограмм" in result.message
+        with open_scale(counter, "30") as client:
+            assert client.read_extended_plu(76).price_minor == sentinel.price_minor
+            assert client.read_extended_plu(77).price_minor == 24950
 
 
 def write_multisource_config(

@@ -38,6 +38,7 @@ from shtrih_print_sync.jobs import (
     SecretReader,
 )
 from shtrih_print_sync.local import History, HistoryStatus, LocalSettings, write_json
+from shtrih_print_sync.odata import EMPTY_GUID, UNIT_CATALOG
 from shtrih_print_sync.product_groups import ProductGroupFields
 from shtrih_print_sync.profile_discovery import Fields, NamedReference, PublishedSchema
 from shtrih_print_sync.profile_wizard import PricePolicyFields, ProfileWizard
@@ -754,11 +755,17 @@ def test_profile_wizard_fixed_mapping_preserves_mapping_and_business_edits(
     register_fields: Fields = {
         "Номенклатура_Key": "Edm.Guid",
         "Цена": "Edm.Decimal",
+        "Характеристика_Key": "Edm.Guid",
+        "ЕдиницаИзмерения": "Edm.String",
+        "ЕдиницаИзмерения_Type": "Edm.String",
         "ВидЦены_Key": "Edm.Guid",
         "Period": "Edm.DateTime",
     }
     schema = PublishedSchema(
-        {goods: catalog_fields},
+        {
+            goods: catalog_fields,
+            UNIT_CATALOG: {"Ref_Key": "Edm.Guid", "Code": "Edm.String"},
+        },
         {register: register_fields},
         (NamedReference(retail, "Розничная"),),
     )
@@ -864,6 +871,13 @@ def test_profile_wizard_fixed_mapping_preserves_mapping_and_business_edits(
         groups.limit.setChecked(False)
         assert "product_groups" not in wizard.proposal()[1]
 
+        del register_fields["ЕдиницаИзмерения_Type"]
+        wizard.begin(
+            schema, "Фрукты", existing=existing, source_id="shop", fixed_mapping=True
+        )
+        with pytest.raises(ValueError, match="ЕдиницаИзмерения_Type"):
+            wizard.proposal()
+
         broken = dict(existing, entity="Catalog_Отсутствует")
         wizard.begin(
             schema,
@@ -905,7 +919,11 @@ def test_unf_wizard_previews_selected_price_before_saving(
             "Номенклатура_Key": "Guid",
             "ВидЦены_Key": "Guid",
             "Цена": "Decimal",
+            "Характеристика_Key": "Guid",
+            "ЕдиницаИзмерения": "String",
+            "ЕдиницаИзмерения_Type": "String",
         },
+        UNIT_CATALOG: {"Ref_Key": "Guid", "Code": "String"},
         kinds: {"Ref_Key": "Guid", "Description": "String"},
     }
     definitions = []
@@ -920,7 +938,14 @@ def test_unf_wizard_previews_selected_price_before_saving(
             f'<EntitySet Name="{entity}" EntityType="Type{index}"/>'
         )
     metadata = f"<Schema>{''.join(definitions)}</Schema>"
+    kilo = "00000000-0000-0000-0000-000000000166"
+    base_price = {
+        "Характеристика_Key": EMPTY_GUID,
+        "ЕдиницаИзмерения": kilo,
+        "ЕдиницаИзмерения_Type": f"StandardODATA.{UNIT_CATALOG}",
+    }
     rows = {
+        UNIT_CATALOG: [{"Ref_Key": kilo, "Code": "166"}],
         goods: [
             {
                 "Ref_Key": product,
@@ -937,9 +962,9 @@ def test_unf_wizard_previews_selected_price_before_saving(
         ],
         kinds: [{"Ref_Key": retail, "Description": "Розничная"}],
         register: [
-            {"Seq": 1, "Номенклатура_Key": product, "Цена": "129.90"},
-            {"Seq": 2, "Номенклатура_Key": retail, "Цена": "12.00"},
-            {"Seq": 3, "Номенклатура_Key": retail, "Цена": "13.00"},
+            {**base_price, "Seq": 1, "Номенклатура_Key": product, "Цена": "129.90"},
+            {**base_price, "Seq": 2, "Номенклатура_Key": retail, "Цена": "12.00"},
+            {**base_price, "Seq": 3, "Номенклатура_Key": retail, "Цена": "13.00"},
         ],
     }
     expected_price_filter = f"ВидЦены_Key eq guid'{retail}'"
@@ -954,9 +979,12 @@ def test_unf_wizard_previews_selected_price_before_saving(
             else:
                 entity = path[-2] if resource == "$count" else resource
                 query = parse_qs(url.query)
-                if entity == register and query.get("$filter") != [
-                    expected_price_filter
-                ]:
+                product_filter = f"Номенклатура_Key eq guid'{product}'"
+                both = f"{product_filter} or Номенклатура_Key eq guid'{other}'"
+                if entity == register and query.get("$filter") not in (
+                    [f"({expected_price_filter}) and ({product_filter})"],
+                    [f"({expected_price_filter}) and ({both})"],
+                ):
                     self.send_error(400)
                     return
                 data_rows = rows[entity]
@@ -1084,7 +1112,9 @@ def test_unf_wizard_previews_selected_price_before_saving(
             wait_for(lambda: not window.settings_busy)
             assert wizard.preview.skipped.count() == 1
             wizard.back.click()
-            rows[register].append({"Seq": 4, "Номенклатура_Key": other, "Цена": "0.00"})
+            rows[register].append(
+                {**base_price, "Seq": 4, "Номенклатура_Key": other, "Цена": "0.00"}
+            )
             wizard.next.click()
             wait_for(lambda: not window.settings_busy)
             assert wizard.preview.skipped.count() == 0

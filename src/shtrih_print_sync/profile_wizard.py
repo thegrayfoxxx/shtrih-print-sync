@@ -33,7 +33,14 @@ from .config import (
     load_price_policies,
 )
 from .icons import glyph_icon, icon_button
-from .odata import UNF_CATALOG, UNF_PRICES, UNF_SKU, has_product_hierarchy
+from .odata import (
+    UNF_CATALOG,
+    UNF_PRICES,
+    UNF_SKU,
+    UNIT_CATALOG,
+    has_product_hierarchy,
+    unf_price_problem,
+)
 from .product_groups import ProductGroupFields
 from .profile_discovery import (
     BOOLEAN,
@@ -1115,6 +1122,10 @@ class ProfileWizard(QWidget):
                     f"«{register}». Дополните публикацию OData или измените "
                     "соответствие."
                 )
+            if problem := unf_price_problem(
+                register, register_fields, schema.catalogs.get(UNIT_CATALOG)
+            ):
+                return problem
             for key, label, types in (
                 ("product_key", "ссылка на товар", LINK),
                 ("value", "поле цены", NUMBER_OR_TEXT),
@@ -1739,6 +1750,10 @@ class ProfileWizard(QWidget):
         ):
             raise ValueError("Выберите набор цен, ключи для связи и поле с ценой.")
         fields = self._schema.registers[register]
+        if problem := unf_price_problem(
+            register, fields, self._schema.catalogs.get(UNIT_CATALOG)
+        ):
+            raise ValueError(problem)
         kind_fields = [
             field
             for field in ROLE_FIELDS["price_kind"]

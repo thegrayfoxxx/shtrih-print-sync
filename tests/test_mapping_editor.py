@@ -19,7 +19,7 @@ from shtrih_print_sync.mapping_editor import (
     sample_mapping,
     validate_mapping,
 )
-from shtrih_print_sync.odata import UNF_CATALOG, UNF_PRICES, UNF_SKU
+from shtrih_print_sync.odata import UNF_CATALOG, UNF_PRICES, UNF_SKU, UNIT_CATALOG
 from shtrih_print_sync.profile_discovery import PublishedSchema
 
 RULE_ID = "11111111-1111-4111-8111-111111111111"
@@ -40,6 +40,9 @@ PRICE_FIELDS = {
     "Period": "Edm.DateTime",
     "Номенклатура_Key": "Edm.Guid",
     "Цена": "Edm.Decimal",
+    "Характеристика_Key": "Edm.Guid",
+    "ЕдиницаИзмерения": "Edm.String",
+    "ЕдиницаИзмерения_Type": "Edm.String",
 }
 OPTIONAL_CATALOG_FIELDS = {
     **CATALOG_FIELDS,
@@ -71,6 +74,7 @@ def priced_schema() -> PublishedSchema:
         {
             "Catalog_Номенклатура": dict(CATALOG_FIELDS),
             UNF_CATALOG: dict(CATALOG_FIELDS),
+            UNIT_CATALOG: {"Ref_Key": "Edm.Guid", "Code": "Edm.String"},
         },
         {
             UNF_SKU: dict(SKU_FIELDS),
@@ -113,10 +117,12 @@ def optional_mapping(**extra: object) -> dict[str, object]:
 class FakeInfobase:
     def __init__(self) -> None:
         self.metadata = {
+            UNIT_CATALOG: {"Ref_Key": "Edm.Guid", "Code": "Edm.String"},
             "Catalog_Номенклатура": dict(CATALOG_FIELDS),
             UNF_PRICES: dict(PRICE_FIELDS),
         }
         self.keys = {
+            UNIT_CATALOG: ("Ref_Key",),
             "Catalog_Номенклатура": ("Ref_Key",),
             UNF_PRICES: ("Period", "Номенклатура_Key"),
         }
@@ -201,6 +207,38 @@ def separate_mapping() -> dict[str, object]:
             "period": "Period",
         },
     }
+
+
+@pytest.mark.parametrize(
+    "missing", ["Характеристика_Key", "ЕдиницаИзмерения", "ЕдиницаИзмерения_Type"]
+)
+def test_unf_price_fields_required_without_period(missing: str) -> None:
+    mapping = separate_mapping()
+    prices = mapping["prices"]
+    assert isinstance(prices, dict)
+    del prices["period"]
+    schema = priced_schema()
+    del schema.registers[UNF_PRICES][missing]
+    with pytest.raises(ValueError, match=missing):
+        validate_mapping(mapping, schema)
+
+    db = FakeInfobase()
+    del db.metadata[UNF_PRICES][missing]
+    with pytest.raises(ValueError, match=missing):
+        asyncio.run(sample_mapping(cast(Infobase, db), mapping))
+    assert not db.get_calls
+
+
+def test_unf_requires_published_unit_catalog() -> None:
+    schema = priced_schema()
+    del schema.catalogs[UNIT_CATALOG]
+    with pytest.raises(ValueError, match=UNIT_CATALOG):
+        validate_mapping(separate_mapping(), schema)
+    db = FakeInfobase()
+    del db.metadata[UNIT_CATALOG]["Code"]
+    with pytest.raises(ValueError, match="Code"):
+        asyncio.run(sample_mapping(cast(Infobase, db), separate_mapping()))
+    assert not db.get_calls
 
 
 def test_inline_mapping_suggestions_and_canonical_shape(

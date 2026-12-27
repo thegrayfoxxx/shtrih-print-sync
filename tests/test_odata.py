@@ -225,7 +225,7 @@ def test_unf_rule_loads_assigned_plu_sku_and_latest_price(monkeypatch, price_iss
                 return prices
             case odata.UNIT_CATALOG:
                 assert condition == "Code eq '166'"
-                return [{"Ref_Key": kilo}]
+                return [{"Ref_Key": kilo, "Code": "166"}]
         pytest.fail(f"Unexpected entity {entity}")
 
     monkeypatch.setattr(odata, "read_rows", read_rows)
@@ -285,6 +285,87 @@ def test_unf_rule_loads_assigned_plu_sku_and_latest_price(monkeypatch, price_iss
         assert any(
             issue.code == "shelf_life_months_converted" for issue in result.issues
         )
+
+
+@pytest.mark.parametrize("period", [None, "Period"])
+@pytest.mark.parametrize(
+    "case, error",
+    [
+        ("kg", None),
+        ("piece", "не за килограмм"),
+        ("wrong_type", "не за килограмм"),
+        ("skip_all", "Нет товаров с ценой за кг"),
+        ("legacy_zero", "не за килограмм"),
+        ("variant_only", "Не найдена цена"),
+        ("variant_and_base", None),
+        ("duplicate", "несколько цен"),
+        ("no_kg", "килограмм.*166"),
+        ("other_code", "килограмм.*166"),
+    ],
+)
+def test_unf_unit_and_characteristic_independent_of_period(
+    monkeypatch, period, case, error
+):
+    product = str(UUID(int=0xABC))
+    kilo = str(UUID(int=0xDEF))
+    price = {
+        "Product": product,
+        "Price": 49,
+        "Характеристика_Key": odata.EMPTY_GUID,
+        "ЕдиницаИзмерения": kilo.upper(),
+        "ЕдиницаИзмерения_Type": f"StandardODATA.{odata.UNIT_CATALOG}",
+    }
+    if period:
+        price[period] = "2021-01-01T00:00:00Z"
+    if case in {"piece", "skip_all", "legacy_zero"}:
+        price["ЕдиницаИзмерения"] = str(UUID(int=42))
+    if case == "wrong_type":
+        price["ЕдиницаИзмерения_Type"] = "StandardODATA.Catalog_Другой"
+    variant = dict(price, Характеристика_Key=str(UUID(int=1)), Price=12)
+    rows = {
+        "variant_only": [variant],
+        "variant_and_base": [variant, price],
+        "duplicate": [price, dict(price, Price=50)],
+    }.get(case, [price])
+
+    async def read_rows(db, entity, fields, condition, *, optional_fields=()):
+        if entity == "Catalog_Goods":
+            key = product.upper() if case == "kg" else product
+            return [{"Ref_Key": key, "Name": "Яблоки", "PLU": 1, "Code": 2}]
+        if entity == odata.UNIT_CATALOG:
+            assert condition == "Code eq '166'"
+            code = "796" if case == "other_code" else "166"
+            return [] if case == "no_kg" else [{"Ref_Key": kilo, "Code": code}]
+        assert entity == odata.UNF_PRICES
+        return [{key: row[key] for key in fields} for row in rows]
+
+    monkeypatch.setattr(odata, "read_rows", read_rows)
+    profile = load_profile(
+        {
+            "entity": "Catalog_Goods",
+            "filter": "IsWeighted eq true",
+            "product_key": "Ref_Key",
+            "name": "Name",
+            "plu": "PLU",
+            "code": "Code",
+            "missing_price": "zero" if case == "legacy_zero" else "stop",
+            "prices": {
+                "entity": odata.UNF_PRICES,
+                "product_key": "Product",
+                "value": "Price",
+                "wrong_unit_price": "skip" if case == "skip_all" else "stop",
+                **({"period": period} if period else {}),
+            },
+        }
+    )
+    db = Infobase("http://127.0.0.1", "test", "u", "p")
+    if error:
+        with pytest.raises(ValueError, match=error):
+            asyncio.run(read_catalog(db, profile))
+    else:
+        result = asyncio.run(read_catalog(db, profile))
+        assert result.products == [odata.Product(1, 2, "Яблоки", 4900)]
+        assert bool(result.price_periods) == bool(period)
 
 
 @pytest.mark.parametrize("base_sku_count", [0, 1, 2])

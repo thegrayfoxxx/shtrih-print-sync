@@ -42,6 +42,7 @@ UNF_DESCRIPTION = UNF_DESCRIPTION_FIELD
 UNF_SHELF_LIFE = UNF_SHELF_LIFE_FIELD
 UNF_SHELF_LIFE_UNIT = UNF_SHELF_LIFE_UNIT_FIELD
 UNF_PRICES = "InformationRegister_ЦеныНоменклатуры"
+UNF_PRICE_FIELDS = ("Характеристика_Key", "ЕдиницаИзмерения", "ЕдиницаИзмерения_Type")
 UNF_RULES = "Catalog_ПравилаОбменаСПодключаемымОборудованиемOffline"
 UNF_SKU = "InformationRegister_КодыТоваровSKU"
 UNF_PLU = "InformationRegister_КодыТоваровPLUНаОборудовании"
@@ -412,6 +413,31 @@ def price_period(value: object, *, timezone: str | None = None) -> datetime:
         ) from None
 
 
+def is_unf_price_register(entity: str) -> bool:
+    return entity == UNF_PRICES
+
+
+def unf_price_problem(
+    entity: str,
+    fields: Mapping[str, str | None],
+    units: Mapping[str, str | None] | None,
+) -> str:
+    if not is_unf_price_register(entity):
+        return ""
+    missing = [field for field in UNF_PRICE_FIELDS if field not in fields]
+    if not missing:
+        if units is None:
+            return f"Для проверки цены за килограмм опубликуйте {UNIT_CATALOG}."
+        entity = UNIT_CATALOG
+        missing = [field for field in ("Ref_Key", "Code") if field not in units]
+        if not missing:
+            return ""
+    return (
+        f"{entity}: для проверки цены за килограмм в OData "
+        f"отсутствуют поля: {', '.join(missing)}."
+    )
+
+
 async def read_prices(
     infobase: Infobase,
     source: Prices,
@@ -424,13 +450,11 @@ async def read_prices(
     effective_periods: dict[str, datetime] | None = None,
 ) -> tuple[dict[str, object], set[str]]:
     fields = [source.product_key, source.value]
-    unf = source.entity == UNF_PRICES and source.period is not None
+    unf = is_unf_price_register(source.entity)
     if source.period:
         fields.append(source.period)
     if unf:
-        fields.extend(
-            ("Характеристика_Key", "ЕдиницаИзмерения", "ЕдиницаИзмерения_Type")
-        )
+        fields.extend(UNF_PRICE_FIELDS)
         rows = await read_matching_rows(
             infobase,
             source.entity,
@@ -509,8 +533,16 @@ async def read_prices(
         )
     wrong_units: set[str] = set()
     if unf and latest:
-        units = await read_rows(infobase, UNIT_CATALOG, ["Ref_Key"], "Code eq '166'")
-        kilos = {str(row["Ref_Key"]).lower() for row in units}
+        try:
+            units = await read_rows(
+                infobase, UNIT_CATALOG, ["Ref_Key", "Code"], "Code eq '166'"
+            )
+        except KeyError:
+            raise ValueError(f"В OData отсутствует набор «{UNIT_CATALOG}».") from None
+        kilos = {
+            str(UUID(str(row["Ref_Key"]))) for row in units if row["Code"] == "166"
+        }
+        kilos.discard(EMPTY_GUID)
         if not kilos:
             raise ValueError(
                 "В классификаторе УНФ не найдена единица «килограмм» (166)."
@@ -524,7 +556,7 @@ async def read_prices(
         if wrong_units and not source.skip_wrong_unit and issues is None:
             examples = ", ".join(sorted(str(names[key]) for key in wrong_units)[:5])
             raise ValueError(
-                f"Последняя цена указана не за килограмм у товаров "
+                f"Цена указана не за килограмм у товаров "
                 f"({len(wrong_units)}): {examples}."
             )
     if future_only is not None:
@@ -736,10 +768,8 @@ async def read_catalog(
                 f"Исключено вручную: {len(excluded)}."
             )
     entries: list[tuple[str, Row]] = []
-    unf_price = (
-        profile.prices is not None
-        and profile.prices.period is not None
-        and profile.prices.entity == UNF_PRICES
+    unf_price = profile.prices is not None and is_unf_price_register(
+        profile.prices.entity
     )
     if profile.product_key:
         for row in rows:
@@ -866,7 +896,7 @@ def _price_for_product(
     if wrong_unit and profile.prices:
         if profile.prices.skip_wrong_unit:
             return None, "цена указана не за килограмм"
-        raise ValueError("Последняя цена указана не за килограмм.")
+        raise ValueError("Цена указана не за килограмм.")
     legacy_zero = profile.missing_price is MissingPrice.ZERO
     if price is None or (isinstance(price, str) and not price.strip()):
         reason = (
