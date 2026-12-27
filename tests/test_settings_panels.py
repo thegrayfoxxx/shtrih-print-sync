@@ -75,3 +75,37 @@ def test_maintenance_failure_keeps_draft_until_retry(page, monkeypatch, section)
     save.click()
     assert events == [section]
     assert not page.dirty
+
+
+def test_source_cancel_failure_and_reopen(page, monkeypatch):
+    sources = page.sources
+    sources._open_source_form(new=True)
+    sources._source_password.setText("cancelled")
+    sources._cancel_source()
+    assert not sources._source_password.text()
+    assert not page.dirty
+    sources._open_source_form(new=True)
+    sources._source_url.setText("https://example.com/base")
+    sources._source_user.setText("user")
+    sources._source_password.setText("secret")
+    sources._source_title_edit.setText("Тест")
+    page.open_section("scales")
+    page.open_section("source")
+    assert page.dirty
+    page._set_running(True)
+    assert not sources._source_check.isEnabled()
+    page._set_running(False)
+
+    def fail(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(page.storage, "save", fail)
+    sources._save_source()
+    assert page.dirty and not page.service.sources
+    assert not page.service.pending
+    monkeypatch.setattr(page.storage, "save", lambda *args, **kwargs: None)
+    sources._save_source()
+    assert not page.dirty
+    sources._open_source_form(next(iter(page.service.sources)))
+    assert sources._source_title_edit.text() == "Тест"
+    assert not sources._source_password.text()
