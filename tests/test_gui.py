@@ -42,7 +42,7 @@ from shtrih_print_sync.odata import EMPTY_GUID, UNIT_CATALOG
 from shtrih_print_sync.product_groups import ProductGroupFields
 from shtrih_print_sync.profile_discovery import Fields, NamedReference, PublishedSchema
 from shtrih_print_sync.profile_wizard import PricePolicyFields, ProfileWizard
-from shtrih_print_sync.scale import WritePlanEntry
+from shtrih_print_sync.scale import UploadResult, WritePlanEntry
 from shtrih_print_sync.settings_map import (
     ScaleMapAction,
     ScaleMapCheckStatus,
@@ -2318,6 +2318,27 @@ def _stop_settings_data() -> dict[str, object]:
     for port, key in [(1112, "back"), (1113, "spare")]:
         scales[key] = {**scales["front"], "port": port, "name": key}
     return config
+
+
+def test_partial_write_is_an_error_in_details_and_journal(tmp_path, qt):
+    storage = LocalSettings(tmp_path)
+    write_json(storage.path, _diagnostics_settings_data())
+    history = History(tmp_path / "writes.sqlite3")
+    page = ExchangePage(storage, history)
+    try:
+        page.action = "sync"
+        summary = UploadResult(
+            0, 0, partial=1, accepted_lines=1, total_lines=2
+        ).summary()
+        message = f"Выгрузка не завершена.\n{summary}"
+        page.show_outcome(Outcome("front", "front", False, message))
+        assert page.details_text["front"] == message
+        assert page.retry_keys == ["front"]
+        assert not history.last_successes()
+        assert history.recent()[0][-1] == message
+    finally:
+        page.close()
+        page.deleteLater()
 
 
 def test_stop_upload_button_is_visible_only_during_sync_write(

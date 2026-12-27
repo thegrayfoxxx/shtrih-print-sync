@@ -644,13 +644,12 @@ def run_scales(
                                     trace=trace,
                                     on_progress=partial(report_scale, key, index),
                                 )
-                            verified_writes = scale.verify_plu and (
-                                not scale.upload_descriptions or scale.verify_messages
-                            )
-                            label = "Подтверждено" if verified_writes else "Принято"
+                            label = "Подтверждено"
+                            if result.accepted:
+                                label = "Обработано" if result.confirmed else "Принято"
                             message = (
-                                f"{label} {result.confirmed}, записано {result.written} "
-                                f"({mode} режим)."
+                                f"{label} {result.confirmed + result.accepted}, записано {result.written} "
+                                f"({mode} режим).\n{result.summary()}"
                             )
                             if not scale.verify_plu:
                                 message += " Контрольное чтение ПЛУ отключено."

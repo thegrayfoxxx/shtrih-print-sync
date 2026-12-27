@@ -51,7 +51,7 @@ def test_partial_message_block_reports_acknowledged_line_count():
     )
     with pytest.raises(
         scale_module.ScaleError,
-        match=r"не подтверждена строка описания 2.*подтверждено: 1 из 3",
+        match=r"не подтверждена строка описания 2.*принято: 1 из 3",
     ):
         scale_module.write_descriptions(
             client, lines, batch=True, verify=False, trace=None
@@ -154,6 +154,149 @@ class FakeScale:
                 for line in lines
             )
         )
+
+
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("verify_plu", [False, True])
+@pytest.mark.parametrize("verify_messages", [False, True])
+@pytest.mark.parametrize(
+    "plu_change, text_change",
+    [(False, False), (True, False), (False, True), (True, True)],
+)
+def test_counts_only_actual_changes(
+    monkeypatch, batch, verify_plu, verify_messages, plu_change, text_change
+):
+    product = Product(1, 101, "Сыр", 12000, description="Состав")
+    previous = replace(
+        scale_module.planned_product(product),
+        message_number=1,
+        price_minor=11000 if plu_change else 12000,
+    )
+    fake = FakeScale(
+        [previous],
+        write_status=CatalogEntryStatus.VERIFIED
+        if verify_plu
+        else CatalogEntryStatus.ACKNOWLEDGED,
+    )
+    if not text_change:
+        fake.messages[1, 1] = "Состав"
+    monkeypatch.setattr(scale_module, "open_scale", lambda *_: nullcontext(fake))
+    device = replace(
+        DEVICE,
+        upload_descriptions=True,
+        verify_plu=verify_plu,
+        verify_messages=verify_messages,
+    )
+    upload = scale_module.upload_scale_batch if batch else scale_module.upload_scale
+    result = upload(device, "30", [product])
+    changed = plu_change or text_change
+    accepted = (plu_change and not verify_plu) or (text_change and not verify_messages)
+    assert result.matched == int(not changed)
+    assert result.verified == int(changed and not accepted)
+    assert result.accepted == int(accepted)
+    assert result.written == int(changed)
+    assert result.verified_lines == int(text_change and verify_messages)
+    assert result.accepted_lines == int(text_change and not verify_messages)
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_description_written_before_plu_timeout(tmp_path, monkeypatch, batch):
+    fake = FakeScale(failure=CatalogEntryResult(1, CatalogEntryStatus.UNKNOWN))
+    products = [
+        Product(1, 101, "Сыр", 12000, description="Состав"),
+        Product(2, 102, "Сок", 9000),
+    ]
+    device = replace(DEVICE, batch_upload=batch, upload_descriptions=True)
+    outcome = _run_scales(tmp_path, monkeypatch, fake, device, products)
+    assert not outcome.ok and "Частично записано: 1" in outcome.message
+    assert "Не отправлено на запись: 1" in outcome.message
+    assert "Строк описаний: сверено 1" in outcome.message
+    assert "результат записи неизвестен" in outcome.message
+    assert len(fake.writes) == 1
+
+
+@pytest.mark.parametrize("duplicate", [True, False])
+def test_incomplete_message_results_block_plu_write(tmp_path, monkeypatch, duplicate):
+    fake = FakeScale()
+    first = MessageLineResult(1, 1, CatalogEntryStatus.VERIFIED)
+    fake.upload_messages = Mock(
+        return_value=MessageUploadResult((first, first) if duplicate else (first,))
+    )
+    device = replace(DEVICE, batch_upload=True, upload_descriptions=True)
+    outcome = _run_scales(
+        tmp_path,
+        monkeypatch,
+        fake,
+        device,
+        [Product(1, 101, "Сыр", 12000, description="Состав\nМолоко")],
+    )
+    assert not outcome.ok and not fake.writes
+    assert "строк описания" in outcome.message
+    assert (
+        "Результат неизвестен: 1" if duplicate else "Частично записано: 1"
+    ) in outcome.message
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_mixed_verification_counts_only_changed_parts(tmp_path, monkeypatch, batch):
+    products = [
+        Product(1, 101, "Сыр", 12000, description="Состав"),
+        Product(2, 102, "Сок", 9000),
+        Product(3, 103, "Чай", 8000),
+    ]
+    fake = FakeScale(
+        [
+            replace(scale_module.planned_product(products[0]), message_number=1),
+            scale_module.planned_product(products[2]),
+        ]
+    )
+    device = replace(
+        DEVICE, batch_upload=batch, upload_descriptions=True, verify_messages=False
+    )
+    events = []
+    outcome = _run_scales(
+        tmp_path, monkeypatch, fake, device, products, on_scale_progress=events.append
+    )
+    assert outcome.ok
+    assert (
+        "Совпало: 1. Записано и сверено: 1. Принято без сверки: 1." in outcome.message
+    )
+    assert "обработано 3 из 3" in events[-1].message
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_incomplete_or_duplicate_plu_status_is_not_success(monkeypatch, missing):
+    fake = FakeScale()
+    first = CatalogEntryResult(1, CatalogEntryStatus.VERIFIED)
+    fake.upload_catalog_blocks = Mock(
+        return_value=SimpleNamespace(entries=(first,) if missing else (first, first))
+    )
+    monkeypatch.setattr(scale_module, "open_scale", lambda *_: nullcontext(fake))
+    with pytest.raises(
+        scale_module.UploadError, match="результатов записи ПЛУ"
+    ) as error:
+        scale_module.upload_scale_batch(
+            DEVICE, "30", [Product(1, 101, "Сыр", 12000), Product(2, 102, "Сок", 9000)]
+        )
+    result = error.value.result
+    assert result.unknown == (1 if missing else 2)
+    assert result.verified + result.unknown == 2
+    assert fake.upload_catalog_blocks.call_count == 1
+
+
+def test_sequential_timeout_on_second_message_line(monkeypatch):
+    fake = FakeScale()
+    fake.write_message_line = Mock(side_effect=[None, ResponseTimeoutError()])
+    monkeypatch.setattr(scale_module, "open_scale", lambda *_: nullcontext(fake))
+    device = replace(DEVICE, upload_descriptions=True, verify_messages=False)
+    with pytest.raises(scale_module.UploadError) as error:
+        scale_module.upload_scale(
+            device, "30", [Product(1, 101, "Сыр", 12000, description="Состав\nМолоко")]
+        )
+    result = error.value.result
+    assert result.partial == 1 and not result.written
+    assert result.accepted_lines == 1 and result.total_lines == 2
+    assert not fake.writes and fake.write_message_line.call_count == 2
 
 
 def test_write_plan_lists_conflicts_and_changes_without_writing(tmp_path, monkeypatch):
@@ -557,7 +700,7 @@ def test_message_readback_flag_without_descriptions_keeps_verified_outcome(
 
     assert outcome.ok
     assert "Подтверждено 1, записано 1" in outcome.message
-    assert "Подтверждено 1, записано 1 (последовательный режим)." == outcome.message
+    assert "Записано и сверено: 1. Принято без сверки: 0." in outcome.message
 
 
 @pytest.mark.parametrize("batch_upload", [False, True])

@@ -192,6 +192,7 @@ def test_strict_real_jobs_with_fake_scale(tmp_path, monkeypatch, capsys, command
     assert "Сокращено" not in output.out
     if command == "sync":
         assert output.err.count("Сокращено") == 1
+        assert "Совпало: 0. Записано и сверено: 1. Принято без сверки: 0." in output.out
         assert written == [Product(1, 21, "Сыр", 20000)]
     else:
         assert not output.err and not written

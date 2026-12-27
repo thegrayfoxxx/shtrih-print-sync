@@ -176,7 +176,9 @@ def test_shelf_life_and_descriptions_on_emulator(
         assert client.read_extended_plu(plu) == existing
         assert client.read_message_line(plu, 1).text == ""
 
-    assert upload(scale, "30", [detailed]) == UploadResult(1, 1)
+    assert upload(scale, "30", [detailed]) == UploadResult(
+        1, 1, verified_lines=2, total_lines=2
+    )
     with open_scale(scale, "30") as client:
         assert client.read_extended_plu(plu) == replace(
             existing, price_minor=0, shelf_life_days=60, message_number=plu
@@ -193,7 +195,9 @@ def test_shelf_life_and_descriptions_on_emulator(
     shorter = replace(detailed, description="Состав")
     (plan,) = plan_scale(scale, "30", [shorter])
     assert plan.status == "changed" and plan.reason == "описание: обновить"
-    assert upload(scale, "30", [shorter]) == UploadResult(1, 1)
+    assert upload(scale, "30", [shorter]) == UploadResult(
+        1, 1, verified_lines=1, total_lines=1
+    )
     with open_scale(scale, "30") as client:
         assert client.read_message_line(plu, 1).text == "Состав"
         assert client.read_message_line(plu, 2).text == ""
@@ -206,16 +210,22 @@ def test_shelf_life_and_descriptions_on_emulator(
     assert "описание: оставить прежнее" in plan.reason
     (plan,) = plan_scale(scale, "30", [cleared])
     assert "описание: очистить" in plan.reason
-    assert upload(scale, "30", [cleared]) == UploadResult(1, 1)
+    assert upload(scale, "30", [cleared]) == UploadResult(
+        1, 1, verified_lines=1, total_lines=1
+    )
     assert upload(scale, "30", [cleared]) == UploadResult(1, 0)
     with open_scale(scale, "30") as client:
         assert client.read_extended_plu(plu) == existing
         assert client.read_message_line(plu, 1).text == ""
 
     without_plu_readback = replace(scale, verify_plu=False)
-    assert upload(without_plu_readback, "30", [detailed]) == UploadResult(1, 1)
+    assert upload(without_plu_readback, "30", [detailed]) == UploadResult(
+        0, 1, accepted=1, verified_lines=2, total_lines=2
+    )
     without_message_readback = replace(scale, verify_messages=False)
-    assert upload(without_message_readback, "30", [cleared]) == UploadResult(1, 1)
+    assert upload(without_message_readback, "30", [cleared]) == UploadResult(
+        0, 1, accepted=1, accepted_lines=2, total_lines=2
+    )
     with open_scale(scale, "30") as client:
         assert client.read_extended_plu(plu) == existing
         assert client.read_message_line(plu, 1).text == ""
