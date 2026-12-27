@@ -1,6 +1,6 @@
 """Чтение опубликованного ассортимента и цен из 1С."""
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from functools import partial
@@ -69,6 +69,25 @@ def has_product_hierarchy(fields: Mapping[str, str | None]) -> bool:
     return all(fields.get(key) == kind for key, kind in GROUP_FIELDS.items())
 
 
+async def _odata_response[T](request: Awaitable[T]) -> T:
+    """Не передавать в интерфейс фрагменты ответа из ошибок разбора."""
+    try:
+        return await request
+    except ValueError:
+        raise ValueError(
+            "Не удалось разобрать ответ 1С. Проверьте публикацию OData."
+        ) from None
+
+
+async def entity_metadata(infobase: Infobase, entity: str):
+    try:
+        return await _odata_response(infobase.entity_type_for_set(entity))
+    except KeyError:
+        raise ValueError("Нужный набор отсутствует в метаданных OData.") from None
+    except AssertionError:
+        raise ValueError("1С не вернула корректные метаданные OData.") from None
+
+
 async def read_rows(
     infobase: Infobase,
     entity: str,
@@ -77,10 +96,7 @@ async def read_rows(
     *,
     optional_fields: Sequence[tuple[str, ...]] = (),
 ) -> list[Row]:
-    try:
-        metadata = await infobase.entity_type_for_set(entity)
-    except AssertionError:
-        raise ValueError("1С не вернула корректные метаданные OData.") from None
+    metadata = await entity_metadata(infobase, entity)
     available = {field.name for field in metadata.properties}
     unknown = set(fields) - available
     if unknown:
@@ -98,7 +114,9 @@ async def read_rows(
     order = ",".join(metadata.keys)
 
     async def count() -> int:
-        result = await infobase.get(f"{entity}/$count", odata_filter=odata_filter)
+        result = await _odata_response(
+            infobase.get(f"{entity}/$count", odata_filter=odata_filter)
+        )
         if type(result) is not int or result < 0:
             raise ValueError(f"{entity}: 1С не вернула количество записей.")
         return result
@@ -106,13 +124,15 @@ async def read_rows(
     total = await count()
 
     async def read_page(offset: int) -> list[Row]:
-        page = await infobase.get(
-            entity,
-            select=selected,
-            odata_filter=odata_filter,
-            orderby=order,
-            skip=offset,
-            top=PAGE_SIZE,
+        page = await _odata_response(
+            infobase.get(
+                entity,
+                select=selected,
+                odata_filter=odata_filter,
+                orderby=order,
+                skip=offset,
+                top=PAGE_SIZE,
+            )
         )
         if not isinstance(page, dict) or not isinstance(
             value := page.get("value"), list
@@ -746,10 +766,7 @@ def _check_selected_products(
 async def read_product_groups(
     infobase: Infobase, entity: str, name: str
 ) -> list[ProductGroup]:
-    try:
-        metadata = await infobase.entity_type_for_set(entity)
-    except AssertionError:
-        raise ValueError("1С не вернула корректные метаданные OData.") from None
+    metadata = await entity_metadata(infobase, entity)
     fields = {field.name: field.type for field in metadata.properties}
     if not has_product_hierarchy(fields):
         raise ValueError("Публикация 1С не содержит иерархию этого справочника.")

@@ -14,7 +14,7 @@ from uuid import uuid4
 
 from filelock import FileLock, Timeout
 
-from .diagnostic_settings import load_log_settings
+from .diagnostic_settings import LogSettings, load_log_settings
 
 MIB = 1024 * 1024
 SEGMENT_BYTES = 8 * MIB
@@ -368,7 +368,10 @@ class Trace:
         self._date = datetime.now(UTC)
         self._id = uuid4().hex[:12]
         self._start = monotonic()
-        settings = load_log_settings(directory)
+        try:
+            settings = load_log_settings(directory)
+        except Exception:
+            settings = LogSettings()
         self._level_value = _level_value(settings.level)
         self._level_name = _level_name(self._level_value)
         self._max_mib = max(1, int(settings.max_mib))
@@ -379,12 +382,18 @@ class Trace:
         self._end_record: dict[str, object] | None = None
         self._ended = False
         self._finished = ""
-        self._store = _LogStore(self._directory, self._max_mib)
+        try:
+            self._store = _LogStore(self._directory, self._max_mib)
+            self._store.prepare()
+        except Exception:
+            self._store = None
         self._logger = logging.Logger(
             f"shtrih_print_sync.diagnostics.{self._id}", level=self._level_value
         )
         self._logger.propagate = False
-        self._handler = _StoreHandler(self._store)
+        self._handler = (
+            _StoreHandler(self._store) if self._store else logging.NullHandler()
+        )
         self._logger.addHandler(self._handler)
         self._start_record: dict[str, object] = {
             "type": "start",
@@ -396,7 +405,6 @@ class Trace:
             "level": self._level_name,
             "max_mib": self._max_mib,
         }
-        self._store.prepare()
         self._append_record(self._start_record)
 
     def __enter__(self) -> Self:
@@ -432,7 +440,8 @@ class Trace:
 
     def _append_record(self, record: dict[str, object]) -> None:
         try:
-            self._store.append(record)
+            if self._store is not None:
+                self._store.append(record)
         except Exception:
             pass
 
@@ -506,7 +515,10 @@ class Trace:
             [],
             ["файлы диагностики недоступны или уже удалены."],
         )
-        records = _operation_records(self._directory, self._id)
+        try:
+            records = _operation_records(self._directory, self._id)
+        except Exception:
+            return fallback
         return _render_records(self._id, records, fallback=fallback)
 
     @property

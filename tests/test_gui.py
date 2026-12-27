@@ -3,6 +3,7 @@ import sqlite3
 import sys
 import time
 from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import Future
 from contextlib import closing, nullcontext
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -3257,6 +3258,91 @@ def test_offline_help_keyboard_navigation_and_version(
         assert window.exchange.upload_button.isEnabled() and window.exchange.job is None
     finally:
         window.discard_and_close()
+
+
+def test_unexpected_background_errors_do_not_expose_payload(tmp_path, qt):
+    history = History(tmp_path / "history.sqlite3")
+    storage = LocalSettings(tmp_path)
+    write_json(storage.path, _diagnostics_settings_data())
+    window = OperatorWindow(storage, history)
+
+    def fail(_trace):
+        raise RuntimeError("PRIVATE") from KeyError("SECRET")
+
+    def failed_job(error):
+        job = Future()
+        job.set_exception(error)
+        return job
+
+    try:
+        page = window.settings
+        page._start_read(
+            "Чтение данных…", fail, lambda _: pytest.fail("unexpected result")
+        )
+        wait_for(lambda: page._job is None)
+        assert "RuntimeError" in page._operation_error.text()
+        page._copy_last_report()
+        text = qt.clipboard().text()
+        assert "Чтение данных" in text and "RuntimeError" in text
+        window._notes_job = failed_job(KeyError("SECRET"))
+        window._update_job = failed_job(RuntimeError("PRIVATE"))
+        window._download_job = failed_job(OSError("PRIVATE"))
+        window.collect_update()
+        assert "KeyError" in window._notes_text.toPlainText()
+        assert "RuntimeError" in page._update_diagnostics
+        assert "установщик" in page._update_status.text()
+        text += (
+            window._notes_text.toPlainText()
+            + page._update_diagnostics
+            + page._update_status.text()
+        )
+        exchange = window.exchange
+        exchange.active_keys = ["front"]
+        exchange.job_action = "prepare"
+        exchange.job = failed_job(RuntimeError("PRIVATE"))
+        exchange.collect_results()
+        assert "RuntimeError" in exchange.status.text()
+        text += exchange.status.text() + str(history.recent())
+        window.journal.reload()
+        window.journal.copy_report.click()
+        wait_for(window.journal.copy_report.isEnabled)
+        text += qt.clipboard().text()
+        assert "PRIVATE" not in text and "SECRET" not in text
+    finally:
+        window.discard_and_close()
+
+
+def test_partial_history_failure_does_not_repeat_upload(tmp_path, qt, monkeypatch):
+    storage = LocalSettings(tmp_path)
+    write_json(storage.path, _diagnostics_settings_data())
+    history = History(tmp_path / "history.sqlite3")
+    page = ExchangePage(storage, history)
+    record = history.record
+    calls = []
+
+    def intermittent(action, *args, **kwargs):
+        calls.append(action)
+        if action == "sync":
+            raise sqlite3.OperationalError("PRIVATE")
+        record(action, *args, **kwargs)
+
+    monkeypatch.setattr(history, "record", intermittent)
+    try:
+        page.active_keys = ["front"]
+        page.action = "sync"
+        page.finish_prepare(
+            {"retail": CatalogResult([Product(1, 1, "Сыр", 1200)], [])}, ""
+        )
+        page.show_outcome(Outcome("front", "Весы", True, "Готово"))
+        page.finish_upload()
+        assert calls == ["prepare", "sync"] and len(history.recent()) == 1
+        assert not page.retry_keys and page.outcomes["front"].ok
+        assert (
+            "Журнал недоступен" in page.status.text()
+            and "PRIVATE" not in page.status.text()
+        )
+    finally:
+        page.close()
 
 
 def test_manual_update_check_shows_banner_and_opens_release(

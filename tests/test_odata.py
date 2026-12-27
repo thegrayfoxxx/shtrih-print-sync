@@ -6,6 +6,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
+from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
@@ -1015,8 +1016,10 @@ def test_prepare_profiles_uses_one_cutoff_for_all_profiles(monkeypatch) -> None:
     assert FakeDateTime.calls == 1
 
 
+@pytest.mark.parametrize("failure", [OSError, KeyError, RuntimeError])
 def test_prepare_profiles_two_sources_uses_one_cutoff_and_isolates_profiles(
     monkeypatch,
+    failure,
 ) -> None:
     opened: list[str] = []
     closed: list[str] = []
@@ -1045,7 +1048,7 @@ def test_prepare_profiles_two_sources_uses_one_cutoff_and_isolates_profiles(
     ):
         seen.append((infobase.source.publication, profile.entity, timezone, cutoff))
         if profile.entity == "Catalog_Broken":
-            raise OSError("broken source profile")
+            raise failure("TOP-SECRET")
         return CatalogResult([], [profile.entity])
 
     monkeypatch.setattr(jobs, "read_catalog", read_catalog)
@@ -1123,6 +1126,8 @@ def test_prepare_profiles_two_sources_uses_one_cutoff_and_isolates_profiles(
     assert "main.example" not in error
     assert "mainbase" not in error
     assert "TOP-SECRET" not in error
+    if failure is not OSError:
+        assert failure.__name__ in error and "метаданных" not in error
     assert "MAIN_USER" not in error and "MAIN_PASSWORD" not in error
     assert sorted(opened) == ["branchbase", "mainbase"]
     assert sorted(closed) == ["branchbase", "mainbase"]
@@ -1252,6 +1257,22 @@ def test_prepare_profiles_isolates_open_and_close_failures(
     assert "open" in report and "close" in report
     assert "Сеанс источника" in report
     assert sorted(opened) == ["closebase", "goodbase", "openbase"]
+
+
+def test_missing_metadata_is_classified_only_at_lookup():
+    missing = AsyncMock()
+    missing.entity_type_for_set.side_effect = KeyError("PRIVATE")
+    with pytest.raises(ValueError, match="метаданных") as failure:
+        asyncio.run(odata.read_rows(missing, "Goods", ["Code"], None))
+    assert "PRIVATE" not in str(failure.value)
+
+
+def test_odata_decoder_error_hides_server_payload():
+    source = AsyncMock()
+    source.entity_type_for_set.side_effect = ValueError("PRIVATE")
+    with pytest.raises(ValueError, match="разобрать ответ") as failure:
+        asyncio.run(odata.read_rows(source, "Goods", ["Code"], None))
+    assert "PRIVATE" not in jobs.describe_error(failure.value)
 
 
 def test_source_label_prefers_title_then_id_or_default_without_endpoint() -> None:

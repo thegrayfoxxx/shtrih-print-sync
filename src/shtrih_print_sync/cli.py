@@ -20,7 +20,9 @@ from .jobs import (
     source_error_message,
     source_for_profile,
     source_label,
+    unexpected_error,
 )
+from .odata import entity_metadata
 from .presentation.formatting import catalog_notes, warning_lines
 
 
@@ -29,7 +31,7 @@ async def show_metadata(source: Source, entity: str | None) -> None:
         async with open_source(source, secret) as infobase:
             names = [entity] if entity else await infobase.entity_sets()
             for name in names:
-                info = await infobase.entity_type_for_set(name)
+                info = await entity_metadata(infobase, name)
                 print(name)
                 for field in info.properties:
                     print(f"  {field.name}: {field.type}")
@@ -184,8 +186,11 @@ def main() -> int:
         command.add_argument(
             "--strict", action="store_true", default=argparse.SUPPRESS, help=strict_help
         )
+    stage = "Разбор команды"
     try:
-        return run(parser.parse_args())
+        args = parser.parse_args()
+        stage = f"Команда {args.command}"
+        return run(args)
     except Timeout:
         print("Другая выгрузка или проверка весов уже выполняется.", file=sys.stderr)
         return 1
@@ -195,3 +200,6 @@ def main() -> int:
     except KeyboardInterrupt:
         print("Операция прервана.", file=sys.stderr)
         return 130
+    except Exception as error:
+        print(unexpected_error(stage, error), file=sys.stderr)
+        return 1

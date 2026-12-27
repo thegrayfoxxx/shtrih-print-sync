@@ -528,6 +528,41 @@ def _run_scales(
     return outcome
 
 
+def test_unexpected_scale_failure_keeps_other_results_and_safe_trace(
+    tmp_path, monkeypatch
+):
+    def check(scale, *args, **kwargs):
+        if scale.port == 1111:
+            raise RuntimeError("PRIVATE") from KeyError("SECRET")
+        return 42
+
+    monkeypatch.setattr(jobs, "operation_lock", lambda _: nullcontext())
+    monkeypatch.setattr(jobs, "check_scale", check)
+    settings = Settings(
+        {"default": SOURCE},
+        {"retail": PROFILE},
+        {"first": DEVICE, "next": replace(DEVICE, port=1112)},
+    )
+    results = []
+    jobs.run_scales(
+        settings,
+        list(settings.scales),
+        "check",
+        lambda _: "30",
+        lambda _: None,
+        results.append,
+        diagnostics_directory=tmp_path,
+    )
+    bad, good = results
+    assert not bad.ok and good.ok
+    assert "Проверка связи" in bad.message and "RuntimeError" in bad.message
+    report = resolve_report(tmp_path, bad.diagnostics)
+    assert "RuntimeError" in report and "KeyError" in report
+    assert (
+        "PRIVATE" not in report + bad.message and "SECRET" not in report + bad.message
+    )
+
+
 def _run_scales_many(
     tmp_path,
     monkeypatch,

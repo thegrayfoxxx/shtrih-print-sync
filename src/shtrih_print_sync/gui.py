@@ -65,6 +65,7 @@ from .jobs import (
     profile_source_title,
     profile_title,
     run_scales,
+    unexpected_error,
 )
 from .journal import JournalPage
 from .local import History, LocalSettings
@@ -1033,8 +1034,13 @@ class ExchangePage(QWidget):
             result = job.result()
         except Timeout:
             self.fail_job("Другая выгрузка или проверка весов уже выполняется.")
-        except Exception:
-            self.fail_job("Операция прервана. Обратитесь к администратору.")
+        except Exception as error:
+            stage = {
+                "prepare": "Подготовка выгрузки",
+                "upload": "Выгрузка на весы",
+                "check": "Проверка связи",
+            }.get(action, "Обмен с весами")
+            self.fail_job(unexpected_error(stage, error))
         else:
             if action == "prepare":
                 if self.finish_prepare(*result):
@@ -1322,7 +1328,7 @@ class ExchangePage(QWidget):
                 attempt=attempt,
                 **snapshot,
             )
-        except sqlite3.Error:
+        except (sqlite3.Error, OSError):
             self.history_failed = True
 
     def _selected_detail(self) -> str:
@@ -1645,6 +1651,8 @@ class OperatorWindow(QMainWindow):
                 body = notes.result()
             except UpdateCheckError as error:
                 body = f"Не удалось загрузить список изменений.\n{error}"
+            except Exception as error:
+                body = unexpected_error("Загрузка списка изменений", error)
             self._notes_text.setPlainText(
                 body or "Для этой версии список изменений не опубликован."
             )
@@ -1655,13 +1663,18 @@ class OperatorWindow(QMainWindow):
             duration = monotonic() - self._check_started
             try:
                 release = job.result()
-            except UpdateCheckError as error:
-                message = str(error)
+            except Exception as error:
+                if isinstance(error, UpdateCheckError):
+                    message = str(error)
+                    http_status = error.http_status
+                else:
+                    message = unexpected_error("Проверка обновлений", error)
+                    http_status = None
                 self.settings.set_update_status(message)
                 self._report_update_check(
                     message,
                     checked_at=checked_at,
-                    http_status=error.http_status,
+                    http_status=http_status,
                     duration=duration,
                 )
             else:
@@ -1688,8 +1701,15 @@ class OperatorWindow(QMainWindow):
             self._verifying_installer = False
             try:
                 path = download.result()
-            except (OSError, UpdateCheckError) as error:
+            except UpdateCheckError as error:
                 self._mark_update_failed(str(error))
+            except OSError:
+                self._mark_update_failed(
+                    "Не удалось прочитать или сохранить установщик. Проверьте доступ к папке и свободное место."
+                )
+            except Exception as error:
+                stage = "Проверка установщика" if verifying else "Загрузка установщика"
+                self._mark_update_failed(unexpected_error(stage, error))
             else:
                 self._downloaded_installer = path
                 if verifying:

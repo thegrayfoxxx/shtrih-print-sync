@@ -354,6 +354,16 @@ def test_correlation_metadata_has_start_end_and_counts(tmp_path, monkeypatch):
     assert end["seq"] == 3
 
 
+def test_trace_creation_failure_does_not_interrupt_operation(tmp_path, monkeypatch):
+    def fail(*args):
+        raise OSError("PRIVATE")
+
+    monkeypatch.setattr(diagnostics, "_LogStore", fail)
+    with Trace("Проверка", tmp_path) as trace, trace.step("Подключение"):
+        trace.note("Выполнено")
+    assert "PRIVATE" not in trace.report and "недоступны" in trace.report
+
+
 def test_storage_errors_do_not_escape_exchange(tmp_path, monkeypatch):
     _settings(monkeypatch, level="INFO")
 

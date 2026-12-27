@@ -106,6 +106,17 @@ def test_strict_plan_conflict_overrides_skips(monkeypatch):
     assert cli.main() == 1
 
 
+def test_unexpected_cli_error_hides_payload(monkeypatch, capsys):
+    def fail(*args):
+        raise RuntimeError("PRIVATE")
+
+    monkeypatch.setattr(sys, "argv", ["shtrih-print-sync", "check"])
+    monkeypatch.setattr(cli, "run", fail)
+    assert cli.main() == 1
+    text = capsys.readouterr().err
+    assert "RuntimeError" in text and "PRIVATE" not in text
+
+
 def test_example_config_loads_without_connections():
     settings = cli.load_settings(
         Path(__file__).resolve().parents[1] / "config.example.toml"

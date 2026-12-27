@@ -16,7 +16,7 @@ from python_1c_odata import Infobase, ODataError
 
 from .catalog import CatalogIssue, CatalogResult, CatalogSummary
 from .config import DEFAULT_SOURCE_ID, Profile, Settings, Source
-from .diagnostics import Trace, step
+from .diagnostics import Trace, error_summary, step
 from .odata import (
     product_group_paths,
     product_key,
@@ -40,7 +40,7 @@ type SecretReader = Callable[[str], str]
 type Action = Literal["check", "sync"]
 type HistoryAction = Literal["check", "sync", "prepare"]
 
-SOURCE_ERRORS = (ClientError, ODataError, KeyError, OSError, ValueError)
+SOURCE_ERRORS = (ClientError, ODataError, OSError, ValueError)
 UNPROCESSED_MESSAGE = "Не обработано: выгрузка остановлена по запросу кассира."
 
 
@@ -190,18 +190,26 @@ def source_for_profile(
     return source_id, source
 
 
+def unexpected_error(stage: str, error: Exception, trace: Trace | None = None) -> str:
+    message = f"{stage}: непредвиденная ошибка ({error_summary(error)})."
+    if trace is not None:
+        trace.note(message, level="ERROR")
+        message += f" Отчёт: {trace.reference}."
+    return message + " Обратитесь к администратору."
+
+
 def describe_error(error: Exception) -> str:
     if isinstance(error, ODataError):
         return f"1С вернула HTTP {error.status}. Проверьте доступ и настройки OData."
-    if isinstance(error, KeyError):
-        return "Нужный набор отсутствует в метаданных OData."
     if isinstance(error, TimeoutError):
         return "Истекло время ожидания ответа."
     if isinstance(error, ClientError):
         return "Не удалось получить ответ от 1С."
     if isinstance(error, OSError):
         return "Не удалось открыть файл настроек или установить соединение."
-    return str(error)
+    if isinstance(error, (ValueError, ScaleError)):
+        return str(error)
+    return unexpected_error("Операция", error)
 
 
 async def preview_catalog(
@@ -315,16 +323,24 @@ async def prepare_profiles(
                         if trace is not None:
                             trace.note(
                                 f"Профиль «{key}» (источник {diagnostic}): "
-                                f"{describe_error(error)}.",
+                                f"{error_summary(error)}.",
                                 level="ERROR",
                             )
+                    except Exception as error:
+                        catalogs[key] = unexpected_error(
+                            f"Чтение ассортимента ({diagnostic})", error, trace
+                        )
         except SOURCE_ERRORS as error:
             message = source_error_message(source, error, source_id=source_id)
             if trace is not None:
                 trace.note(
-                    f"Сеанс источника {diagnostic}: {describe_error(error)}.",
+                    f"Сеанс источника {diagnostic}: {error_summary(error)}.",
                     level="ERROR",
                 )
+            for key in profile_keys:
+                catalogs.setdefault(key, message)
+        except Exception as error:
+            message = unexpected_error(f"Сеанс 1С ({diagnostic})", error, trace)
             for key in profile_keys:
                 catalogs.setdefault(key, message)
     return {key: catalogs[key] for key in profiles}
@@ -343,6 +359,10 @@ async def prepare_upload(
             return await prepare_profiles(settings, profiles, get_secret, trace=trace)
     except SOURCE_ERRORS as error:
         return dict.fromkeys(profiles, describe_error(error))
+    except Exception as error:
+        return dict.fromkeys(
+            profiles, unexpected_error("Подготовка выгрузки", error, trace)
+        )
 
 
 def plan_scales(
@@ -412,6 +432,10 @@ def plan_scales(
                     )
                 except (OSError, ValueError, ScaleError) as error:
                     result = replace(plan, error=describe_error(error))
+                except Exception as error:
+                    result = replace(
+                        plan, error=unexpected_error("План записи", error, trace)
+                    )
                 else:
                     result = replace(plan, entries=entries)
             outcomes.append(result)
@@ -651,6 +675,8 @@ def run_scales(
                             partial_result = bool(summary.skipped)
                 except (OSError, ValueError, ScaleError) as error:
                     ok, message = False, describe_error(error)
+                except Exception as error:
+                    ok, message = False, unexpected_error(title, error, trace)
                 else:
                     ok = True
             if summary is not None:

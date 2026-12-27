@@ -78,10 +78,11 @@ from .jobs import (
     operation_lock,
     plan_scales,
     preview_catalog,
+    unexpected_error,
 )
 from .local import CLEANUP_WARNING, LocalSettings
 from .mapping_editor import MappingEditorDialog, sample_mapping
-from .odata import UNF_PRICES
+from .odata import UNF_PRICES, entity_metadata
 from .profile_discovery import PublishedSchema, discover_schema
 from .profile_wizard import (
     CatalogPreview,
@@ -4452,7 +4453,7 @@ class SettingsPage(QWidget):
                 async with open_source(source, get_secret) as infobase:
                     if not entity.strip():
                         return "\n".join(sorted(await infobase.entity_sets()))
-                    info = await infobase.entity_type_for_set(entity.strip())
+                    info = await entity_metadata(infobase, entity.strip())
                     return "\n".join(
                         f"{field.name}: {field.type}" for field in info.properties
                     )
@@ -4561,6 +4562,8 @@ class SettingsPage(QWidget):
         self._set_error(self._job_error, "")
         self._on_failure = on_failure
         self._show_result = show
+        self._last_report = ""
+        self._report_button.setEnabled(False)
         self._set_running(True)
         try:
             self._job = self._executor.submit(
@@ -4603,8 +4606,8 @@ class SettingsPage(QWidget):
             self._show_read_error("Другая выгрузка или проверка весов уже выполняется.")
         except (*SOURCE_ERRORS, ScaleError) as error:
             self._show_read_error(describe_error(error))
-        except Exception:
-            self._show_read_error("Не удалось выполнить проверку.")
+        except Exception as error:
+            self._show_read_error(unexpected_error("Проверка настроек", error))
         else:
             self._job_error = None
             self._on_failure = None

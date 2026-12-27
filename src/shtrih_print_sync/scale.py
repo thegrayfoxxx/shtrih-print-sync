@@ -200,11 +200,10 @@ def describe_sdk_error(error: SDKError) -> str:
     if isinstance(error, DriverError):
         if error.code == -1:
             return "Нет связи с весами."
-        return f"Ошибка DrvLP: {error}"
+        return f"Ошибка DrvLP ({error_summary(error)})."
     if isinstance(error, DeviceError):
-        description = f" ({error.description})" if error.description else ""
-        return f"Весы вернули код {error.code}{description}."
-    return str(error)
+        return f"Весы вернули код {error.code}."
+    return f"Ошибка обмена с весами ({error_summary(error)})."
 
 
 @contextmanager
@@ -681,7 +680,12 @@ def fast_load_mode(
                     "Если режим ещё активен, нажмите «Отмена» на весах."
                 )
                 if isinstance(failure, Exception):
-                    raise ScaleError(f"{failure}\n{message}") from failure
+                    detail = (
+                        str(failure)
+                        if isinstance(failure, ScaleError)
+                        else error_summary(failure)
+                    )
+                    raise ScaleError(f"{detail}\n{message}") from failure
                 if failure is not None:
                     failure.add_note(message)
                 else:
