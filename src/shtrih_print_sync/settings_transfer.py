@@ -35,11 +35,14 @@ from pathlib import Path
 from .config import (  # noqa: F401 - DEFAULT_SOURCE_ID реэкспортируется
     DEFAULT_SOURCE_ID,
     normalize_mappings,
-    normalize_sources,
     parse_settings,
     publication_address,
     write_json,
 )
+from .config import (
+    normalize_sources as normalize_sources,
+)
+from .domain.validation import is_flag
 
 EXPORT_VERSION = 5
 MAPPING_EXPORT_VERSION = 3
@@ -65,10 +68,6 @@ def _string(value: object) -> bool:
 
 def _string_or_false(value: object) -> bool:
     return isinstance(value, str) or value is False
-
-
-def _boolean(value: object) -> bool:
-    return type(value) is bool
 
 
 def _integer(value: object) -> bool:
@@ -133,9 +132,9 @@ MAPPING_PRICES_SCHEMA: Schema = {
 }
 PROFILE_V4_FIELDS: Schema = {
     "excluded_products": (_string_list, "списком строк"),
-    "allow_zero_price": (_boolean, "true или false"),
+    "allow_zero_price": (is_flag, "true или false"),
     "product_groups": (_string_list, "списком строк"),
-    "include_subgroups": (_boolean, "true или false"),
+    "include_subgroups": (is_flag, "true или false"),
 }
 PROFILE_V5_FIELDS: Schema = {
     "missing_sku": (_string, "строкой"),
@@ -150,7 +149,7 @@ PROFILE_SCHEMA: Schema = {
     "title": (_string, "строкой"),
     "long_names": (_string, "строкой"),
     "selected_products": (_string_list, "списком строк"),
-    "upload_zero_price": (_boolean, "true или false"),
+    "upload_zero_price": (is_flag, "true или false"),
     "missing_price": (_string, "строкой"),
     "price_kind_title": (_string, "строкой"),
     **PROFILE_V4_FIELDS,
@@ -170,15 +169,15 @@ SCALE_SCHEMA: Schema = {
     "timeout": (_number, "числом"),
     "transport": (_string, "строкой"),
     "profile": (_string, "строкой"),
-    "enabled": (_boolean, "true или false"),
-    "batch_upload": (_boolean, "true или false"),
-    "fast_load": (_boolean, "true или false"),
-    "upload_descriptions": (_boolean, "true или false"),
-    "upload_shelf_life": (_boolean, "true или false"),
-    "lookup_new_plu_only": (_boolean, "true или false"),
-    "verify_item_code": (_boolean, "true или false"),
-    "verify_plu": (_boolean, "true или false"),
-    "verify_messages": (_boolean, "true или false"),
+    "enabled": (is_flag, "true или false"),
+    "batch_upload": (is_flag, "true или false"),
+    "fast_load": (is_flag, "true или false"),
+    "upload_descriptions": (is_flag, "true или false"),
+    "upload_shelf_life": (is_flag, "true или false"),
+    "lookup_new_plu_only": (is_flag, "true или false"),
+    "verify_item_code": (is_flag, "true или false"),
+    "verify_plu": (is_flag, "true или false"),
+    "verify_messages": (is_flag, "true или false"),
     "udp_read_retries": (_integer, "целым числом"),
 }
 SCALE_GROUP_SCHEMA: Schema = {
@@ -459,30 +458,19 @@ def _normalize(data: Mapping[str, object], version: int | None) -> dict[str, obj
         if "source" not in data:
             raise ValueError("Файл настроек: отсутствует раздел «source».")
         legacy = _without_legacy_mapping_fields(data)
-        return normalize_mappings(normalize_sources(legacy))
+        return normalize_mappings(legacy)
     if version == PREVIOUS_EXPORT_VERSION:
         if "sources" not in data:
             raise ValueError("Файл настроек: отсутствует раздел «sources».")
         _require_explicit_profile_sources(data)
         legacy = _without_legacy_mapping_fields(data)
-        return normalize_mappings(normalize_sources(legacy))
-    if version in {
-        MAPPING_EXPORT_VERSION,
-        PROFILE_V4_EXPORT_VERSION,
-        EXPORT_VERSION,
-        PROFILE_V6_EXPORT_VERSION,
-    }:
+        return normalize_mappings(legacy)
+    # Версию файла уже проверил read_settings_export; None означает экспорт.
+    if version is not None or "mappings" in data:
         _validate_canonical_shape(data)
-        return normalize_mappings(normalize_sources(data))
-    # Экспорт текущего формата проверяет ссылки явно, чтобы не дать
-    # normalize_mappings молча мигрировать смешанные или висячие ссылки.
-    if "mappings" in data:
-        _validate_canonical_shape(data)
-        return normalize_mappings(normalize_sources(data))
-    # Экспорт по-прежнему принимает старые входные настройки.
-    if "sources" in data:
+    elif "sources" in data:
         _require_explicit_profile_sources(data)
-    return normalize_mappings(normalize_sources(data))
+    return normalize_mappings(data)
 
 
 def _sanitized_settings(

@@ -1,10 +1,18 @@
 import json
+import tomllib
+from copy import deepcopy
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
 
-from shtrih_print_sync.config import MissingSku, parse_settings
+from shtrih_print_sync.config import (
+    MissingSku,
+    load_settings,
+    normalize_mappings,
+    normalize_sources,
+    parse_settings,
+)
 from shtrih_print_sync.settings_transfer import (
     DEFAULT_SOURCE_ID,
     EXPORT_VERSION,
@@ -1244,6 +1252,60 @@ def multiple_sku_settings_data(value: str) -> dict[str, Any]:
     mapping["exchange_rule"] = "11111111-1111-1111-1111-111111111111"
     data["profiles"]["retail"]["multiple_sku"] = value
     return data
+
+
+@pytest.mark.parametrize("version", range(1, 7))
+def test_single_normalization_preserves_import_models(tmp_path: Path, version: int):
+    data = settings_data()
+    if version == 1:
+        data = legacy_v1_settings_data()
+    elif version == 2:
+        data = old_v2_settings_data()
+    elif version == 4:
+        data["profiles"]["retail"]["allow_zero_price"] = False
+    elif version == 5:
+        data["mappings"]["retail_mapping"]["description_field"] = False
+    elif version == 6:
+        data = multiple_sku_settings_data("stop")
+    original = deepcopy(data)
+    expected = normalize_mappings(normalize_sources(data))
+    assert normalize_mappings(data) == normalize_mappings(expected) == expected
+    assert data == original
+    path = tmp_path / "export.json"
+    path.write_text(json.dumps({"version": version, **data}), encoding="utf-8")
+    for source in cast(dict[str, Any], expected["sources"]).values():
+        source.update(
+            username_env=SOURCE_USERNAME_REF, password_env=SOURCE_PASSWORD_REF
+        )
+    for scale in cast(dict[str, Any], expected["scales"]).values():
+        scale["password_env"] = SCALE_PASSWORD_REF
+    assert parse_settings(read_settings_export(path)) == parse_settings(expected)
+
+
+@pytest.mark.parametrize("example", [True, False])
+def test_toml_and_local_json_equivalence(tmp_path: Path, example: bool):
+    path = Path(__file__).resolve().parents[1] / "config.example.toml"
+    if not example:
+        path = tmp_path / "flat.toml"
+        path.write_text(
+            """[source]
+url = "https://example.com/shop"
+username_env = "USER"
+password_env = "PASS"
+[profiles.retail]
+entity = "Catalog_Goods"
+filter = "true"
+name = "Description"
+plu = "PLU"
+code = "Code"
+price = "Price"
+""",
+            encoding="utf-8",
+        )
+    raw = tomllib.loads(path.read_text(encoding="utf-8"))
+    local = json.loads(json.dumps(normalize_mappings(normalize_sources(raw))))
+    assert normalize_mappings(raw) == normalize_mappings(local) == local
+    assert load_settings(path) == parse_settings(local)
 
 
 @pytest.mark.parametrize("value", ["stop", "assigned"])
