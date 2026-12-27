@@ -503,6 +503,16 @@ class ExchangePage(QWidget):
             if key in selected and isinstance(self._catalog_for(key), CatalogResult)
         ]
 
+    def pending_retry(self) -> tuple[str, int] | None:
+        """Попытка, которую ещё можно повторить, независимо от отметок весов."""
+        if self.upload_run_id is None or self._snapshot_expired():
+            return None
+        if any(
+            isinstance(self._catalog_for(key), CatalogResult) for key in self.retry_keys
+        ):
+            return self.upload_run_id, self.upload_attempt
+        return None
+
     def update_buttons(self) -> None:
         busy = self.job is not None
         selected = self.selected_keys()
@@ -1501,6 +1511,7 @@ class OperatorWindow(QMainWindow):
         self._downloaded_installer: Path | None = None
         self._verifying_installer = False
         self._manual_install = False
+        self._confirmed_retry_loss: tuple[str, int] | None = None
         self._deferred_version: str | None = None
         self._failed_update: str | None = None
         self._handoff_note = ""
@@ -1745,7 +1756,9 @@ class OperatorWindow(QMainWindow):
                 else " Страницу релиза можно открыть вручную."
             )
         elif can_install and self._download_job is None:
-            reason = self._install_wait_reason()
+            reason = self._install_wait_reason(
+                protect_retry=self._manual_install or self._auto_install_enabled()
+            )
             if reason:
                 context = f"Установка ждёт: {reason}."
         self.update_wait.setText(context)
@@ -1803,6 +1816,24 @@ class OperatorWindow(QMainWindow):
     def install_update(self) -> None:
         if self._update is None or self._install_target is None:
             return
+        retry = self.exchange.pending_retry()
+        if retry is not None:
+            yes, no = QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No
+            message = QMessageBox(self)
+            message.setWindowTitle("Установка обновления")
+            message.setText(
+                "После перезапуска повторить выгрузку на весы с ошибками "
+                "по подготовленным ценам будет нельзя. Потребуется заново "
+                "прочитать данные из 1С.\n\nУстановить обновление сейчас?"
+            )
+            message.setStandardButtons(yes | no)
+            message.setDefaultButton(no)
+            if message.exec() != yes:
+                self._manual_install = False
+                self._confirmed_retry_loss = None
+                self._refresh_update_link()
+                return
+        self._confirmed_retry_loss = retry
         self._manual_install = True
         self._deferred_version = None
         self._failed_update = None
@@ -1885,7 +1916,7 @@ class OperatorWindow(QMainWindow):
         except (OSError, RuntimeError, ValueError):
             self._mark_update_failed("Не удалось запустить установщик обновления.")
 
-    def _install_wait_reason(self) -> str:
+    def _install_wait_reason(self, *, protect_retry: bool = True) -> str:
         if self.exchange.job is not None:
             return "идёт обмен с весами"
         if self.exchange.prepared_keys:
@@ -1896,6 +1927,13 @@ class OperatorWindow(QMainWindow):
             return "в настройках есть несохранённые изменения"
         if QApplication.activeModalWidget() is not None:
             return "открыт диалог"
+        retry = self.exchange.pending_retry()
+        if (
+            protect_retry
+            and retry is not None
+            and not (self._manual_install and retry == self._confirmed_retry_loss)
+        ):
+            return "доступен повтор выгрузки на весы с ошибками"
         if (
             not self._manual_install
             and self._auto_install_enabled()

@@ -237,9 +237,11 @@ def test_retry_selects_only_failed_scales(
         back.setCheckState(Qt.CheckState.Unchecked)
         assert not app.retry_button.isEnabled()
         assert not app.write_summary
+        assert "повтор" in window._install_wait_reason()
         back.setCheckState(Qt.CheckState.Checked)
         app.retry_button.click()
         wait_for(lambda: app.job is None)
+        assert not window._install_wait_reason()
         assert len(runs) == 2 and runs[1] == ["back"]
         assert len(preparations) == 3
         assert not app.retry_button.isEnabled()
@@ -2715,6 +2717,115 @@ def test_manual_update_check_shows_banner_and_opens_release(
         assert checked == ["0.1.0", "0.1.0"]
     finally:
         restarted.discard_and_close()
+
+
+@pytest.mark.parametrize("manual", [False, True])
+def test_install_protects_retry_after_failed_job(tmp_path, monkeypatch, qt, manual):
+    storage = LocalSettings(tmp_path)
+    config = _diagnostics_settings_data()
+    scales = config["scales"]
+    assert isinstance(scales, dict)
+    scales["back"] = {**scales["front"], "port": 1112, "name": "back"}
+    config["scale_groups"] = {"one": {"name": "Прилавок", "members": ["front"]}}
+    write_json(storage.path, config)
+    now = 100.0
+    launched = []
+    downloads = []
+    installer = tmp_path / "setup.exe"
+    monkeypatch.setattr("shtrih_print_sync.gui.monotonic", lambda: now)
+    monkeypatch.setattr("shtrih_print_sync.gui.installer_target", lambda: tmp_path)
+    monkeypatch.setattr("shtrih_print_sync.gui.installed_version", lambda: "0.2.6")
+    monkeypatch.setattr("shtrih_print_sync.gui.operation_lock", lambda _: nullcontext())
+    monkeypatch.setattr(
+        "shtrih_print_sync.gui.launch_installer", lambda path, _: launched.append(path)
+    )
+
+    async def prepare(*args, **kwargs):
+        return {"retail": CatalogResult([Product(4, 1234, "Яблоки", 12990)], [])}
+
+    def exchange(settings, keys, action, get_secret, progress, result, **kwargs):
+        if len(keys) == 2:
+            raise RuntimeError("Обрыв обмена")
+        result(Outcome("front", "front", True, "Тест"))
+
+    async def download(*args, **kwargs):
+        downloads.append(installer)
+        return installer
+
+    monkeypatch.setattr("shtrih_print_sync.gui.prepare_upload", prepare)
+    monkeypatch.setattr("shtrih_print_sync.gui.run_scales", exchange)
+    monkeypatch.setattr("shtrih_print_sync.gui.download_update", download)
+    monkeypatch.setattr("shtrih_print_sync.gui.verify_downloaded_update", download)
+    window = OperatorWindow(storage, None)
+    window.show()
+    page = window.exchange
+    try:
+        page.select_all()
+        page.upload()
+        wait_for(lambda: page.job is None)
+        assert set(page.retry_keys) == {"front", "back"}
+        page.scale_group.setCurrentIndex(page.scale_group.findData("one"))
+        now += 599
+        page.retry()
+        wait_for(lambda: page.job is None)
+        assert page.retry_keys == ["back"] and not page._retry_ready()
+        window._update_preferences = replace(
+            window._update_preferences, background=True, auto_install=True
+        )
+        window._show_update_check(
+            CachedReleaseCheck(int(time.time()), ReleaseCheck("0.2.7", 302))
+        )
+        window._refresh_update_link()
+        assert "повтор" in window.update_wait.text()
+        assert window.update_install.isEnabled()
+        window.try_install_update()
+        assert window._download_job is None and not downloads
+        if manual:
+            monkeypatch.setattr(
+                QMessageBox, "exec", lambda _: QMessageBox.StandardButton.No
+            )
+            window.update_install.click()
+            assert not window._manual_install and window._download_job is None
+            window.defer_update()
+            assert not window._install_timer.isActive()
+            assert page.retry_keys == ["back"]
+            monkeypatch.setattr(
+                QMessageBox, "exec", lambda _: QMessageBox.StandardButton.Yes
+            )
+            window.install_update()
+            wait_for(lambda: window._download_job is None)
+            assert downloads == [installer]
+            # Новая выгрузка во время обновления требует нового согласия.
+            page.select_all()
+            page.upload()
+            wait_for(lambda: page.job is None)
+            window._launch_verified_update(installer)
+            assert not launched and "повтор" in window._install_wait_reason()
+            window.update_install.click()
+        else:
+            window._launch_verified_update(installer)
+            assert not launched
+            now += 1
+            assert not window._install_wait_reason()
+            window.try_install_update()
+            wait_for(lambda: window._download_job is None)
+            assert downloads == [installer]
+            now = window._auto_install_after
+            window.settings._edited_forms.add("profile")
+            window._launch_verified_update(installer)
+            assert not launched
+            window.settings._edited_forms.clear()
+            window._notes_dialog.open()
+            window._launch_verified_update(installer)
+            assert not launched
+            window._notes_dialog.reject()
+            window.try_install_update()
+        wait_for(lambda: bool(launched))
+        assert launched == [installer] and not window._install_timer.isActive()
+    finally:
+        window._update_executor.shutdown(wait=True)
+        if window.isVisible():
+            window.discard_and_close()
 
 
 @pytest.mark.parametrize("valid_at_launch", [True, False])
