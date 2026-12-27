@@ -1,11 +1,179 @@
 import sys
+from contextlib import nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from shtrih_print_sync import cli
-from shtrih_print_sync.catalog import CatalogResult, Product
-from shtrih_print_sync.jobs import ScalePlanOutcome
+from shtrih_print_sync import cli, jobs
+from shtrih_print_sync.catalog import CatalogIssue, CatalogResult, Product
+from shtrih_print_sync.jobs import Outcome, ScalePlanOutcome
+from shtrih_print_sync.scale import UploadResult, WritePlanEntry
+
+
+@pytest.mark.parametrize(
+    "statuses, expected",
+    [
+        (["ok"], 0),
+        (["partial"], 3),
+        (["partial", "ok"], 3),
+        (["error", "partial"], 1),
+        (["partial", "error"], 1),
+        (["error"], 1),
+    ],
+)
+@pytest.mark.parametrize("strict", [False, True])
+def test_sync_exit_codes(monkeypatch, capsys, statuses, expected, strict):
+    settings = SimpleNamespace(scales=dict.fromkeys(map(str, range(len(statuses)))))
+    monkeypatch.setattr(cli, "load_settings", lambda _: settings)
+    monkeypatch.setattr(
+        sys, "argv", ["shtrih-print-sync", "sync"] + (["--strict"] if strict else [])
+    )
+
+    def run(settings, keys, action, secret, progress, result, **kwargs):
+        assert action == "sync"
+        for key, status in zip(keys, statuses, strict=True):
+            result(
+                Outcome(
+                    key, key, status != "error", status, partial=status == "partial"
+                )
+            )
+
+    monkeypatch.setattr(cli, "run_scales", run)
+    assert cli.main() == (0 if expected == 3 and not strict else expected)
+    output = capsys.readouterr()
+    assert ("error" in output.err) == ("error" in statuses)
+    assert "error" not in output.out
+
+
+@pytest.mark.parametrize("command", ["preview", "plan"])
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("skipped", [False, True])
+def test_catalog_exit_codes_and_warning_channel(
+    monkeypatch, capsys, command, strict, skipped
+):
+    settings = SimpleNamespace(
+        scales={"front": None},
+        profiles={"retail": SimpleNamespace(source_id="shop")},
+        sources={"shop": SimpleNamespace(title="Магазин")},
+    )
+    target = "retail" if command == "preview" else "front"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["shtrih-print-sync", *(["--strict"] if strict else []), command, target],
+    )
+    monkeypatch.setattr(cli, "load_settings", lambda _: settings)
+    warning = CatalogIssue(
+        "name_shortened", "Название", "Сокращено", "Сыр", action="warning"
+    )
+    omissions = ["Нет цены"] if skipped else []
+    product = Product(1, 21, "Яблоки", 20000)
+
+    async def preview(*args):
+        return CatalogResult(
+            [product], omissions, excluded=("Груши",), issues=(warning,)
+        )
+
+    plan = ScalePlanOutcome(
+        "front",
+        "Весы",
+        skipped=tuple(omissions),
+        excluded=("Груши",),
+        issues=(warning,),
+    )
+    monkeypatch.setattr(cli, "preview_catalog", preview)
+    monkeypatch.setattr(cli, "plan_scales", lambda *_: [plan])
+    assert cli.main() == (3 if strict and skipped else 0)
+    output = capsys.readouterr()
+    assert output.err.count("Сокращено") == 1
+    assert "Сокращено" not in output.out
+    if command == "preview":
+        assert (
+            output.out
+            == "ПЛУ\tКод\tЦена за кг\tНазвание\n1\t21\t200.00\tЯблоки\nВсего: 1\n"
+        )
+
+
+def test_strict_plan_conflict_overrides_skips(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["shtrih-print-sync", "plan", "--strict"])
+    monkeypatch.setattr(
+        cli, "load_settings", lambda _: SimpleNamespace(scales={"front": None})
+    )
+    entry = WritePlanEntry(Product(1, 2, "Сыр", 123), "conflict")
+    result = ScalePlanOutcome("front", "Весы", entries=(entry,), skipped=("Нет цены",))
+    monkeypatch.setattr(cli, "plan_scales", lambda *_: [result])
+    assert cli.main() == 1
+
+
+def test_strict_busy_exchange_returns_error(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["shtrih-print-sync", "sync", "--strict"])
+    monkeypatch.setattr(
+        cli, "load_settings", lambda _: SimpleNamespace(scales={"front": None})
+    )
+
+    def busy(_):
+        raise cli.Timeout("exchange")
+
+    monkeypatch.setattr(jobs, "operation_lock", busy)
+    monkeypatch.setattr(jobs, "data_dir", lambda: Path("."))
+    assert cli.main() == 1
+    assert "уже выполняется" in capsys.readouterr().err
+
+
+def test_cli_interrupt_and_argument_error(monkeypatch):
+    def interrupt(_):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "load_settings", interrupt)
+    monkeypatch.setattr(sys, "argv", ["shtrih-print-sync", "--strict", "sync"])
+    assert cli.main() == 130
+    monkeypatch.setattr(sys, "argv", ["shtrih-print-sync", "preview", "--strict"])
+    with pytest.raises(SystemExit) as error:
+        cli.main()
+    assert error.value.code == 2
+
+
+@pytest.mark.parametrize("command", ["sync", "check"])
+def test_strict_real_jobs_with_fake_scale(tmp_path, monkeypatch, capsys, command):
+    config = Path(__file__).resolve().parents[1] / "config.example.toml"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["shtrih-print-sync", "--config", str(config), "--strict", command, "counter"],
+    )
+    monkeypatch.setattr(cli, "secret", lambda _: "30")
+    monkeypatch.setattr(jobs, "operation_lock", lambda _: nullcontext())
+    monkeypatch.setattr(jobs, "data_dir", lambda: tmp_path)
+    monkeypatch.setattr(jobs, "check_scale", lambda *args, **kwargs: 100)
+    written = []
+
+    async def prepare(*args, **kwargs):
+        assert command == "sync"
+        issue = CatalogIssue(
+            "name_shortened", "Название", "Сокращено", "Сыр", action="warning"
+        )
+        return {
+            "retail": CatalogResult(
+                [Product(1, 21, "Сыр", 20000)], ["Нет цены"], issues=(issue,)
+            )
+        }
+
+    def upload(scale, password, products, **kwargs):
+        written.extend(products)
+        return UploadResult(confirmed=1, written=1)
+
+    monkeypatch.setattr(jobs, "prepare_upload", prepare)
+    monkeypatch.setattr(jobs, "upload_scale", upload)
+    monkeypatch.setattr(jobs, "upload_scale_batch", upload)
+    assert cli.main() == (3 if command == "sync" else 0)
+    output = capsys.readouterr()
+    assert "Сокращено" not in output.out
+    if command == "sync":
+        assert output.err.count("Сокращено") == 1
+        assert written == [Product(1, 21, "Сыр", 20000)]
+    else:
+        assert not output.err and not written
 
 
 @pytest.mark.parametrize(
@@ -114,6 +282,7 @@ def test_cli_preview_error_names_selected_source(
     ("argv", "source_name", "expected"),
     [
         (["metadata", "Catalog_Goods"], "default", "Catalog_Goods"),
+        (["--strict", "metadata", "Catalog_Goods"], "default", "Catalog_Goods"),
         (
             ["metadata", "--source", "branch", "Catalog_Goods"],
             "branch",

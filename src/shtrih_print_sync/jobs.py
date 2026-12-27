@@ -408,7 +408,13 @@ def plan_scales(
     return outcomes
 
 
-def format_write_plan(outcome: ScalePlanOutcome) -> str:
+def warning_messages(issues: Iterable[CatalogIssue]) -> list[str]:
+    return [issue.message() for issue in issues if issue.action == "warning"]
+
+
+def format_write_plan(
+    outcome: ScalePlanOutcome, *, include_warnings: bool = True
+) -> str:
     heading = f"{outcome.name} — план записи без изменения весов"
     price_kind_title = _display_price_kind_title(outcome.price_kind_title)
     context = " · ".join(
@@ -493,10 +499,7 @@ def format_write_plan(outcome: ScalePlanOutcome) -> str:
                 ),
             )
         )
-    warnings = [
-        issue.message() for issue in outcome.issues if issue.action == "warning"
-    ]
-    if warnings:
+    if include_warnings and (warnings := warning_messages(outcome.issues)):
         lines.extend(("", "Замечания к данным 1С:", *warnings))
     if outcome.excluded:
         lines.extend(
@@ -537,6 +540,7 @@ def run_scales(
     diagnostics_directory: Path | None = None,
     on_scale_progress: Callable[[ScaleProgress], None] | None = None,
     stop_requested: Callable[[], bool] | None = None,
+    on_warning: Callable[[str, str], None] | None = None,
 ) -> None:
     directory = (
         diagnostics_directory if diagnostics_directory is not None else data_dir()
@@ -584,6 +588,7 @@ def run_scales(
             )
             title = "Проверка связи" if action == "check" else "Выгрузка на весы"
             partial_result = False
+            warnings: list[str] = []
             with Trace(title, directory, transport=scale.transport.value) as trace:
                 trace.note(
                     f"Порт весов: {scale.port}. Локальный порт: {scale.local_port or 'авто'}."
@@ -691,12 +696,8 @@ def run_scales(
                                     if issue.action == "skip"
                                 ]
                                 message += "\n\n" + "\n".join(skips or catalog.skipped)
-                            warnings = [
-                                issue.message()
-                                for issue in catalog.issues
-                                if issue.action == "warning"
-                            ]
-                            if warnings:
+                            warnings = warning_messages(catalog.issues)
+                            if warnings and on_warning is None:
                                 message += "\n\nЗамечания к данным 1С:\n" + "\n".join(
                                     warnings
                                 )
@@ -709,6 +710,9 @@ def run_scales(
                     ok, message = False, describe_error(error)
                 else:
                     ok = True
+            if on_warning is not None:
+                for warning in warnings:
+                    on_warning(scale.name, warning)
             on_result(
                 Outcome(
                     key,

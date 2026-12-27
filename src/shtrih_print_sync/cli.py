@@ -19,6 +19,7 @@ from .jobs import (
     run_scales,
     source_error_message,
     source_for_profile,
+    warning_messages,
 )
 
 
@@ -65,8 +66,19 @@ def select_source(
     return source_id, sources[source_id]
 
 
+def _exit_code(*, strict: bool, failed: bool = False, partial: bool = False) -> int:
+    if failed:
+        return 1
+    return 3 if strict and partial else 0
+
+
+def _warning(name: str, message: str) -> None:
+    print(f"{name}: {message}", file=sys.stderr)
+
+
 def run(args: argparse.Namespace) -> int:
     settings = load_settings(args.config)
+    strict = getattr(args, "strict", False)
     if args.command == "metadata":
         source_id, source = select_source(settings, args.source_id)
         try:
@@ -105,23 +117,37 @@ def run(args: argparse.Namespace) -> int:
                 f"Исключений вне текущего отбора: {catalog.inactive_exclusions}",
                 file=sys.stderr,
             )
-        return 0
+        for warning in warning_messages(catalog.issues):
+            _warning(args.target, warning)
+        return _exit_code(strict=strict, partial=bool(catalog.skipped))
 
     if args.command == "plan":
         results = plan_scales(settings, select_scales(settings, args.target), secret)
-        print("\n\n".join(format_write_plan(result) for result in results))
-        return int(any(not result.ok for result in results))
+        print(
+            "\n\n".join(
+                format_write_plan(result, include_warnings=False) for result in results
+            )
+        )
+        for result in results:
+            for warning in warning_messages(result.issues):
+                _warning(result.name, warning)
+        return _exit_code(
+            strict=strict,
+            failed=any(not result.ok for result in results),
+            partial=any(result.skipped for result in results),
+        )
 
     failed = False
+    partial = False
 
     def show_result(outcome: Outcome) -> None:
+        nonlocal failed, partial
         print(
             f"{outcome.name}: {outcome.message}",
             file=sys.stdout if outcome.ok else sys.stderr,
         )
-        nonlocal failed
-        if not outcome.ok:
-            failed = True
+        failed = failed or not outcome.ok
+        partial = partial or outcome.partial
 
     run_scales(
         settings,
@@ -130,8 +156,9 @@ def run(args: argparse.Namespace) -> int:
         secret,
         lambda _progress: None,
         show_result,
+        on_warning=_warning,
     )
-    return int(failed)
+    return _exit_code(strict=strict, failed=failed, partial=partial)
 
 
 def main() -> int:
@@ -139,6 +166,8 @@ def main() -> int:
     parser.add_argument(
         "--config", type=Path, default=Path("config.toml"), help="Файл настроек"
     )
+    strict_help = "Вернуть код 3 при пропуске товаров в preview, plan или sync"
+    parser.add_argument("--strict", action="store_true", help=strict_help)
     commands = parser.add_subparsers(dest="command", required=True)
     metadata = commands.add_parser(
         "metadata", help="Показать опубликованные ресурсы 1С"
@@ -161,6 +190,10 @@ def main() -> int:
     plan.add_argument("target", nargs="?", help="Идентификатор весов")
     sync = commands.add_parser("sync", help="Выгрузить товары")
     sync.add_argument("target", nargs="?", help="Идентификатор весов")
+    for command in (preview, plan, sync):
+        command.add_argument(
+            "--strict", action="store_true", default=argparse.SUPPRESS, help=strict_help
+        )
     try:
         return run(parser.parse_args())
     except Timeout:
