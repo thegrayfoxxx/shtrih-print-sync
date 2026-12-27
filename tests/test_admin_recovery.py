@@ -36,6 +36,28 @@ def admin_payload(storage: LocalSettings) -> dict[str, object]:
     return json.loads(storage.admin_path.read_text(encoding="utf-8"))
 
 
+def test_failed_recovery_write_keeps_code_and_password(
+    storage: LocalSettings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    storage.set_admin_password(PASSWORD)
+    code = storage.issue_admin_recovery_code(PASSWORD)
+    before = storage.admin_path.read_bytes()
+
+    def reject(path: Path, data: object) -> None:
+        assert path == storage.admin_path
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("shtrih_print_sync.local.write_json", reject)
+        with pytest.raises(OSError, match="disk full"):
+            storage.recover_admin_password(code, NEW_PASSWORD)
+
+    assert storage.admin_path.read_bytes() == before
+    assert storage.check_admin_password(PASSWORD)
+    storage.recover_admin_password(code, NEW_PASSWORD)
+    assert storage.check_admin_password(NEW_PASSWORD)
+
+
 def test_issued_code_is_copyable_and_only_the_latest_one_is_valid(
     storage: LocalSettings,
 ) -> None:

@@ -26,6 +26,18 @@ from shtrih_print_sync.local import (
 )
 
 
+def test_write_json_cleans_temporary_file_on_serialization_failure(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "settings.json"
+    write_json(path, {"title": "Весы"})
+    before = path.read_bytes()
+    with pytest.raises(TypeError):
+        write_json(path, {"title": "Изменено", "bad": object()})
+    assert path.read_bytes() == before
+    assert list(tmp_path.iterdir()) == [path]
+
+
 def test_log_settings_are_persistent_and_default_if_damaged(tmp_path: Path) -> None:
     directory = tmp_path / "app"
     assert load_log_settings(directory) == LogSettings("INFO", 50)
