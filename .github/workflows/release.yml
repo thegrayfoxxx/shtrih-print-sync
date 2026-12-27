@@ -1,7 +1,7 @@
 name: Release
 
-# A manual run builds the candidate and checks upgrades from published 0.4.1
-# and 0.5.0 without signing or publishing. A stable tag matching pyproject.toml
+# A manual run builds the candidate and checks upgrades from published versions
+# without signing or publishing. A stable tag matching pyproject.toml
 # also signs and publishes the artifacts after those checks pass.
 on:
   workflow_dispatch:
@@ -191,7 +191,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        baseline: ["0.4.1", "0.5.0"]
+        baseline: ["0.4.1", "0.5.0", "0.6.0"]
     runs-on: windows-latest
     permissions:
       contents: read
