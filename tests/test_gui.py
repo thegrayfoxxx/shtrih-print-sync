@@ -3575,6 +3575,51 @@ def test_install_protects_retry_after_failed_job(tmp_path, monkeypatch, qt, manu
             window.discard_and_close()
 
 
+@pytest.mark.parametrize("failure", ["write", "launch", "broken"])
+def test_handoff_blocks_automatic_retry(tmp_path, monkeypatch, qt, failure):
+    launched = []
+    monkeypatch.setattr("shtrih_print_sync.gui.installer_target", lambda: tmp_path)
+    monkeypatch.setattr("shtrih_print_sync.gui.installed_version", lambda: "0.2.6")
+    monkeypatch.setattr("shtrih_print_sync.gui.operation_lock", lambda _: nullcontext())
+
+    def launch(*args):
+        launched.append(args)
+        raise OSError("PRIVATE")
+
+    monkeypatch.setattr("shtrih_print_sync.gui.launch_installer", launch)
+    marker = tmp_path / "update-handoff.json"
+    if failure == "broken":
+        marker.write_text("{", encoding="utf-8")
+    for attempt in range(2):
+        window = OperatorWindow(LocalSettings(tmp_path), None)
+        window.show()
+        try:
+            window._update_preferences = replace(
+                window._update_preferences, background=True, auto_install=True
+            )
+            check = CachedReleaseCheck(int(time.time()), ReleaseCheck("0.2.7", 302))
+            window._show_update_check(check)
+            if attempt == 0 and failure != "broken":
+                if failure == "write":
+                    marker.mkdir()
+                window._launch_verified_update(tmp_path / "setup.exe")
+            window._refresh_update_link()
+            assert window.isVisible() and window.update_release.isVisible()
+            assert not window._auto_install_enabled()
+            assert not window._install_timer.isActive()
+            window.try_install_update()
+            assert window._download_job is None
+            message = window.update_message.text()
+            assert "PRIVATE" not in message and "вручную" in message
+            if failure == "launch":
+                assert "запустить" in message and "не завершилась" not in message
+            else:
+                assert "отметку" in message
+        finally:
+            window.discard_and_close()
+    assert len(launched) == (1 if failure == "launch" else 0)
+
+
 @pytest.mark.parametrize("valid_at_launch", [True, False])
 def test_update_download_shows_real_progress_and_waits_for_exchange(
     tmp_path: Path,

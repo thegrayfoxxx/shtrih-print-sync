@@ -26,28 +26,42 @@ INSTALL_LOCATION_VALUE = "InstallLocation"
 APP_PATH_VALUE = "Inno Setup: App Path"
 UPDATE_SWITCH = "/SHTRIHUPDATE=1"
 HANDOFF_FILE = "update-handoff.json"
+HANDOFF_READ_ERROR = "Не удалось прочитать отметку обновления. Установите обновление вручную со страницы релизов."
+LAUNCH_ERROR = "Не удалось запустить установщик обновления. Установите обновление вручную со страницы релизов."
 
 
-def save_update_handoff(directory: Path, previous: str, target: str) -> None:
+def save_update_handoff(
+    directory: Path, previous: str, target: str, *, launch_failed: bool = False
+) -> None:
     """Запомнить последнюю попытку до закрытия старой версии."""
-    try:
-        write_json(directory / HANDOFF_FILE, {"previous": previous, "target": target})
-    except OSError:
-        pass
+    data: dict[str, object] = {"previous": previous, "target": target}
+    if launch_failed:
+        data["launch_failed"] = True
+    write_json(directory / HANDOFF_FILE, data)
 
 
 def check_update_handoff(directory: Path, current: str) -> tuple[str | None, str]:
     path = directory / HANDOFF_FILE
     try:
         attempt = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None, ""
     except (OSError, ValueError):
-        return None, ""
+        raise ValueError(HANDOFF_READ_ERROR) from None
     if not isinstance(attempt, dict):
-        return None, ""
+        raise ValueError(HANDOFF_READ_ERROR)
     previous, target = attempt.get("previous"), attempt.get("target")
-    if not isinstance(target, str) or VERSION.fullmatch(target) is None:
-        return None, ""
+    if (
+        not isinstance(previous, str)
+        or not VERSION.fullmatch(previous)
+        or not isinstance(target, str)
+        or not VERSION.fullmatch(target)
+        or not isinstance(attempt.get("launch_failed", False), bool)
+    ):
+        raise ValueError(HANDOFF_READ_ERROR)
     if previous == current and target != current:
+        if attempt.get("launch_failed"):
+            return target, LAUNCH_ERROR
         return target, (
             f"Установка версии {target} не завершилась. "
             r"Журнал установщика: %TEMP%\Setup Log*.txt."

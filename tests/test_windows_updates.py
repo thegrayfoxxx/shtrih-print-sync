@@ -14,6 +14,24 @@ EXECUTABLE = INSTALL_DIR + r"\ShtrihPrintSync.exe"
 INSTALLER = r"X:\Test Downloads\ShtrihPrintSync-Setup.exe"
 
 
+def test_handoff_requires_writable_directory(tmp_path):
+    with pytest.raises(OSError):
+        windows_updates.save_update_handoff(tmp_path / "missing", "0.2.7", "0.2.8")
+
+
+@pytest.mark.parametrize(
+    "text", ["{", "[]", '{"target":"0.2.8"}', '{"previous":"0.2.7","target":"PRIVATE"}']
+)
+def test_damaged_handoff_is_not_a_success(tmp_path, text):
+    path = tmp_path / windows_updates.HANDOFF_FILE
+    path.write_text(text, encoding="utf-8")
+    for _ in range(2):
+        with pytest.raises(ValueError, match="отметку") as failure:
+            windows_updates.check_update_handoff(tmp_path, "0.2.7")
+        assert "PRIVATE" not in str(failure.value)
+        assert path.read_text(encoding="utf-8") == text
+
+
 def test_handoff_failure_persists_until_version_changes(tmp_path: Path) -> None:
     windows_updates.save_update_handoff(tmp_path, "0.2.7", "0.2.8")
     for _ in range(2):

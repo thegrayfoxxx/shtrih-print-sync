@@ -102,6 +102,7 @@ from .updates import (
     save_cached_check,
 )
 from .windows_updates import (
+    LAUNCH_ERROR,
     check_update_handoff,
     installer_target,
     launch_installer,
@@ -1516,10 +1517,15 @@ class OperatorWindow(QMainWindow):
         self._deferred_version: str | None = None
         self._failed_update: str | None = None
         self._handoff_note = ""
+        self._handoff_unreadable = False
         if self._install_target is not None and self._version is not None:
-            self._failed_update, self._handoff_note = check_update_handoff(
-                self._data_directory, self._version
-            )
+            try:
+                self._failed_update, self._handoff_note = check_update_handoff(
+                    self._data_directory, self._version
+                )
+            except ValueError as error:
+                self._handoff_unreadable = True
+                self._handoff_note = str(error)
         self._auto_install_after = 0.0
         self._update_executor = ThreadPoolExecutor(
             max_workers=2, thread_name_prefix="updates"
@@ -1605,7 +1611,8 @@ class OperatorWindow(QMainWindow):
         else:
             message = (
                 self._handoff_note
-                if update.version == self._failed_update and self._handoff_note
+                if self._handoff_unreadable
+                or (update.version == self._failed_update and self._handoff_note)
                 else f"Доступна версия {update.version}."
             )
             self._update_message(message)
@@ -1734,6 +1741,7 @@ class OperatorWindow(QMainWindow):
             and self._install_target is not None
             and self._update_preferences.background
             and self._update_preferences.auto_install
+            and not self._handoff_unreadable
             and self._update.version
             not in (self._deferred_version, self._failed_update)
         )
@@ -1757,7 +1765,9 @@ class OperatorWindow(QMainWindow):
         self.update_install.setVisible(can_install)
         self.update_install.setEnabled(install_enabled)
         self.update_release.setVisible(
-            not can_install or self._failed_update is not None
+            not can_install
+            or self._failed_update is not None
+            or self._handoff_unreadable
         )
         self.update_release.setEnabled(enabled)
         notes_available = available and self._notes_job is None
@@ -1920,16 +1930,44 @@ class OperatorWindow(QMainWindow):
             return
         try:
             with operation_lock("exchange"):
+                try:
+                    save_update_handoff(
+                        self._data_directory, self._version, update.version
+                    )
+                except OSError:
+                    self._handoff_note = (
+                        "Не удалось сохранить отметку обновления. Проверьте доступ к "
+                        "папке и свободное место или установите обновление вручную со страницы релизов."
+                    )
+                    self._mark_update_failed(self._handoff_note)
+                    return
+                self._handoff_unreadable = False
                 self._update_message("Запускаем установщик…")
-                save_update_handoff(self._data_directory, self._version, update.version)
-                launch_installer(installer, target)
+                try:
+                    launch_installer(installer, target)
+                except (OSError, RuntimeError, ValueError):
+                    try:
+                        save_update_handoff(
+                            self._data_directory,
+                            self._version,
+                            update.version,
+                            launch_failed=True,
+                        )
+                    except OSError:
+                        # Первая отметка всё равно защищает от повторного запуска.
+                        pass
+                    self._handoff_note = LAUNCH_ERROR
+                    self._mark_update_failed(LAUNCH_ERROR)
+                    return
                 self.close()
         except Timeout:
             self._update_message(
                 "Обновление готово. Дождёмся окончания обмена с весами."
             )
-        except (OSError, RuntimeError, ValueError):
-            self._mark_update_failed("Не удалось запустить установщик обновления.")
+        except OSError:
+            self._mark_update_failed(
+                "Не удалось получить блокировку для установки обновления."
+            )
 
     def _install_wait_reason(self, *, protect_retry: bool = True) -> str:
         if self.exchange.job is not None:
