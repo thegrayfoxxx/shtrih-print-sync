@@ -315,6 +315,16 @@ class LocalSettings:
             raise ValueError(INVALID_RECOVERY_CODE) from None
 
 
+def journal_time(value: str) -> datetime | None:
+    """Разобрать время одной записи, не меняя сохранённый журнал."""
+    if not isinstance(value, str) or len(value) < 16 or value[10] not in "T ":
+        return None
+    try:
+        return datetime.fromisoformat(value).astimezone()
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
 class HistoryStatus(IntEnum):
     ERROR = 0
     SUCCESS = 1
@@ -466,13 +476,17 @@ class History:
         )
 
     def last_successes(self) -> dict[str, str]:
+        latest: dict[str, tuple[datetime, str]] = {}
         with closing(sqlite3.connect(self.path)) as database:
-            return dict(
-                database.execute(
-                    "SELECT target, MAX(completed_at) FROM results "
-                    "WHERE action = 'sync' AND ok = 1 GROUP BY target"
-                )
-            )
+            for target, raw in database.execute(
+                "SELECT target, completed_at FROM results WHERE action = 'sync' AND ok = 1"
+            ):
+                timestamp = journal_time(raw)
+                if timestamp is not None and (
+                    target not in latest or timestamp > latest[target][0]
+                ):
+                    latest[target] = timestamp, raw
+        return {target: raw for target, (_, raw) in latest.items()}
 
     def recent(self) -> list[tuple[str, str, str, int, str]]:
         return [

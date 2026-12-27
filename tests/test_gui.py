@@ -1,8 +1,9 @@
 import json
+import sqlite3
 import sys
 import time
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -31,6 +32,7 @@ from shtrih_print_sync.gui import (
     JournalPage,
     OperatorWindow,
     initialize_style,
+    journal_target,
 )
 from shtrih_print_sync.jobs import (
     Action,
@@ -47,6 +49,7 @@ from shtrih_print_sync.local import (
     write_json,
 )
 from shtrih_print_sync.odata import EMPTY_GUID, UNIT_CATALOG
+from shtrih_print_sync.operator_widgets import local_time
 from shtrih_print_sync.product_groups import ProductGroupFields
 from shtrih_print_sync.profile_discovery import Fields, NamedReference, PublishedSchema
 from shtrih_print_sync.profile_wizard import (
@@ -2752,6 +2755,54 @@ def test_journal_explains_lost_trace_after_rotation(
     journal.copy_report.click()
     copied = qt.clipboard().text()
     assert "Итог" in copied and "недоступен" in copied and stored not in copied
+
+
+def test_bad_dates_do_not_hide_history_or_replace_last_success(tmp_path, qt):
+    storage = LocalSettings(tmp_path)
+    data = _diagnostics_settings_data()
+    write_json(storage.path, data)
+    target = journal_target("front", parse_settings(data).scales["front"])
+    history = History(tmp_path / "journal.sqlite3")
+    valid = "2026-01-02T10:00:00+00:00"
+    rows = [
+        (valid, 1, "Сверено", None),
+        ("", 1, "Без даты", None),
+        ("broken", 1, "Битая дата", "new"),
+        ("bad", 98, "Другой статус", "other"),
+    ]
+    with closing(sqlite3.connect(history.path)) as db, db:
+        db.executemany(
+            "INSERT INTO results (completed_at,ok,message,run_id,target,name,action) VALUES (?,?,?,?,?,'Весы','sync')",
+            [(*row, target) for row in rows],
+        )
+    window = OperatorWindow(storage, history)
+    try:
+        assert history.last_successes() == {target: valid}
+        last = window.exchange.scales.item(0, 4)
+        assert last is not None and last.toolTip() == local_time(valid)
+        journal = window.journal
+        journal.reload()
+        assert journal.entries.rowCount() == 4
+        for needle in ("Без даты", "Битая дата", "Другой статус"):
+            journal.search.setText(needle)
+            assert journal.entries.rowCount() == 1
+            item = journal.entries.item(0, 0)
+            assert item is not None and "Дата неизвестна" in item.text()
+            journal.copy_report.click()
+            text = qt.clipboard().text()
+            assert "Дата неизвестна" in text and needle in text
+        assert "Неизвестно (98)" in journal.details.toPlainText()
+        journal.search.setText("Сверено")
+        assert local_time(valid) in journal.details.toPlainText()
+        with closing(sqlite3.connect(history.path)) as db:
+            assert (
+                db.execute(
+                    "SELECT completed_at,ok,message,run_id FROM results ORDER BY id"
+                ).fetchall()
+                == rows
+            )
+    finally:
+        window.discard_and_close()
 
 
 def test_journal_search_and_filters_include_preparation_failures(
