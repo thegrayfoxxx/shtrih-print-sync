@@ -1,15 +1,41 @@
 """Окно и журнал в отдельном процессе Qt без доступа к системному буферу."""
 
+import argparse
+import gc
 import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
+from weakref import ref
 
 from scripts.measurements import environment, memory, summary
 
 
-def run(root):
+def measure_report(journal, target, wait):
+    start = perf_counter()
+    journal.copy_report.click()
+    feedback = perf_counter()
+    gap = feedback - start
+    last = feedback
+    while journal.report_busy:
+        wait(5)
+        now = perf_counter()
+        gap = max(gap, now - last)
+        last = now
+        if now - start > 30:
+            raise TimeoutError("Журнал не завершил сборку отчёта")
+    if not target.is_file() or target.stat().st_size < 6 * 1024 * 1024:
+        raise RuntimeError(journal.report_status.text())
+    target.unlink()
+    return {
+        "report_feedback_ms": (feedback - start) * 1000,
+        "report_ms": (last - start) * 1000,
+        "event_gap_ms": gap * 1000,
+    }
+
+
+def run(root, samples=30, *, no_report=False):
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
     import pytest
 
@@ -40,58 +66,48 @@ def run(root):
     window.deleteLater()
     QTest.qWait(5)
     del window
-    text = "А" * (3 * 1024 * 1024)
+    text = "" if no_report else "А" * (3 * 1024 * 1024)
     history.record(
         "check", Outcome("demo", "Весы", OutcomeStatus.SUCCESS, "OK", text), "demo"
     )
     target = root / "report.txt"
     times = []
     checkpoints = {}
+    windows = []
+    retained = {}
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(QFileDialog, "getSaveFileName", lambda *_: (str(target), ""))
-        for index in range(31):
+        for index in range(samples + 1):
             start = perf_counter()
             window = show()
             ready = perf_counter()
+            windows.append(ref(window))
             window.exchange.write_summary = "Демонстрационная сводка"
             window.exchange.show_write_summary()
             app.processEvents()
             window.exchange.details_dialog.reject()
             window.navigate(1)
-            journal = window.journal
-            report_start = perf_counter()
-            journal.copy_report.click()
-            feedback = perf_counter()
-            gap = feedback - report_start
-            last = feedback
-            while journal.report_busy:
-                QTest.qWait(5)
-                now = perf_counter()
-                gap = max(gap, now - last)
-                last = now
-                if now - report_start > 30:
-                    raise TimeoutError("Журнал не завершил сборку отчёта")
-            if not target.is_file() or target.stat().st_size < 6 * 1024 * 1024:
-                raise RuntimeError(journal.report_status.text())
-            target.unlink()
+            metrics = {"window_ms": (ready - start) * 1000}
+            if not no_report:
+                metrics.update(measure_report(window.journal, target, QTest.qWait))
             window.discard_and_close()
             window.deleteLater()
-            del journal, window
+            del window
             QTest.qWait(5)
-            if index % 5 == 0:
+            if index % 5 == 0 or index == samples:
                 checkpoints[index] = memory()
-            if index == 0:
-                continue
-            times.append(
-                {
-                    "window_ms": (ready - start) * 1000,
-                    "report_feedback_ms": (feedback - report_start) * 1000,
-                    "report_ms": (last - report_start) * 1000,
-                    "event_gap_ms": gap * 1000,
-                }
-            )
+                retained[index] = sum(w() is not None for w in windows)
+            if index:
+                times.append(metrics)
+    before_gc = memory()
+    gc.collect()
+    QTest.qWait(5)
     return {
         **environment(),
+        "no_report": no_report,
+        "before_gc": before_gc,
+        "windows_after_close": retained,
+        "windows_after_gc": sum(w() is not None for w in windows),
         "cold_ms": round(cold, 3),
         "after_close": checkpoints,
         "samples": len(times),
@@ -100,5 +116,11 @@ def run(root):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--samples", type=int, default=30)
+    parser.add_argument("--no-report", action="store_true")
+    args = parser.parse_args()
+    if args.samples < 5:
+        parser.error("Нужно минимум пять замеров.")
     with TemporaryDirectory() as tmp:
-        print(json.dumps(run(Path(tmp)), sort_keys=True))
+        print(json.dumps(run(Path(tmp), **vars(args)), sort_keys=True))
