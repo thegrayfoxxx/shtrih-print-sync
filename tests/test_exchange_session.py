@@ -1,3 +1,5 @@
+from itertools import product
+
 import pytest
 
 from shtrih_print_sync.application.exchange_session import ExchangeSession
@@ -7,6 +9,36 @@ from shtrih_print_sync.application.results import (
     PreparationError,
 )
 from shtrih_print_sync.catalog import CatalogResult
+
+
+@pytest.mark.parametrize("age", [599, 600, 601])
+def test_retry_matrix_respects_snapshot_and_first_result(age):
+    keys = ["a", "b"]
+
+    def clock():
+        return now
+
+    for statuses in product(OutcomeStatus, repeat=2):
+        now = 0
+        session = ExchangeSession(clock)
+        assert session.catalog("a") is None
+        with pytest.raises(ValueError):
+            session.finish_check()
+        session.begin(keys)
+        assert session.complete(
+            {"p": CatalogResult([], [])}, dict.fromkeys(keys, "p"), {}
+        )
+        assert session.start_upload(keys)
+        failed = []
+        for key, status in zip(keys, statuses, strict=True):
+            assert session.record(Outcome(key, key, status, ""))
+            assert not session.record(Outcome(key, key, OutcomeStatus.ERROR, ""))
+            if status == OutcomeStatus.ERROR:
+                failed.append(key)
+        session.finish_upload()
+        now = age
+        assert session.retry_keys == failed
+        assert session.start_upload(failed, retry=True) == (bool(failed) and age < 600)
 
 
 def test_retry_retains_snapshot_and_other_failures_across_checks():

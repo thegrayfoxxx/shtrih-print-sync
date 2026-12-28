@@ -266,6 +266,12 @@ def test_counts_only_actual_changes(
     assert result.written == int(changed)
     assert result.verified_lines == int(text_change and verify_messages)
     assert result.accepted_lines == int(text_change and not verify_messages)
+    assert fake.records[1].price_minor == 12000
+    assert fake.messages[1, 1] == "Состав"
+    writes = len(fake.writes)
+    repeat = upload(device, "30", [product])
+    assert repeat.written == repeat.total_lines == 0
+    assert len(fake.writes) == writes
 
 
 @pytest.mark.parametrize("batch", [False, True])
