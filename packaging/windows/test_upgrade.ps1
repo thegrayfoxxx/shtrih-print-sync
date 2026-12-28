@@ -322,6 +322,42 @@ with closing(sqlite3.connect(os.environ["SHTRIH_TEST_JOURNAL"])) as database, da
         throw 'Launching the baseline modified the settings fixture.'
     }
 
+    if ($BaselineVersion -eq '0.8.0') {
+        # Interrupt only this test's installer, while it waits for the old app.
+        $interrupted = Start-Setup $Candidate (
+            $handoffArgs + "/UPDATEPID=$($child.ProcessId)" + "/UPDATEPARENTPID=$($app.Id)"
+        ) 'interrupted'
+        $waitLog = Join-Path $logs 'interrupted.log'
+        Wait-Until 'interruptible handoff' {
+            (Test-Path -LiteralPath $waitLog) -and
+            (Select-String -LiteralPath $waitLog -SimpleMatch 'Update handoff: waiting for process' -Quiet)
+        } | Out-Null
+        if ($interrupted.HasExited -or $app.HasExited) { throw 'Unexpected early exit.' }
+        taskkill.exe /PID $interrupted.Id /T /F | Out-Null
+        if ($LASTEXITCODE -ne 0 -or !$interrupted.WaitForExit(10000)) {
+            throw 'Could not interrupt the test handoff.'
+        }
+        Assert-Installation $BaselineVersion
+        if ($app.HasExited -or (Get-FileHash -LiteralPath $exe).Hash -ne $baselineHash) {
+            throw 'Interrupted handoff changed the baseline.'
+        }
+        $backup = Join-Path $root 'backup'
+        New-Item -ItemType Directory -Path $backup | Out-Null
+        Copy-Item -LiteralPath $settings, $fixtureSettings -Destination $backup
+        $env:SHTRIH_BACKUP_DB = Join-Path $backup 'history.sqlite3'
+        @'
+import os
+import sqlite3
+from contextlib import closing
+
+with closing(sqlite3.connect(os.environ["SHTRIH_TEST_JOURNAL"])) as src, \
+     closing(sqlite3.connect(os.environ["SHTRIH_BACKUP_DB"])) as dst:
+    src.backup(dst)
+    assert dst.execute("SELECT COUNT(*) FROM results WHERE message='upgrade-sentinel'").fetchone() == (1,)
+'@ | uv run --locked python -
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot back up the baseline journal.' }
+    }
+
     $upgrade = Start-Setup $Candidate (
         $handoffArgs + "/UPDATEPID=$($child.ProcessId)" + "/UPDATEPARENTPID=$($app.Id)"
     ) 'upgrade'
@@ -489,6 +525,7 @@ from contextlib import closing
 from pathlib import Path
 
 with closing(sqlite3.connect(Path(os.environ["SHTRIH_TEST_JOURNAL"]).as_uri() + "?mode=ro", uri=True)) as database:
+    assert database.execute("SELECT sync_marker FROM results WHERE message='upgrade-sentinel'").fetchone() == (0,)
     assert database.execute(
         "SELECT target,name,action,ok,message FROM results WHERE message = 'upgrade-sentinel'"
     ).fetchone() == ("test", "test", "sync", 1, "upgrade-sentinel")
@@ -498,6 +535,46 @@ with closing(sqlite3.connect(Path(os.environ["SHTRIH_TEST_JOURNAL"]).as_uri() + 
         throw 'The restarted candidate application exited during the settings checks.'
     }
     Write-Host "Installed upgrade $BaselineVersion -> $ExpectedVersion passed."
+    if ($BaselineVersion -eq '0.8.0') {
+        $parent = Get-TestAppProcess | Where-Object { $_.ProcessId -eq $restarted.ParentProcessId }
+        if (!$parent) { throw 'Missing test candidate parent.' }
+        taskkill.exe /PID $parent.ProcessId /T /F | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot stop the test candidate.' }
+        Wait-Until 'candidate exit' { !(Get-TestAppProcess) } | Out-Null
+        Move-Item -LiteralPath $data -Destination (Join-Path $root 'preserved-candidate')
+        Copy-Item -LiteralPath $backup -Destination $data -Recurse
+        $rollback = Start-Setup $Baseline ($installArgs + '/VERYSILENT') 'rollback'
+        Wait-Setup $rollback $true
+        Assert-Installation $BaselineVersion
+        if ((Get-FileHash -LiteralPath $exe).Hash -ne $baselineHash) {
+            throw 'Rollback did not restore the original executable.'
+        }
+        $app = Start-Process -FilePath $exe -PassThru
+        Wait-Until 'restored application' {
+            Get-TestAppProcess | Where-Object { $_.ParentProcessId -eq $app.Id }
+        } | Out-Null
+        @'
+import json
+import os
+import sqlite3
+from contextlib import closing
+from keyring.backends.Windows import WinVaultKeyring
+
+with closing(sqlite3.connect(os.environ["SHTRIH_TEST_JOURNAL"])) as db:
+    assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+    assert db.execute("SELECT COUNT(*) FROM results WHERE message='upgrade-sentinel'").fetchone() == (1,)
+    assert "sync_marker" not in {row[1] for row in db.execute("PRAGMA table_info(results)")}
+vault = WinVaultKeyring()
+for ref, value in json.loads(os.environ["SHTRIH_TEST_SECRETS"]).items():
+    assert vault.get_password(f"shtrih-print-sync:{ref}", "local") == value
+'@ | uv run --locked python -
+        if ($LASTEXITCODE -ne 0 -or $app.HasExited -or
+            (Get-FileHash -LiteralPath $settings).Hash -ne $settingsHash -or
+            (Get-FileHash -LiteralPath $fixtureSettings).Hash -ne $fixtureSettingsHash) {
+            throw 'Rollback verification failed.'
+        }
+        Write-Host 'Interrupted handoff, retry and rollback on a synthetic copy passed.'
+    }
 }
 finally {
     if ($null -ne $app -and !$app.HasExited) {
