@@ -18,10 +18,12 @@ from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QApplication,
+    QDialog,
     QFileDialog,
     QLabel,
     QLineEdit,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
 )
 
@@ -3401,6 +3403,32 @@ def test_navigation_and_close_wait_for_settings_operation(tmp_path, qt):
         window.discard_and_close()
     assert window.updates._updates_closed
     assert not window.updates._background_update_timer.isActive()
+
+
+def test_offline_licenses(tmp_path, monkeypatch, qt):
+    from shtrih_print_sync import help_page
+
+    path = tmp_path / "THIRD-PARTY.txt"
+    content = "Qt — LGPL v3\n<copyright> & другие уведомления"
+    path.write_text(content, encoding="utf-8")
+    monkeypatch.setattr(help_page, "NOTICES", path)
+    page = help_page.HelpPage("test")
+    shown = []
+
+    def inspect(dialog):
+        area = dialog.findChild(QPlainTextEdit)
+        shown.append((area.toPlainText(), area.isReadOnly()))
+        return 0
+
+    monkeypatch.setattr(QDialog, "exec", inspect)
+    try:
+        button = next(b for b in page.findChildren(QPushButton) if "LGPL" in b.text())
+        button.click()
+        path.unlink()
+        button.click()
+        assert shown == [(content, True), ("Не удалось прочитать файл лицензий.", True)]
+    finally:
+        page.deleteLater()
 
 
 def test_offline_help_keyboard_navigation_and_version(

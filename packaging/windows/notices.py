@@ -1,0 +1,74 @@
+"""Collect redistribution notices in the isolated Windows build environment."""
+
+import sys
+from importlib.metadata import distributions
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+QT = {"pyside6-essentials", "shiboken6"}
+QT_VERSION = "6.12.1"
+
+
+def read_notice(path: Path) -> str:
+    text = path.read_text(encoding="utf-8-sig").strip()
+    if not text:
+        raise ValueError(f"Empty notice: {path.name}")
+    return text
+
+
+def collect(packages, python_license: Path) -> str:
+    sections = [
+        "ШТРИХ-ПРИНТ Синхронизация — лицензии и уведомления",
+        read_notice(ROOT / "LICENSE"),
+        "В программе используются Qt, PySide6 и Shiboken (GNU LGPL версии 3).\n"
+        "Разрешается изменять библиотеки и проводить обратную разработку "
+        "для отладки таких изменений.\n"
+        "Copyright (C) The Qt Company Ltd. and other contributors.\n"
+        f"Qt: https://download.qt.io/archive/qt/6.12/{QT_VERSION}/single/"
+        f"qt-everywhere-src-{QT_VERSION}.zip\n"
+        "PySide6 и Shiboken: https://download.qt.io/official_releases/QtForPython/"
+        f"pyside6/PySide6-{QT_VERSION}-src/pyside-setup-everywhere-src-{QT_VERSION}.zip\n"
+        "Исходники приложения и инструкция сборки: "
+        "https://github.com/thegrayfoxxx/shtrih-print-sync",
+        read_notice(HERE / "LGPL-3"),
+        read_notice(HERE / "GPL-3"),
+        f"Python {sys.version.split()[0]}\n{read_notice(python_license)}",
+        "Пакеты из окружения сборки, включая инструменты упаковки. "
+        "Часть инструментов используется только при сборке.",
+    ]
+    seen = set()
+    for package in sorted(packages, key=lambda p: p.name.lower()):
+        name = package.name.lower().replace("_", "-")
+        if name == "shtrih-print-sync":
+            continue
+        seen.add(name)
+        sections.append(f"=== {package.name} {package.version} ===")
+        if name in QT:
+            if package.version != QT_VERSION:
+                raise ValueError(f"Review Qt sources for {name} {package.version}")
+            sections.append("GNU LGPL v3 — см. тексты LGPL и GPL выше.")
+            continue
+        notices = sorted(
+            file
+            for file in package.files or ()
+            if file.name.lower().startswith(
+                ("license", "copying", "notice", "copyright")
+            )
+            and ".." not in file.parts
+        )
+        if not notices:
+            raise ValueError(f"Missing notices for {name}")
+        for file in notices:
+            sections.append(f"{file}\n{read_notice(file.locate())}")
+    if missing := QT - seen:
+        raise ValueError(f"Missing Qt packages: {sorted(missing)}")
+    return "\n\n".join(sections) + "\n"
+
+
+if __name__ == "__main__":
+    output = ROOT / "build" / "THIRD-PARTY.txt"
+    output.parent.mkdir(exist_ok=True)
+    output.unlink(missing_ok=True)
+    text = collect(distributions(), Path(sys.base_prefix) / "LICENSE.txt")
+    output.write_text(text, encoding="utf-8", newline="\n")

@@ -174,13 +174,21 @@ GitHub. Если фоновая проверка включена, програ�
 uv sync --locked
 uv run --locked python -m shtrih_print_sync
 $icon = (Resolve-Path 'src/shtrih_print_sync/assets/icon.ico').Path
-uv run --locked --group build pyinstaller --onefile --windowed --name ShtrihPrintSync --icon $icon --copy-metadata shtrih-print-sync --collect-data shtrih_print_sync --collect-data shtrih_print_sdk --collect-all tzdata --specpath build --distpath dist/windows src/shtrih_print_sync/__main__.py
+uv run --isolated --locked --no-dev --group build python packaging/windows/notices.py
+if ($LASTEXITCODE -ne 0) { throw 'Не удалось собрать лицензии.' }
+$notices = (Resolve-Path 'build/THIRD-PARTY.txt').Path
+uv run --isolated --locked --no-dev --group build pyinstaller --onefile --windowed --name ShtrihPrintSync --icon $icon --copy-metadata shtrih-print-sync --add-data "${notices}:shtrih_print_sync" --collect-data shtrih_print_sync --collect-data shtrih_print_sdk --collect-all tzdata --specpath build --distpath dist/windows src/shtrih_print_sync/__main__.py
 ```
 
 Готовый файл: `dist/windows/ShtrihPrintSync.exe`. Параметр
 `--copy-metadata shtrih-print-sync` добавляет метаданные пакета, чтобы версия
 приложения была доступна в собранном EXE. Библиотеки приложения упакованы
 внутри файла. При прямом UDP драйвер и среда разработки на кассе не нужны.
+
+В сборке используются Qt, PySide6 и Shiboken на условиях GNU LGPL v3.
+В обеих Windows-версиях откройте F1 и внизу справки выберите «Лицензии
+и уведомления». Текст доступен без интернета, его можно выделить и скопировать.
+Перед распространением проверьте [условия поставки](docs/windows-upgrade-check.md).
 
 ## Выпуск релиза
 
