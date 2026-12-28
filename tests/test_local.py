@@ -1,4 +1,6 @@
 import sqlite3
+import subprocess
+import sys
 from contextlib import closing
 from pathlib import Path
 
@@ -17,6 +19,7 @@ from shtrih_print_sync.diagnostic_settings import (
     load_log_settings,
     save_log_settings,
 )
+from shtrih_print_sync.infrastructure.storage.files import operation_lock
 from shtrih_print_sync.local import (
     History,
     HistoryStatus,
@@ -24,6 +27,29 @@ from shtrih_print_sync.local import (
     credential_refs,
     write_json,
 )
+
+
+def test_exchange_lock_excludes_other_process_until_release(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    probe = """
+from filelock import Timeout
+from shtrih_print_sync.infrastructure.storage.files import operation_lock
+
+try:
+    with operation_lock("exchange"):
+        print("acquired")
+except Timeout:
+    print("busy")
+"""
+
+    def try_exchange():
+        return subprocess.check_output(
+            [sys.executable, "-c", probe], text=True, timeout=30
+        ).strip()
+
+    with operation_lock("exchange"):
+        assert try_exchange() == "busy"
+    assert try_exchange() == "acquired"
 
 
 def test_write_json_cleans_temporary_file_on_serialization_failure(
