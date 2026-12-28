@@ -1,8 +1,11 @@
 import json
 import os
 import sqlite3
+import subprocess
+import sys
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -231,6 +234,46 @@ def test_rotation_keeps_total_budget_and_removes_oldest(tmp_path, monkeypatch):
     assert labels[-1] in disk
     assert labels[0] not in disk
     assert labels[-1] in trace.report
+
+
+def _interrupt_rotation(directory):
+    unlink = Path.unlink
+
+    def interrupt(path, *args, **kwargs):
+        unlink(path, *args, **kwargs)
+        if path.parent == directory / "diagnostics" and path.suffix == ".jsonl":
+            os._exit(75)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(diagnostics, "MIB", 1024)
+        patch.setattr(diagnostics, "SEGMENT_BYTES", 256)
+        _settings(patch, max_mib=1)
+        with Trace("Прервано", directory) as trace:
+            (directory / "reference").write_text(trace.reference, encoding="utf-8")
+            patch.setattr(Path, "unlink", interrupt)
+            for index in range(20):
+                trace.note(f"Событие {index} " + "x" * 80)
+
+
+def test_restart_after_log_rotation_keeps_history_and_marks_missing_events(tmp_path):
+    history = History(tmp_path / "history.sqlite3")
+    history.record("check", Outcome("key", "Весы", OutcomeStatus.SUCCESS, "До"), "key")
+    command = (
+        "import sys; from pathlib import Path; "
+        "from tests.test_diagnostics import _interrupt_rotation; "
+        "_interrupt_rotation(Path(sys.argv[1]))"
+    )
+    result = subprocess.run([sys.executable, "-c", command, str(tmp_path)], timeout=30)
+    assert result.returncode == 75
+    reopened = History(tmp_path / "history.sqlite3")
+    assert [row[-1] for row in reopened.recent()] == ["До"]
+    reference = (tmp_path / "reference").read_text(encoding="utf-8")
+    report = resolve_report(tmp_path, reference)
+    assert "начало операции не сохранилось" in report
+    assert "завершение операции не сохранилось" in report
+    with Trace("После", tmp_path) as trace:
+        trace.note("Новая запись")
+    assert "Новая запись" in resolve_report(tmp_path, trace.reference)
 
 
 def test_lowering_budget_applies_on_next_operation(tmp_path, monkeypatch):
@@ -690,6 +733,21 @@ def test_udp_preflight_uses_configured_retry_count(tmp_path, monkeypatch):
         "close",
     ]
     assert "(1 из 2)" in trace.report and "(2 из 2)" in trace.report
+
+
+def test_status_loss_before_upload_leaves_catalog_untouched(monkeypatch):
+    probe = ProbeScale(
+        failures={"status": [ResponseTimeoutError(), ResponseTimeoutError()]}
+    )
+    monkeypatch.setattr(scale, "open_scale", lambda *_: _open_probe(probe))
+    with pytest.raises(scale.ScaleError, match="статуса"):
+        scale.upload_scale(
+            replace(DEVICE, udp_read_retries=1),
+            "1234",
+            [Product(1, 501, "Новое", 12900)],
+        )
+    assert probe.events.count("status") == 2
+    assert "plu" not in probe.events and "write" not in probe.events
 
 
 def test_udp_preflight_stops_after_retry_budget_is_exhausted(tmp_path, monkeypatch):

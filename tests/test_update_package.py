@@ -3,7 +3,10 @@ import base64
 import hashlib
 import importlib.util
 import json
+import os
 import socket
+import subprocess
+import sys
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -182,6 +185,54 @@ def _assert_no_package(data_directory: Path, version: str = VERSION) -> None:
     assert not _target(data_directory, version).exists()
     if updates.exists():
         assert list(updates.iterdir()) == []
+
+
+def _interrupt_download(directory, base, public_key):
+    def stop(progress):
+        if progress.received and progress.received == progress.total:
+            os._exit(76)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(update_package, "PUBLIC_KEY", bytes.fromhex(public_key))
+        _use_server(patch, base)
+        _download(Path(directory), on_progress=stop)
+
+
+def test_restart_does_not_trust_part_file(tmp_path, signing_key, monkeypatch):
+    package = b"synthetic payload" * 10000
+    manifest = _manifest(VERSION, package)
+    routes = _routes(VERSION, manifest, signing_key.sign(manifest), Reply(package))
+    settings = tmp_path / "settings.json"
+    settings.write_bytes(b'{"sources":{}}')
+    with _serve(routes) as (base, requests):
+        command = (
+            "import sys; from tests.test_update_package import _interrupt_download; "
+            "_interrupt_download(*sys.argv[1:])"
+        )
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                command,
+                str(tmp_path),
+                base,
+                update_package.PUBLIC_KEY.hex(),
+            ],
+            timeout=30,
+        )
+        assert result.returncode == 76
+        (part,) = (tmp_path / "updates").glob("*.part")
+        assert part.stat().st_size > 0
+        assert not _target(tmp_path).exists()
+        _use_server(monkeypatch, base)
+        with pytest.raises(UpdateCheckError, match="не найден"):
+            _verify(tmp_path)
+        requests.clear()
+        assert _download(tmp_path).read_bytes() == package
+        assert _verify(tmp_path) == _target(tmp_path)
+        assert requests.count(f"/v{VERSION}/{SETUP_NAME}") == 1
+        assert requests.count(f"/v{VERSION}/update-manifest.sig") == 2
+    assert settings.read_bytes() == b'{"sources":{}}'
 
 
 def test_download_update_verifies_signature_hash_and_size(

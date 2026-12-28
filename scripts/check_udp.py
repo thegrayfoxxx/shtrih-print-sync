@@ -52,6 +52,7 @@ def run_tests(port: int, report: Path) -> None:
             f"--junitxml={report}",
             "tests/test_scale.py",
             "tests/test_multisource_e2e.py",
+            "tests/test_scale_restart.py",
         ],
         env=env,
         timeout=180,
