@@ -46,6 +46,11 @@ class History:
                 )
                 """)
             columns = {row[1] for row in database.execute("PRAGMA table_info(results)")}
+            if "sync_marker" not in columns:
+                # 0 — итог, 1 — нет итога, 2 — предупреждение прочитано.
+                database.execute(
+                    "ALTER TABLE results ADD COLUMN sync_marker INTEGER NOT NULL DEFAULT 0"
+                )
             if "diagnostics" not in columns:
                 database.execute(
                     "ALTER TABLE results ADD COLUMN diagnostics TEXT NOT NULL DEFAULT ''"
@@ -84,6 +89,39 @@ class History:
                 (HistoryStatus.PARTIAL, HistoryStatus.SUCCESS),
             )
 
+    def begin_sync(self, target: str, name: str, run_id: str, attempt: int) -> None:
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute(
+                "INSERT INTO results (completed_at, target, name, action, ok, message, "
+                "run_id, attempt, sync_marker) VALUES (?, ?, ?, 'sync', ?, ?, ?, ?, 1)",
+                (
+                    datetime.now(UTC).isoformat(timespec="seconds"),
+                    target,
+                    name,
+                    HistoryStatus.ERROR,
+                    "Итог выгрузки не сохранён. Перед повтором сверьте план и ПЛУ на весах.",
+                    run_id,
+                    attempt,
+                ),
+            )
+
+    def pending_syncs(self) -> list[tuple[int, str, str, str, str]]:
+        with closing(sqlite3.connect(self.path)) as db:
+            return list(
+                db.execute(
+                    "SELECT id, run_id, completed_at, name, target FROM results "
+                    "WHERE sync_marker = 1 ORDER BY id DESC"
+                )
+            )
+
+    def acknowledge_syncs(self, entries: list[tuple[int, str]]) -> None:
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.executemany(
+                "UPDATE results SET sync_marker = 2 "
+                "WHERE id = ? AND run_id = ? AND sync_marker = 1",
+                entries,
+            )
+
     def record(
         self,
         action: HistoryAction,
@@ -97,6 +135,12 @@ class History:
     ) -> None:
         completed_at = datetime.now(UTC).isoformat(timespec="seconds")
         with closing(sqlite3.connect(self.path)) as database, database:
+            if action == "sync" and run_id is not None:
+                database.execute(
+                    "DELETE FROM results WHERE sync_marker <> 0 "
+                    "AND run_id = ? AND attempt = ? AND target = ?",
+                    (run_id, attempt, target),
+                )
             database.execute(
                 "INSERT INTO results (completed_at, target, name, action, ok, message, "
                 "diagnostics, run_id, attempt, source_title, assortment_title) "
@@ -131,7 +175,8 @@ class History:
             DELETE FROM results
             WHERE id <= ? AND (
                 run_id IS NULL OR run_id NOT IN (
-                    SELECT run_id FROM results WHERE id > ? AND run_id IS NOT NULL
+                    SELECT run_id FROM results WHERE (id > ? OR sync_marker = 1)
+                    AND run_id IS NOT NULL
                 )
             )
             """,

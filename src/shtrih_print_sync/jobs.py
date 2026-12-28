@@ -318,6 +318,7 @@ def run_scales(
     on_scale_progress: Callable[[ScaleProgress], None] | None = None,
     stop_requested: Callable[[], bool] | None = None,
     on_warning: Callable[[str, str], None] | None = None,
+    before_upload: Callable[[str], None] | None = None,
 ) -> None:
     directory = (
         diagnostics_directory if diagnostics_directory is not None else data_dir()
@@ -339,7 +340,15 @@ def run_scales(
             action,
             catalogs,
             operate=lambda key, scale, catalog, progress: _run_scale(
-                key, scale, action, get_secret, catalog, directory, progress, on_warning
+                key,
+                scale,
+                action,
+                get_secret,
+                catalog,
+                directory,
+                progress,
+                on_warning,
+                before_upload,
             ),
             on_progress=on_progress,
             on_result=on_result,
@@ -357,6 +366,7 @@ def _run_scale(
     directory: Path,
     progress: Callable[[str], None] | None,
     on_warning: Callable[[str, str], None] | None,
+    before_upload: Callable[[str], None] | None,
 ) -> Outcome:
     title = "Проверка связи" if action == "check" else "Выгрузка на весы"
     status = OutcomeStatus.SUCCESS
@@ -411,6 +421,8 @@ def _run_scale(
                         level="DEBUG",
                     )
                     upload = upload_scale_batch if scale.batch_upload else upload_scale
+                    if before_upload is not None:
+                        before_upload(key)
                     if progress is None:
                         result = upload(
                             scale,

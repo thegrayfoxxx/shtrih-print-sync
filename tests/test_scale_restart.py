@@ -63,6 +63,7 @@ def _before_history(scale):
         lambda _: "30",
         lambda _: None,
         interrupt,
+        before_upload=lambda key: history.begin_sync(key, scale.name, "restart", 0),
         prepared={"test": CatalogResult([ITEM], [])},
     )
     raise AssertionError("Не получен итог обмена")
@@ -113,7 +114,9 @@ def _restart(port, stage):
     if stage == "history":
         with operation_lock("exchange"):
             history = History(data_dir() / "history.sqlite3")
-            assert [row[-1] for row in history.recent()] == ["До"]
+            assert len(history.pending_syncs()) == 1
+            assert history.recent()[1][-1] == "До"
+            assert "свер" in history.recent()[0][-1]
             assert not history.last_successes()
     applied = stage in ("applied", "history")
     (entry,) = plan_scale(scale, "30", [item])

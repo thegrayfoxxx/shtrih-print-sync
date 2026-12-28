@@ -175,6 +175,7 @@ def test_retry_selects_only_failed_scales(
         diagnostics_directory: Path | None = None,
         on_scale_progress: Callable[[ScaleProgress], None] | None = None,
         stop_requested: Callable[[], bool] | None = None,
+        before_upload: Callable[[str], None] | None = None,
     ) -> None:
         if action == "check":
             for key in keys:
@@ -192,7 +193,9 @@ def test_retry_selects_only_failed_scales(
         runs.append(keys.copy())
         on_progress("Выгрузка")
         assert on_scale_progress is not None
+        assert before_upload is not None
         for index, key in enumerate(keys, start=1):
+            before_upload(key)
             on_scale_progress(ScaleProgress(key, "Сверка записей…", index, len(keys)))
             if len(runs) == 1 and index == 1:
                 assert write_gate.wait(timeout=10)
@@ -270,6 +273,7 @@ def test_retry_selects_only_failed_scales(
         assert front_result is not None and front_result.text() == "Сверка записей…"
         assert back_result is not None and back_result.text() == "Ожидание выгрузки"
         assert app.progress.maximum() == 2 and app.progress.value() == 0
+        assert len(history.pending_syncs()) == 1
         write_gate.set()
         wait_for(lambda: app.job is None)
         assert len(runs) == 1 and set(runs[0]) == {"front", "back"}
@@ -303,6 +307,7 @@ def test_retry_selects_only_failed_scales(
         assert len(preparations) == 3
         assert not app.retry_button.isEnabled()
         assert len(history.last_successes()) == 2
+        assert not history.pending_syncs()
         assert len([row for row in history.recent() if row[2] == "sync"]) == 3
 
         window.nav_buttons[1].click()
@@ -3625,6 +3630,67 @@ def test_unexpected_background_errors_do_not_expose_payload(tmp_path, qt):
         window.discard_and_close()
 
 
+def test_failed_sync_marker_prevents_device_access(tmp_path, qt, monkeypatch):
+    storage = LocalSettings(tmp_path)
+    write_json(storage.path, _diagnostics_settings_data())
+    history = History(tmp_path / "history.sqlite3")
+    page = ExchangePage(storage, history)
+    calls = []
+
+    def fail(*args):
+        raise sqlite3.OperationalError("PRIVATE")
+
+    monkeypatch.setattr(history, "begin_sync", fail)
+    monkeypatch.setattr(storage, "get_secret", lambda key: calls.append(key))
+    monkeypatch.setattr(jobs, "operation_lock", lambda _: nullcontext())
+    monkeypatch.setattr(
+        jobs, "upload_scale", lambda *args, **kwargs: calls.append("write")
+    )
+    monkeypatch.setattr(
+        jobs, "upload_scale_batch", lambda *args, **kwargs: calls.append("batch")
+    )
+    try:
+        page.session.begin(["front"])
+        page.finish_prepare(
+            {"retail": CatalogResult([Product(1, 1, "Сыр", 1200)], [])}, ""
+        )
+        page._start_upload(["front"])
+        wait_for(lambda: page.job is None)
+        assert calls == []
+        result = page.session.outcomes["front"]
+        assert not result.ok and "Данные не отправлены" in result.message
+        assert "PRIVATE" not in result.message and not history.pending_syncs()
+    finally:
+        page.close()
+
+
+def test_pending_upload_warns_without_automatic_retry(tmp_path, qt, monkeypatch):
+    storage = LocalSettings(tmp_path)
+    write_json(storage.path, _diagnostics_settings_data())
+    history = History(tmp_path / "history.sqlite3")
+    history.begin_sync("front", "Весы А", "old", 0)
+    page = ExchangePage(storage, history)
+    try:
+        assert not page.pending_warning.isHidden()
+        assert page.job is None and not page.session.retry_keys
+        history.begin_sync("back", "Весы Б", "new", 0)
+        monkeypatch.setattr(
+            QMessageBox, "exec", lambda self: QMessageBox.StandardButton.No
+        )
+        page.pending_warning.click()
+        assert len(history.pending_syncs()) == 2
+        monkeypatch.setattr(
+            QMessageBox, "exec", lambda self: QMessageBox.StandardButton.Yes
+        )
+        page.pending_warning.click()
+        assert page.pending_warning.isHidden()
+        assert len(history.pending_syncs()) == 1
+        assert not history.last_successes() and len(history.recent()) == 2
+        assert page.job is None and not page.session.retry_keys
+    finally:
+        page.close()
+
+
 def test_partial_history_failure_does_not_repeat_upload(tmp_path, qt, monkeypatch):
     storage = LocalSettings(tmp_path)
     write_json(storage.path, _diagnostics_settings_data())
@@ -3647,9 +3713,16 @@ def test_partial_history_failure_does_not_repeat_upload(tmp_path, qt, monkeypatc
             {"retail": CatalogResult([Product(1, 1, "Сыр", 1200)], [])}, ""
         )
         assert page.session.start_upload(["front"])
+        assert page.settings is not None and page.session.upload_run_id is not None
+        history.begin_sync(
+            journal_target("front", page.settings.scales["front"]),
+            "Весы",
+            page.session.upload_run_id,
+            page.session.upload_attempt,
+        )
         page.show_outcome(Outcome("front", "Весы", OutcomeStatus.SUCCESS, "Готово"))
         page.finish_upload()
-        assert calls == ["prepare", "sync"] and len(history.recent()) == 1
+        assert calls == ["prepare", "sync"] and len(history.pending_syncs()) == 1
         assert not page.session.retry_keys and page.session.outcomes["front"].ok
         assert (
             "Журнал недоступен" in page.status.text()

@@ -54,6 +54,37 @@ def count_results(path: Path) -> int:
         return database.execute("SELECT COUNT(*) FROM results").fetchone()[0]
 
 
+def test_interrupted_sync_survives_migration_trim_and_failed_commit(tmp_path):
+    path = tmp_path / "history.sqlite3"
+    with closing(sqlite3.connect(path)) as db:
+        db.execute(OLD_SCHEMA)
+    history = History(path)
+    history.results_limit = 1
+    assert not history.pending_syncs()
+    history.begin_sync("a", "Весы", "run", 0)
+    pending = history.pending_syncs()
+    assert len(pending) == 1
+    assert "свер" in history.recent()[0][-1]
+    assert history.last_successes() == {}
+    history.record("check", outcome("Весы", "OK"), "a")
+    history.record(
+        "sync", outcome("Весы", "Сбой", ok=False), "a", run_id="run", attempt=1
+    )
+    assert History(path).pending_syncs() == pending
+    with closing(sqlite3.connect(path)) as db:
+        db.execute(
+            "CREATE TRIGGER fail BEFORE INSERT ON results BEGIN SELECT RAISE(ABORT, 'full'); END"
+        )
+    with pytest.raises(sqlite3.Error):
+        history.record("sync", outcome("Весы", "OK"), "a", run_id="run")
+    assert history.pending_syncs() == pending
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("DROP TRIGGER fail")
+    history.record("sync", outcome("Весы", "OK"), "a", run_id="run")
+    assert not history.pending_syncs()
+    assert "a" in history.last_successes()
+
+
 def test_old_database_is_migrated_without_guessing_run_grouping(
     tmp_path: Path,
 ) -> None:

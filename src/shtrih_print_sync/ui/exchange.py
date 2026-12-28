@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
+    QPushButton,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
@@ -213,6 +214,15 @@ class ExchangePage(QWidget):
                     "subtitle",
                 )
             )
+        self.pending_warning = QPushButton("Нет итога выгрузки. Требуется сверка…")
+        self.pending_warning.clicked.connect(self._show_pending)
+        layout.addWidget(self.pending_warning)
+        try:
+            self.pending = history.pending_syncs() if history is not None else []
+        except sqlite3.Error:
+            self.pending = []
+            layout.addWidget(label("Не удалось проверить незавершённые выгрузки."))
+        self.pending_warning.setVisible(bool(self.pending))
         self.status = label("", "status")
         self.scales.setAccessibleName("Весы для выгрузки")
         self.scales.setAccessibleDescription(
@@ -229,6 +239,39 @@ class ExchangePage(QWidget):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.collect_results)
         self.reload_settings()
+
+    def _show_pending(self) -> None:
+        if not self.pending or self.history is None:
+            return
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("Неизвестен результат выгрузки")
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        dialog.setText(
+            "В журнале нет итога. Убедитесь, что обмен завершён. Перед повтором "
+            "сверьте план и фактические ПЛУ. Подробности — в списке ниже.\n\n"
+            "Отметить предупреждение как прочитанное? Записи останутся в журнале."
+        )
+        dialog.setDetailedText(
+            "\n".join(
+                f"{local_time(date)} · {name} · {target}"
+                for _, _, date, name, target in self.pending
+            )
+        )
+        yes, no = QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No
+        dialog.setStandardButtons(yes | no)
+        dialog.setDefaultButton(no)
+        answer = dialog.exec()
+        dialog.deleteLater()
+        if answer == yes:
+            try:
+                self.history.acknowledge_syncs(
+                    [(row[0], row[1]) for row in self.pending]
+                )
+            except sqlite3.Error:
+                self.status.setText("Не удалось сохранить отметку в журнале.")
+                return
+            self.pending.clear()
+            self.pending_warning.hide()
 
     def reload_settings(self) -> None:
         self.loading = True
@@ -766,6 +809,24 @@ class ExchangePage(QWidget):
         self.progress.show()
         stop = Event()
         self.upload_stop = stop
+        history = self.history
+        run_id = self.session.upload_run_id
+        attempt = self.session.upload_attempt
+
+        def mark_started(key: str) -> None:
+            if history is None:
+                return
+            assert run_id is not None
+            scale = settings.scales[key]
+            try:
+                history.begin_sync(
+                    journal_target(key, scale), scale.name, run_id, attempt
+                )
+            except (sqlite3.Error, OSError):
+                raise ValueError(
+                    "Не удалось записать начало выгрузки в журнал. Данные не отправлены."
+                ) from None
+
         self.job = self.executor.submit(
             run_scales,
             settings,
@@ -778,6 +839,7 @@ class ExchangePage(QWidget):
             diagnostics_directory=self.storage.path.parent,
             on_scale_progress=self.events.put,
             stop_requested=stop.is_set,
+            before_upload=mark_started,
         )
         self.update_buttons()
         if not continuing:
