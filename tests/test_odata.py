@@ -937,17 +937,16 @@ def test_naive_price_rejects_dst_gap_and_ambiguity(
         )
 
 
-def test_source_timezone_is_optional_validated_and_exposed() -> None:
+def test_source_timezone_defaults_to_moscow_and_validates_explicit_zone() -> None:
     table = {
         "url": "https://example.com/base",
         "username_env": "SHTRIH_ODATA_USER",
         "password_env": "SHTRIH_ODATA_PASSWORD",
     }
-    assert load_source(table).timezone is None
-    assert (
-        load_source({**table, "timezone": " Europe/Moscow "}).timezone
-        == "Europe/Moscow"
-    )
+    assert load_source(table).timezone == "Europe/Moscow"
+    assert "timezone" not in table
+    assert load_source({**table, "timezone": "  "}).timezone == "Europe/Moscow"
+    assert load_source({**table, "timezone": " Asia/Omsk "}).timezone == "Asia/Omsk"
     with pytest.raises(ValueError, match="source.timezone"):
         load_source({**table, "timezone": "Nowhere/Unknown"})
 

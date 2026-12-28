@@ -9,7 +9,7 @@ title = "Основная 1С"
 url = "https://example.com/base"
 username_env = "SHTRIH_ODATA_RETAIL_USER"
 password_env = "SHTRIH_ODATA_RETAIL_PASSWORD"
-# Обязательно, если даты действия цен приходят без смещения.
+# Для дат без смещения по умолчанию используется Europe/Moscow.
 # timezone = "Europe/Moscow" # укажите часовой пояс публикации 1С
 
 # Второй источник необязателен. Чтобы подключить ещё одну публикацию,

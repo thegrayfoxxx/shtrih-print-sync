@@ -19,6 +19,7 @@ from ...domain.settings import (
     Scale,
     ScaleTransport,
     Source,
+    source_timezone,
 )
 from ...domain.timezones import iana_timezone as iana_timezone
 from ...domain.validation import (
@@ -33,16 +34,14 @@ from ...domain.validation import (
 from ...domain.values import bounded_integer
 
 
-def load_timezone(table: Mapping[str, object]) -> str | None:
+def load_timezone(table: Mapping[str, object]) -> str:
     value = table.get("timezone")
-    if value is None:
-        return None
-    if not isinstance(value, str) or not value.strip():
+    if value is not None and not isinstance(value, str):
         raise ValueError(
             "«source.timezone»: укажите название часового пояса IANA, "
             "например Europe/Moscow."
         )
-    name = value.strip()
+    name = source_timezone(value)
     iana_timezone(name)
     return name
 

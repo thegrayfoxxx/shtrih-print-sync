@@ -42,8 +42,7 @@ switch ($fixtureShape) {
   "source": {
     "url": "https://example.invalid/erp",
     "username_env": "upgrade_test_source_user",
-    "password_env": "upgrade_test_source_password",
-    "timezone": "Europe/Moscow"
+    "password_env": "upgrade_test_source_password"
   },
   "profiles": {
     "synthetic": {

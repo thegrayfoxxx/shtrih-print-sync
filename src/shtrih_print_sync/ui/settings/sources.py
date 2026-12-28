@@ -29,6 +29,7 @@ from ...config import (
     load_source,
     section,
 )
+from ...domain.settings import DEFAULT_SOURCE_TIMEZONE, source_timezone
 from ...icons import icon_button
 from ...jobs import (
     SecretReader,
@@ -193,9 +194,12 @@ class Sources(FormTools):
         self._source_user = QLineEdit()
         self._source_password = QLineEdit()
         self._source_timezone = QLineEdit()
-        self._source_timezone.setPlaceholderText("Например, Europe/Moscow")
+        self._source_timezone.setPlaceholderText(
+            f"По умолчанию: {DEFAULT_SOURCE_TIMEZONE}"
+        )
         self._source_timezone.setToolTip(
-            "Часовой пояс публикации 1С. Обязателен для дат цен без смещения."
+            "Часовой пояс публикации 1С для дат цен без смещения. "
+            f"Если поле пустое, используется {DEFAULT_SOURCE_TIMEZONE}."
         )
         self._source_password.setEchoMode(QLineEdit.EchoMode.Password)
         for field in (
@@ -830,7 +834,7 @@ class Sources(FormTools):
         for field, value in (
             (self._source_title_edit, str(values.get("title", ""))),
             (self._source_url, str(values.get("url", ""))),
-            (self._source_timezone, str(values.get("timezone", ""))),
+            (self._source_timezone, source_timezone(values.get("timezone"))),
             (self._source_user, ""),
             (self._source_password, ""),
         ):
@@ -875,7 +879,7 @@ class Sources(FormTools):
         draft = SourceDraft.from_table(previous)
         draft.url = self._source_url.text().strip()
         draft.title = self._source_title_edit.text().strip() or UNSET
-        draft.timezone = self._source_timezone.text().strip() or UNSET
+        draft.timezone = source_timezone(self._source_timezone.text())
         draft.username_env = self.service.secret_ref(
             self._source_user.text().strip(), previous.get("username_env")
         )

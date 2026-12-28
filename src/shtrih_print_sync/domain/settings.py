@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 
 DEFAULT_SOURCE_ID = "default"
+DEFAULT_SOURCE_TIMEZONE = "Europe/Moscow"
 UNF_CATALOG_ENTITY = "Catalog_Номенклатура"
 UNF_DESCRIPTION_FIELD = "Комментарий"
 UNF_SHELF_LIFE_FIELD = "СрокГодности"
@@ -26,13 +27,17 @@ MAPPING_TECHNICAL_FIELDS = (
 MAPPING_PRICE_FIELDS = ("entity", "product_key", "value", "period")
 
 
+def source_timezone(value: str | None) -> str:
+    return (value or "").strip() or DEFAULT_SOURCE_TIMEZONE
+
+
 @dataclass(frozen=True)
 class Source:
     server: str
     publication: str
     username_env: str
     password_env: str
-    timezone: str | None = None
+    timezone: str = DEFAULT_SOURCE_TIMEZONE
     title: str | None = None
 
 

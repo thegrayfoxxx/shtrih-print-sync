@@ -1111,7 +1111,8 @@ def test_unf_wizard_previews_selected_price_before_saving(
             page._source_url.setText(f"http://127.0.0.1:{server.server_port}/demo")
             page._source_user.setText("reader")
             page._source_password.setText("test-secret")
-            page._source_timezone.setText("Europe/Moscow")
+            assert page._source_timezone.text() == "Europe/Moscow"
+            page._source_timezone.clear()
             page._source_check.click()
             wait_for(lambda: not window.settings_busy)
             assert page._tabs.currentIndex() == page._source_tab
@@ -1579,7 +1580,7 @@ def test_admin_two_sources_show_labels_and_preview_uses_profile_source(
         assert page._source_id_view.text() == "warehouse"
         assert page._source_title_edit.text() == "Склад"
         assert page._source_url.text() == "https://warehouse.example.com/base"
-        assert page._source_timezone.text() == ""
+        assert page._source_timezone.text() == "Europe/Moscow"
         page._cancel_source()
 
         page._select_key(page._source_list, "shop")
