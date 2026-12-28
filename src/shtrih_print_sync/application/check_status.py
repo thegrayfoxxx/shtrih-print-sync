@@ -3,7 +3,7 @@
 from collections.abc import Mapping
 from enum import StrEnum
 
-from ..config import DEFAULT_SOURCE_ID
+from ..domain.settings import DEFAULT_SOURCE_ID
 
 type Snapshot = Mapping[str, Mapping[str, object]]
 

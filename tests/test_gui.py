@@ -201,7 +201,8 @@ def test_retry_selects_only_failed_scales(
     monkeypatch.setattr("shtrih_print_sync.ui.exchange.prepare_upload", prepare)
     monkeypatch.setattr("shtrih_print_sync.ui.exchange.run_scales", exchange)
     monkeypatch.setattr(
-        "shtrih_print_sync.admin.operation_lock", lambda _name: nullcontext()
+        "shtrih_print_sync.ui.settings.operations.operation_lock",
+        lambda _name: nullcontext(),
     )
 
     def diagnose(scale, password, plu, *, trace):
@@ -209,7 +210,9 @@ def test_retry_selects_only_failed_scales(
         trace.note("Чтение проверено.")
         return "ПЛУ 42 прочитан."
 
-    monkeypatch.setattr("shtrih_print_sync.admin.diagnose_scale", diagnose)
+    monkeypatch.setattr(
+        "shtrih_print_sync.ui.settings.operations.diagnose_scale", diagnose
+    )
     history = History(tmp_path / "test.sqlite3")
     window = OperatorWindow(storage, history)
     app = window.exchange
@@ -400,7 +403,9 @@ def test_retry_selects_only_failed_scales(
             ]
 
         with monkeypatch.context() as planning:
-            planning.setattr("shtrih_print_sync.admin.plan_scales", plan_scales)
+            planning.setattr(
+                "shtrih_print_sync.ui.settings.operations.plan_scales", plan_scales
+            )
             page._select_key(page._scale_list, "back")
             assert page._scale_plan.isEnabled()
             page._scale_plan.click()
@@ -1139,7 +1144,7 @@ def test_unf_wizard_previews_selected_price_before_saving(
             assert raw_settings["profiles"] == {}
             assert window.exchange.setup_section == "profiles"
             page.open_section("profiles")
-            monkeypatch.setattr(page, "_choose_source", lambda *_: source_id)
+            monkeypatch.setattr(page.profiles, "_choose_source", lambda *_: source_id)
             page._profile_wizard_button.click()
             wait_for(lambda: not window.settings_busy)
             wizard = page._wizard
@@ -1597,7 +1602,9 @@ def test_admin_two_sources_show_labels_and_preview_uses_profile_source(
             )
             return CatalogResult([Product(4, 1234, "Груши", 19990)], [])
 
-        monkeypatch.setattr("shtrih_print_sync.admin.preview_catalog", preview)
+        monkeypatch.setattr(
+            "shtrih_print_sync.ui.settings.operations.preview_catalog", preview
+        )
         page.open_section("profiles")
         page._select_key(page._source_list, "shop")
         page._select_key(page._profile_list, "stock")
@@ -1671,8 +1678,12 @@ def test_admin_scale_map_routes_saved_bindings_without_writes(
         raise AssertionError("Маршрут карты не должен обращаться к внешним данным.")
 
     for name in ("check_scale", "plan_scales", "preview_catalog"):
-        monkeypatch.setattr(f"shtrih_print_sync.admin.{name}", forbidden)
-    monkeypatch.setattr("shtrih_print_sync.admin.show_scale_map", show_map)
+        monkeypatch.setattr(
+            f"shtrih_print_sync.ui.settings.operations.{name}", forbidden
+        )
+    monkeypatch.setattr(
+        "shtrih_print_sync.ui.settings.operations.show_scale_map", show_map
+    )
     window = OperatorWindow(storage, None)
     window.show()
     try:
@@ -1741,8 +1752,12 @@ def test_mapping_check_waits_for_previous_read(tmp_path, monkeypatch, qt, scenar
             return "Старый ответ"
         return "Новый ответ"
 
-    monkeypatch.setattr("shtrih_print_sync.admin.open_source", lambda *_: nullcontext())
-    monkeypatch.setattr("shtrih_print_sync.admin.sample_mapping", sample)
+    monkeypatch.setattr(
+        "shtrih_print_sync.ui.settings.operations.open_source", lambda *_: nullcontext()
+    )
+    monkeypatch.setattr(
+        "shtrih_print_sync.ui.settings.operations.sample_mapping", sample
+    )
     window = OperatorWindow(storage, None)
     window.show()
     page = window.settings
@@ -2388,7 +2403,9 @@ def test_admin_label_confirmation_is_invalidated_by_scale_edit(
         page.open_section("scales")
         page._select_key(page._scale_list, "front")
         assert not page._label_check.isEnabled()
-        monkeypatch.setattr("shtrih_print_sync.admin.check_scale", lambda *_, **kw: 100)
+        monkeypatch.setattr(
+            "shtrih_print_sync.ui.settings.operations.check_scale", lambda *_, **kw: 100
+        )
         page._scale_check.click()
         wait_for(lambda: not window.settings_busy)
         assert "Весы: Проверено" in page._setup_route.text()

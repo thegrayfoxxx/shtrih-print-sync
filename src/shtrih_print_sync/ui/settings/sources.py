@@ -22,7 +22,6 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ... import admin
 from ...application.drafts import UNSET, SourceDraft
 from ...application.settings_service import SettingsService
 from ...config import (
@@ -41,6 +40,7 @@ from ...profile_discovery import PublishedSchema, discover_schema
 from ...settings_map import (
     ScaleMapCheckStatus,
 )
+from . import operations
 from .forms import FormTools
 
 
@@ -553,7 +553,7 @@ class Sources(FormTools):
         get_secret = self.snapshot_secrets()
 
         async def read() -> PublishedSchema:
-            async with admin.open_source(source, get_secret) as infobase:
+            async with operations.open_source(source, get_secret) as infobase:
                 return await discover_schema(infobase)
 
         self.start_read(
@@ -623,8 +623,8 @@ class Sources(FormTools):
             return
 
         async def read() -> Any:
-            async with admin.open_source(source, get_secret) as infobase:
-                return await admin.sample_mapping(infobase, proposal)
+            async with operations.open_source(source, get_secret) as infobase:
+                return await operations.sample_mapping(infobase, proposal)
 
         def still_current() -> bool:
             if self._mapping_dialog is not dialog or dialog.discard_stale_sample(
@@ -935,7 +935,7 @@ class Sources(FormTools):
         self.update_setup_route()
 
         async def read() -> None:
-            async with admin.open_source(source, get_secret) as client:
+            async with operations.open_source(source, get_secret) as client:
                 await client.entity_sets()
 
         def checked(_: None) -> None:
@@ -1090,7 +1090,7 @@ class Sources(FormTools):
 
         async def read() -> str:
             try:
-                async with admin.open_source(source, get_secret) as infobase:
+                async with operations.open_source(source, get_secret) as infobase:
                     if not entity.strip():
                         return "\n".join(sorted(await infobase.entity_sets()))
                     info = await entity_metadata(infobase, entity.strip())

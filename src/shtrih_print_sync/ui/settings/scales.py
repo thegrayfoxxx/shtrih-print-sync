@@ -23,7 +23,6 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ... import admin
 from ...application.drafts import ScaleDraft
 from ...application.results import ScalePlanOutcome
 from ...application.settings_service import SettingsService
@@ -51,6 +50,7 @@ from ...settings_map import (
     ScaleMapChoice,
     scale_map_entries,
 )
+from . import operations
 from .forms import FormTools
 
 SCALE_FIELDS = (
@@ -667,7 +667,7 @@ class Scales(FormTools):
         get_secret = self.snapshot_secrets()
 
         def read(_: Trace) -> list[ScalePlanOutcome]:
-            return admin.plan_scales(
+            return operations.plan_scales(
                 settings,
                 [key],
                 get_secret,
@@ -700,8 +700,8 @@ class Scales(FormTools):
         get_secret = self.snapshot_secrets()
 
         def read(trace: Trace) -> int:
-            with admin.operation_lock("exchange"):
-                return admin.check_scale(
+            with operations.operation_lock("exchange"):
+                return operations.check_scale(
                     scale, get_secret(scale.password_env), trace=trace
                 )
 
@@ -791,8 +791,8 @@ class Scales(FormTools):
                 f"Порт весов: {scale.port}. Локальный порт: {scale.local_port or 'авто'}.",
                 plu=plu,
             )
-            with admin.operation_lock("exchange"):
-                return admin.diagnose_scale(
+            with operations.operation_lock("exchange"):
+                return operations.diagnose_scale(
                     scale, get_secret(scale.password_env), plu, trace=trace
                 )
 
@@ -896,6 +896,6 @@ class Scales(FormTools):
             self.service.scales,
             self._scale_map_checks(),
         )
-        choice = admin.show_scale_map(entries, self.dialog_parent)
+        choice = operations.show_scale_map(entries, self.dialog_parent)
         if choice is not None:
             self.route(choice)

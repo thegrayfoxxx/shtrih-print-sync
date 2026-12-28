@@ -5,13 +5,19 @@ from copy import deepcopy
 from typing import Any, Protocol
 from uuid import uuid4
 
-from ..config import normalize_mappings, section
+from ..domain.validation import section
 from .check_status import ScaleMapCheckStatus, current_checks
 
 
 class SettingsStore(Protocol):
     def read(self) -> dict[str, object]: ...
-    def save(self, data: Mapping[str, object], pending: Mapping[str, str], *, reviewed_disabled: frozenset[str]) -> str | None: ...
+    def save(
+        self,
+        data: Mapping[str, object],
+        pending: Mapping[str, str],
+        *,
+        reviewed_disabled: frozenset[str],
+    ) -> str | None: ...
 
 
 class SettingsService:
@@ -31,9 +37,9 @@ class SettingsService:
         self.check_marks: dict[
             tuple[str, str], tuple[ScaleMapCheckStatus, str, str]
         ] = {}
-    def canonical_settings(self, data: Mapping[str, object]) -> dict[str, Any]:
+
+    def canonical_settings(self, normalized: Mapping[str, object]) -> dict[str, Any]:
         """Канонический вид в памяти: sources, mappings и бизнес-профили."""
-        normalized = normalize_mappings(data)
         return {
             "sources": section(normalized.get("sources", {}), "sources"),
             "mappings": section(normalized.get("mappings", {}), "mappings"),
@@ -42,8 +48,8 @@ class SettingsService:
             "scale_groups": section(normalized.get("scale_groups", {}), "scale_groups"),
         }
 
-    def load(self) -> None:
-        data = self.canonical_settings(self.storage.read())
+    def load(self, normalized: Mapping[str, object]) -> None:
+        data = self.canonical_settings(normalized)
         self.sources = data["sources"]
         self.mappings = data["mappings"]
         self.profiles = data["profiles"]
@@ -87,7 +93,9 @@ class SettingsService:
         data.update(changes)
         storage_data = deepcopy(data)
 
-        warning = self.storage.save(storage_data, self.pending.copy(), reviewed_disabled=reviewed_disabled)
+        warning = self.storage.save(
+            storage_data, self.pending.copy(), reviewed_disabled=reviewed_disabled
+        )
         current = current_checks(previous, storage_data)
         self.source_checked.intersection_update(current["source"])
         self.checked_profiles.intersection_update(current["profile"])
@@ -99,7 +107,11 @@ class SettingsService:
             self.source_results[key] = "Сохранённое подключение ещё не проверено."
         for (kind, key), (status, timestamp, _) in self.check_marks.items():
             if key not in current[kind] and status != ScaleMapCheckStatus.PENDING:
-                self.check_marks[kind, key] = (ScaleMapCheckStatus.STALE, timestamp, "Устарело")
+                self.check_marks[kind, key] = (
+                    ScaleMapCheckStatus.STALE,
+                    timestamp,
+                    "Устарело",
+                )
         self.sources = storage_data["sources"]
         self.mappings = storage_data["mappings"]
         self.profiles = storage_data["profiles"]

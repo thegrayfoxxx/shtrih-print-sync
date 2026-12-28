@@ -1,5 +1,6 @@
 """Сборка независимого черновика ассортимента без записи настроек."""
 
+from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
 
@@ -154,3 +155,55 @@ def profile_draft(
     policies.apply(candidate)
     candidate.update(assortment)
     return candidate
+
+
+def retarget_existing(
+    existing: Mapping[str, object],
+    old_mapping: object = None,
+    new_mapping: object = None,
+) -> dict[str, object]:
+    """Перенести правила и отборы, применимые в новом сопоставлении."""
+    old_fields = old_mapping if isinstance(old_mapping, Mapping) else {}
+    new_fields = new_mapping if isinstance(new_mapping, Mapping) else {}
+    entity = old_fields.get("entity")
+    keep_products = bool(entity) and entity == new_fields.get("entity")
+    old_prices = old_fields.get("prices")
+    new_prices = new_fields.get("prices")
+    keep_price_filter = (
+        isinstance(old_prices, Mapping)
+        and isinstance(new_prices, Mapping)
+        and old_prices.get("entity") == new_prices.get("entity")
+    )
+    fields = [
+        "missing_price",
+        "missing_sku",
+        "upload_zero_price",
+        "allow_zero_price",
+        "long_names",
+    ]
+    if old_fields.get("exchange_rule") and old_fields.get(
+        "exchange_rule"
+    ) == new_fields.get("exchange_rule"):
+        fields.append("multiple_sku")
+    if keep_products:
+        fields.extend(
+            (
+                "filter",
+                "selected_products",
+                "excluded_products",
+                "product_groups",
+                "include_subgroups",
+            )
+        )
+    if keep_price_filter:
+        fields.append("price_kind_title")
+    result = {key: deepcopy(existing[key]) for key in fields if key in existing}
+    prices = existing.get("prices")
+    if isinstance(prices, Mapping):
+        price_fields = ["missing_kg_price", "wrong_unit_price"]
+        if keep_price_filter:
+            price_fields.append("filter")
+        retained = {key: deepcopy(prices[key]) for key in price_fields if key in prices}
+        if retained:
+            result["prices"] = retained
+    return result
