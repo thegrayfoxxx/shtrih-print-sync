@@ -3,6 +3,7 @@ import base64
 import json
 import os
 import socket
+import time
 from collections.abc import Generator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
@@ -121,6 +122,7 @@ def odata_source(
     sku_rows: list[dict[str, object]] | None = None,
     price_rows: list[dict[str, object]] | None = None,
     changed_products: list[dict[str, object]] | None = None,
+    delay_ms: int = 0,
 ) -> Generator[ODataFixture]:
     state = ODataFixture(username, password, products)
 
@@ -128,6 +130,8 @@ def odata_source(
         def do_GET(self) -> None:  # noqa: N802
             url = urlsplit(self.path)
             state.paths.append(url.path)
+            if delay_ms:
+                time.sleep(delay_ms / 1000)
             state.credentials.add(basic_credentials(self.headers.get("Authorization")))
             if state.fail:
                 self.send_response(500)

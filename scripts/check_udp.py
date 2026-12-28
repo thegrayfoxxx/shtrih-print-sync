@@ -5,6 +5,8 @@ import socket
 import subprocess
 import sys
 import time
+from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from xml.etree import ElementTree
@@ -26,6 +28,7 @@ def check_ready(process: subprocess.Popen, port: int, log: Path) -> None:
             scale = Scale("Эмулятор", HOST, port, 0, "unused", "retail")
             print(
                 f"UDP {HOST}:{port}, вместимость ПЛУ: {check_scale(scale, '30')}",
+                file=sys.stderr,
                 flush=True,
             )
             return
@@ -59,7 +62,8 @@ def run_tests(port: int, report: Path) -> None:
         raise RuntimeError("Набор UDP пуст или содержит пропущенные проверки")
 
 
-def main() -> None:
+@contextmanager
+def emulator(*, layout: int = 0) -> Generator[int]:
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
         probe.bind((HOST, 0))
         port = probe.getsockname()[1]
@@ -80,6 +84,8 @@ def main() -> None:
                     str(port),
                     "--database",
                     ":memory:",
+                    "--layout",
+                    str(layout),
                 ],
                 cwd=tmp,
                 stdout=stream,
@@ -88,7 +94,7 @@ def main() -> None:
         ):
             try:
                 check_ready(process, port, log)
-                run_tests(port, Path(tmp) / "udp.xml")
+                yield port
                 if process.poll() is not None:
                     raise RuntimeError("Эмулятор остановился во время проверки")
             except BaseException:
@@ -102,6 +108,11 @@ def main() -> None:
                     process.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     process.kill()
+
+
+def main() -> None:
+    with TemporaryDirectory() as tmp, emulator() as port:
+        run_tests(port, Path(tmp) / "udp.xml")
 
 
 if __name__ == "__main__":
