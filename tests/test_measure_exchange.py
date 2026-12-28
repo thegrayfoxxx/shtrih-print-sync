@@ -13,6 +13,7 @@ def measure(*options):
 def test_shared_profile_needs_only_one_control_pass():
     result = measure("--size", "201", "--devices", "3")
     assert result["samples"] == 5
+    assert result["metrics"]["odata_wait_sum_ms"]["median"] > 0
     assert result["requests"] == {"$metadata": 1, "$count": 2, "Catalog_Goods": 4}
     assert "upload_ms" not in result["metrics"]
 

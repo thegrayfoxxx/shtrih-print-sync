@@ -43,6 +43,7 @@ def run(root, samples=30, *, no_report=False):
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication, QFileDialog
 
+    from shtrih_print_sync import journal
     from shtrih_print_sync.application.results import Outcome, OutcomeStatus
     from shtrih_print_sync.gui import OperatorWindow, initialize_style
     from shtrih_print_sync.local import History, LocalSettings
@@ -75,9 +76,27 @@ def run(root, samples=30, *, no_report=False):
     checkpoints = {}
     windows = []
     retained = {}
+    stages = {}
+
+    def timed(name, operation):
+        def measure(*args, **kwargs):
+            begin = perf_counter()
+            try:
+                return operation(*args, **kwargs)
+            finally:
+                stages[name] = (perf_counter() - begin) * 1000
+
+        return measure
+
     with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(History, "recent_runs", timed("history_ms", History.recent_runs))
+        patch.setattr(
+            journal, "_build_report", timed("build_ms", journal._build_report)
+        )
+        patch.setattr(journal, "_save_report", timed("save_ms", journal._save_report))
         patch.setattr(QFileDialog, "getSaveFileName", lambda *_: (str(target), ""))
         for index in range(samples + 1):
+            stages.clear()
             start = perf_counter()
             window = show()
             ready = perf_counter()
@@ -90,6 +109,7 @@ def run(root, samples=30, *, no_report=False):
             metrics = {"window_ms": (ready - start) * 1000}
             if not no_report:
                 metrics.update(measure_report(window.journal, target, QTest.qWait))
+            metrics.update(stages)
             window.discard_and_close()
             window.deleteLater()
             del window

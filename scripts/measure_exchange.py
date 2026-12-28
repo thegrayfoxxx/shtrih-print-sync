@@ -14,6 +14,7 @@ from scripts.check_udp import HOST, emulator
 from scripts.measurements import environment, summary
 from shtrih_print_sync.application.results import PreparationError
 from shtrih_print_sync.config import Profile, Scale, Settings, load_source
+from shtrih_print_sync.infrastructure.odata import client
 from shtrih_print_sync.infrastructure.scales.client import ScaleClient
 from shtrih_print_sync.jobs import prepare_upload
 from shtrih_print_sync.scale import plan_scale, upload_scale
@@ -164,9 +165,23 @@ def exchange(settings, catalogs, expected, descriptions, metrics):
 def sample(settings, servers, args, expected):
     for server in servers:
         server.paths.clear()
-    start = perf_counter()
-    catalogs = asyncio.run(prepare_upload(settings, settings.scales, lambda _: "demo"))
-    metrics = {"prepare_ms": elapsed(start)}
+    response = client._odata_response
+    waits = []
+
+    async def timed_response(request):
+        begin = perf_counter()
+        try:
+            return await response(request)
+        finally:
+            waits.append(elapsed(begin))
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(client, "_odata_response", timed_response)
+        start = perf_counter()
+        catalogs = asyncio.run(
+            prepare_upload(settings, settings.scales, lambda _: "demo")
+        )
+        metrics = {"prepare_ms": elapsed(start), "odata_wait_sum_ms": sum(waits)}
     failed = []
     if catalogs.keys() != settings.profiles.keys():
         raise RuntimeError("Неполный набор профилей")

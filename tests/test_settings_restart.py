@@ -223,6 +223,10 @@ def test_restore_closed_files_and_transfer_without_sharing_credentials(
     with pytest.raises(ValueError):
         restored.get_secret("old_pass")
     _import_backup(restored, export)
+    # Возврат старого файла скрыл более свежие ссылки от очистки при импорте.
+    assert credential_refs(restored.read()).isdisjoint(_values("new"))
+    for key, value in _values("new").items():
+        assert restored.get_secret(key) == value
     assert [row[-1] for row in History(root / "history.sqlite3").recent()] == ["До"]
 
     other = vault()
