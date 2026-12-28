@@ -1,19 +1,16 @@
 """Общие операции для технических команд и окна кассира."""
 
 import asyncio
-import os
 from collections.abc import Callable, Iterable
-from dataclasses import replace
 from datetime import UTC, datetime
-from functools import partial
 from pathlib import Path
 from uuid import UUID
 
 from aiohttp import ClientError
-from filelock import FileLock
 from python_1c_odata import Infobase, ODataError
 
-from .application import preparation
+from .application import exchange, preparation
+from .application.exchange import UNPROCESSED_MESSAGE as UNPROCESSED_MESSAGE
 from .application.results import (
     Action,
     Outcome,
@@ -24,10 +21,13 @@ from .application.results import (
     ScaleProgress,
     catalog_status,
 )
+from .application.write_plan import ComparisonError, plan_device
 from .catalog import CatalogResult
 from .config import DEFAULT_SOURCE_ID, Profile, Scale, Settings, Source
 from .diagnostics import Trace, error_summary, step
 from .infrastructure.odata.client import open_source
+from .infrastructure.storage.files import data_dir
+from .infrastructure.storage.files import operation_lock as operation_lock
 from .odata import (
     product_group_paths,
     product_key,
@@ -39,8 +39,12 @@ from .odata import (
 )
 from .presentation.formatting import (
     catalog_notes,
-    display_price_kind_title,
     format_upload,
+    profile_price_kind_title,
+    profile_source_title,
+    profile_title,
+    source_diagnostic_label,
+    source_label,
     warning_lines,
     warning_overview,
 )
@@ -54,70 +58,12 @@ from .scale import (
 
 type SecretReader = Callable[[str], str]
 SOURCE_ERRORS = (ClientError, ODataError, OSError, ValueError)
-UNPROCESSED_MESSAGE = "Не обработано: выгрузка остановлена по запросу кассира."
-
-
-def data_dir() -> Path:
-    local = os.environ.get("LOCALAPPDATA")
-    return (
-        Path(local) if local else Path.home() / ".local" / "share"
-    ) / "shtrih-print-sync"
-
-
-def operation_lock(name: str) -> FileLock:
-    directory = data_dir()
-    directory.mkdir(parents=True, exist_ok=True)
-    return FileLock(directory / f"{name}.lock", timeout=0)
-
-
-def _safe_source_name(text: str) -> bool:
-    return bool(text) and not any(part in text for part in ("://", "@", "\n", "\r"))
-
-
-def source_label(source: Source, source_id: str = DEFAULT_SOURCE_ID) -> str:
-    """Безопасное имя источника для сообщений: без адреса публикации и секретов."""
-    if source.title and _safe_source_name(source.title.strip()):
-        return source.title.strip()
-    if source_id != DEFAULT_SOURCE_ID and _safe_source_name(source_id):
-        return source_id
-    return "1С"
-
-
-def source_diagnostic_label(source: Source, source_id: str) -> str:
-    label = source_label(source, source_id)
-    return f"{source_id} ({label})" if _safe_source_name(source_id) else label
 
 
 def source_error_message(
     source: Source, error: Exception, *, source_id: str = DEFAULT_SOURCE_ID
 ) -> str:
     return f"{source_label(source, source_id)}: {describe_error(error)}"
-
-
-def profile_title(settings: Settings, profile_key: str) -> str:
-    profile = settings.profiles.get(profile_key)
-    title = profile.title if profile is not None else None
-    if isinstance(title, str) and (title := title.strip()):
-        return title
-    return profile_key
-
-
-def profile_source_title(settings: Settings, profile_key: str) -> str:
-    profile = settings.profiles.get(profile_key)
-    if profile is None:
-        return "1С"
-    source_id = profile.source_id
-    source = settings.sources.get(source_id)
-    if source is not None:
-        return source_label(source, source_id)
-    return source_id if source_id != DEFAULT_SOURCE_ID else "1С"
-
-
-def profile_price_kind_title(settings: Settings, profile_key: str) -> str:
-    profile = settings.profiles.get(profile_key)
-    if profile is None or not isinstance(profile.price_kind_title, str):
-        return ""
-    return display_price_kind_title(profile.price_kind_title)
 
 
 def source_for_profile(
@@ -313,58 +259,44 @@ def plan_scales(
             )
         for key in keys:
             scale = settings.scales[key]
-            source_title = profile_source_title(settings, scale.profile)
-            assortment_title = profile_title(settings, scale.profile)
-            price_kind_title = profile_price_kind_title(settings, scale.profile)
-            catalog = catalogs[scale.profile]
-            if isinstance(catalog, PreparationError):
-                outcomes.append(
-                    ScalePlanOutcome(
-                        key,
-                        scale.name,
-                        error=f"1С: {catalog.message}",
-                        source_title=source_title,
-                        assortment_title=assortment_title,
-                        price_kind_title=price_kind_title,
-                    )
-                )
-                continue
             plan = ScalePlanOutcome(
                 key,
                 scale.name,
-                skipped=tuple(catalog.skipped),
-                source_title=source_title,
-                assortment_title=assortment_title,
-                price_kind_title=price_kind_title,
-                excluded=catalog.excluded,
-                inactive_exclusions=catalog.inactive_exclusions,
-                issues=catalog.issues,
-                price_periods=catalog.price_periods,
-                zero_price_count=catalog.zero_price_count,
+                source_title=profile_source_title(settings, scale.profile),
+                assortment_title=profile_title(settings, scale.profile),
+                price_kind_title=profile_price_kind_title(settings, scale.profile),
             )
-            with Trace(
-                "План записи", directory, transport=scale.transport.value
-            ) as trace:
-                try:
-                    entries = plan_scale(
-                        scale,
-                        get_secret(scale.password_env),
-                        catalog.products,
-                        trace=trace,
-                        on_progress=lambda message, name=scale.name: report(
-                            f"{name}: {message}"
-                        ),
-                    )
-                except (OSError, ValueError, ScaleError) as error:
-                    result = replace(plan, error=describe_error(error))
-                except Exception as error:
-                    result = replace(
-                        plan, error=unexpected_error("План записи", error, trace)
-                    )
-                else:
-                    result = replace(plan, entries=entries)
-            outcomes.append(result)
+            catalog = catalogs.get(scale.profile)
+            outcomes.append(
+                _plan_device(plan, scale, catalog, get_secret, directory, report)
+            )
     return outcomes
+
+
+def _plan_device(
+    plan: ScalePlanOutcome,
+    scale: Scale,
+    catalog: PreparationResult | None,
+    get_secret: SecretReader,
+    directory: Path,
+    report: Callable[[str], None],
+) -> ScalePlanOutcome:
+    def compare(ready: CatalogResult):
+        with Trace("План записи", directory, transport=scale.transport.value) as trace:
+            try:
+                return plan_scale(
+                    scale,
+                    get_secret(scale.password_env),
+                    ready.products,
+                    trace=trace,
+                    on_progress=lambda message: report(f"{scale.name}: {message}"),
+                )
+            except (OSError, ValueError, ScaleError) as error:
+                return ComparisonError(describe_error(error))
+            except Exception as error:
+                return ComparisonError(unexpected_error("План записи", error, trace))
+
+    return plan_device(plan, catalog, compare)
 
 
 def run_scales(
@@ -384,12 +316,6 @@ def run_scales(
     directory = (
         diagnostics_directory if diagnostics_directory is not None else data_dir()
     )
-    total = len(keys)
-
-    def report_scale(key: str, index: int, message: str) -> None:
-        if on_scale_progress is not None:
-            on_scale_progress(ScaleProgress(key, message, index, total))
-
     with operation_lock("exchange"):
         catalogs: dict[str, PreparationResult] = {}
         if action == "sync":
@@ -401,43 +327,19 @@ def run_scales(
                     )
             else:
                 catalogs = prepared
-        stopped = False
-        for index, key in enumerate(keys, 1):
-            scale = settings.scales[key]
-            if (
-                action == "sync"
-                and not stopped
-                and stop_requested is not None
-                and stop_requested()
-            ):
-                stopped = True
-            if stopped:
-                on_result(
-                    Outcome(
-                        key,
-                        scale.name,
-                        OutcomeStatus.UNPROCESSED,
-                        UNPROCESSED_MESSAGE,
-                    )
-                )
-                continue
-            on_progress(
-                f"{scale.name}: {'проверка связи' if action == 'check' else 'выгрузка'}…"
-            )
-            on_result(
-                _run_scale(
-                    key,
-                    scale,
-                    action,
-                    get_secret,
-                    catalogs.get(scale.profile),
-                    directory,
-                    partial(report_scale, key, index)
-                    if on_scale_progress is not None
-                    else None,
-                    on_warning,
-                )
-            )
+        exchange.run_scales(
+            settings,
+            keys,
+            action,
+            catalogs,
+            operate=lambda key, scale, catalog, progress: _run_scale(
+                key, scale, action, get_secret, catalog, directory, progress, on_warning
+            ),
+            on_progress=on_progress,
+            on_result=on_result,
+            on_scale_progress=on_scale_progress,
+            stop_requested=stop_requested,
+        )
 
 
 def _run_scale(

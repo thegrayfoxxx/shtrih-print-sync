@@ -3,7 +3,6 @@
 import sqlite3
 from collections import Counter
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -22,9 +21,18 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .application.history import (
+    OPERATION_ACTIONS,
+    HistoryStatus,
+    JournalEntry,
+    JournalRun,
+    RunSummary,
+    device_identity,
+    run_summary,
+)
 from .diagnostics import MIB, resolve_reports
 from .icons import glyph_icon, icon_button
-from .local import History, HistoryStatus, JournalEntry, JournalRun
+from .local import History
 from .operator_widgets import first_line, label, local_time, page_layout, table
 
 CLIPBOARD_LIMIT = 5 * MIB
@@ -39,7 +47,7 @@ ACTION_LABELS = {
     "check": "Проверка",
 }
 ACTION_ORDER = ("prepare", "sync", "check")
-OPERATION_ACTIONS = ("sync", "check")
+
 STATUS_LABELS = {
     HistoryStatus.SUCCESS: "Успешно",
     HistoryStatus.PARTIAL: "Частично",
@@ -79,18 +87,6 @@ OPERATION_FILTERS = (
 )
 
 
-@dataclass(frozen=True)
-class _RunSummary:
-    effective: tuple[JournalEntry, ...]
-    counts: dict[int, int]
-    status: HistoryStatus | None
-    prepared_only: bool
-
-
-def _identity(entry: JournalEntry) -> str:
-    return entry.target or entry.name
-
-
 def _status_label(status: int) -> str:
     try:
         return ENTRY_STATUS_LABELS[HistoryStatus(status)]
@@ -109,51 +105,7 @@ def _action_label(action: str) -> str:
     return ACTION_LABELS.get(action, action)
 
 
-def _run_summary(run: JournalRun) -> _RunSummary:
-    operation_entries = tuple(
-        entry for entry in run.entries if entry.action in OPERATION_ACTIONS
-    )
-    operation_targets = {_identity(entry) for entry in operation_entries}
-    if operation_entries:
-        # Keep a preparation failure for a device that never produced a sync or
-        # check result. A later operation result remains the effective one.
-        source = [
-            entry
-            for entry in run.entries
-            if entry.action in OPERATION_ACTIONS
-            or (entry.action == "prepare" and _identity(entry) not in operation_targets)
-        ]
-    else:
-        source = list(run.entries)
-    latest: dict[str, JournalEntry] = {}
-    order: list[str] = []
-    for entry in source:
-        identity = _identity(entry)
-        if identity not in latest:
-            order.append(identity)
-        latest[identity] = entry
-    effective = tuple(latest[identity] for identity in order)
-    counts = Counter(entry.status for entry in effective)
-    status = next(
-        (
-            candidate
-            for candidate in (
-                HistoryStatus.ERROR,
-                HistoryStatus.UNPROCESSED,
-                HistoryStatus.PARTIAL,
-                HistoryStatus.SUCCESS,
-            )
-            if counts[int(candidate)]
-        ),
-        None,
-    )
-    prepared_only = not operation_entries and any(
-        entry.action == "prepare" for entry in run.entries
-    )
-    return _RunSummary(effective, dict(counts), status, prepared_only)
-
-
-def _status_text(summary: _RunSummary) -> str:
+def _status_text(summary: RunSummary) -> str:
     if summary.status is None:
         return "Нет данных"
     total = len(summary.effective)
@@ -176,7 +128,7 @@ def _status_text(summary: _RunSummary) -> str:
     return f"{STATUS_LABELS[summary.status]} · {count} из {total}"
 
 
-def _status_short(summary: _RunSummary) -> str:
+def _status_short(summary: RunSummary) -> str:
     if summary.status is None:
         return "Нет данных"
     total = len(summary.effective)
@@ -204,7 +156,7 @@ def _device_labels(run: JournalRun) -> dict[str, str]:
     """Device identity to a readable name, adding target for duplicate names."""
     devices: dict[str, JournalEntry] = {}
     for entry in run.entries:
-        devices.setdefault(_identity(entry), entry)
+        devices.setdefault(device_identity(entry), entry)
     names = Counter(entry.name for entry in devices.values())
     labels = {}
     for identity, entry in devices.items():
@@ -220,7 +172,7 @@ def _entry_title(
 ) -> str:
     title = (
         f"{local_time(entry.completed_at)} · "
-        f"{labels.get(_identity(entry), entry.name)} — "
+        f"{labels.get(device_identity(entry), entry.name)} — "
         f"{_status_label(entry.status)}"
     )
     if include_attempt and entry.attempt > 0:
@@ -254,7 +206,7 @@ def _append_entry(
 
 
 def _run_text(run: JournalRun) -> str:
-    summary = _run_summary(run)
+    summary = run_summary(run)
     labels = _device_labels(run)
     lines = [
         f"Запуск: {local_time(run.started_at)}",
@@ -436,7 +388,7 @@ class JournalPage(QWidget):
         visible = []
         for run in self._runs:
             if status_code:
-                summary = _run_summary(run)
+                summary = run_summary(run)
                 if summary.status != STATUS_CODES[status_code]:
                     continue
             if operation and not any(
@@ -481,7 +433,7 @@ class JournalPage(QWidget):
         for run in self._visible_runs:
             row = self.entries.rowCount()
             self.entries.insertRow(row)
-            summary = _run_summary(run)
+            summary = run_summary(run)
             labels = _device_labels(run)
             names = list(labels.values())
             if not names:
@@ -519,7 +471,7 @@ class JournalPage(QWidget):
         self.entries.blockSignals(False)
 
     @staticmethod
-    def _run_tooltip(summary: _RunSummary) -> str:
+    def _run_tooltip(summary: RunSummary) -> str:
         lines = [_status_text(summary)]
         for entry in summary.effective:
             message = first_line(entry.message)

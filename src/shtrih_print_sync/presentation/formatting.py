@@ -3,7 +3,8 @@
 from uuid import UUID
 
 from ..application.results import ScalePlanOutcome, UploadResult
-from ..catalog import CatalogSummary
+from ..domain.catalog import CatalogSummary
+from ..domain.settings import DEFAULT_SOURCE_ID, Settings, Source
 
 
 def warning_overview(summary: CatalogSummary) -> str:
@@ -195,3 +196,47 @@ def format_upload(
     if not verify_descriptions:
         message += " Контрольное чтение описаний отключено."
     return message
+
+
+def _safe_source_name(text: str) -> bool:
+    return bool(text) and not any(part in text for part in ("://", "@", "\n", "\r"))
+
+
+def source_label(source: Source, source_id: str = DEFAULT_SOURCE_ID) -> str:
+    """Безопасное имя источника для сообщений: без адреса публикации и секретов."""
+    if source.title and _safe_source_name(source.title.strip()):
+        return source.title.strip()
+    if source_id != DEFAULT_SOURCE_ID and _safe_source_name(source_id):
+        return source_id
+    return "1С"
+
+
+def source_diagnostic_label(source: Source, source_id: str) -> str:
+    label = source_label(source, source_id)
+    return f"{source_id} ({label})" if _safe_source_name(source_id) else label
+
+
+def profile_title(settings: Settings, profile_key: str) -> str:
+    profile = settings.profiles.get(profile_key)
+    title = profile.title if profile is not None else None
+    if isinstance(title, str) and (title := title.strip()):
+        return title
+    return profile_key
+
+
+def profile_source_title(settings: Settings, profile_key: str) -> str:
+    profile = settings.profiles.get(profile_key)
+    if profile is None:
+        return "1С"
+    source_id = profile.source_id
+    source = settings.sources.get(source_id)
+    if source is not None:
+        return source_label(source, source_id)
+    return source_id if source_id != DEFAULT_SOURCE_ID else "1С"
+
+
+def profile_price_kind_title(settings: Settings, profile_key: str) -> str:
+    profile = settings.profiles.get(profile_key)
+    if profile is None or not isinstance(profile.price_kind_title, str):
+        return ""
+    return display_price_kind_title(profile.price_kind_title)
