@@ -371,6 +371,8 @@ def _run_scale(
     title = "Проверка связи" if action == "check" else "Выгрузка на весы"
     status = OutcomeStatus.SUCCESS
     summary = None
+    tracked = False
+    upload_returned = False
     with Trace(title, directory, transport=scale.transport.value) as trace:
         trace.note(
             f"Порт весов: {scale.port}. Локальный порт: {scale.local_port or 'авто'}."
@@ -423,6 +425,7 @@ def _run_scale(
                     upload = upload_scale_batch if scale.batch_upload else upload_scale
                     if before_upload is not None:
                         before_upload(key)
+                        tracked = True
                     if progress is None:
                         result = upload(
                             scale,
@@ -438,6 +441,7 @@ def _run_scale(
                             trace=trace,
                             on_progress=progress,
                         )
+                    upload_returned = True
                     message = format_upload(
                         result,
                         mode,
@@ -448,8 +452,14 @@ def _run_scale(
                     trace.note(message)
                     status = catalog_status(catalog)
         except (OSError, ValueError, ScaleError) as error:
+            if tracked and upload_returned:
+                # Ошибка оформления уже полученного ответа не является отказом весов.
+                raise
             status, message = OutcomeStatus.ERROR, describe_error(error)
         except Exception as error:
+            if tracked:
+                # Ошибка после начала обмена: сохранить маркер до ручной сверки.
+                raise
             status, message = OutcomeStatus.ERROR, unexpected_error(title, error, trace)
     if summary is not None:
         if notes := catalog_notes(summary, include_warnings=on_warning is None):

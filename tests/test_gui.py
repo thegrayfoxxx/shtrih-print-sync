@@ -3630,7 +3630,12 @@ def test_unexpected_background_errors_do_not_expose_payload(tmp_path, qt):
         window.discard_and_close()
 
 
-def test_exception_after_write_preserves_unknown_result(tmp_path, qt, monkeypatch):
+@pytest.mark.parametrize(
+    "stage", ["catalog_notes", "format_upload", "catalog_status", "inside_upload"]
+)
+def test_exception_after_write_preserves_unknown_result(
+    tmp_path, qt, monkeypatch, stage
+):
     from shtrih_print_sync.application.results import UploadResult
 
     storage = LocalSettings(tmp_path)
@@ -3641,16 +3646,21 @@ def test_exception_after_write_preserves_unknown_result(tmp_path, qt, monkeypatc
 
     def upload(scale, password, products, **kwargs):
         writes.extend(products)
+        if stage == "inside_upload":
+            raise RuntimeError("PRIVATE")
         return UploadResult(1, 1)
 
     def fail(*args, **kwargs):
+        if stage == "catalog_status":
+            raise ValueError("PRIVATE")
         raise RuntimeError("PRIVATE")
 
     monkeypatch.setattr(jobs, "operation_lock", lambda _: nullcontext())
     monkeypatch.setattr(storage, "get_secret", lambda _: "30")
     monkeypatch.setattr(jobs, "upload_scale", upload)
     monkeypatch.setattr(jobs, "upload_scale_batch", upload)
-    monkeypatch.setattr(jobs, "catalog_notes", fail)
+    if stage != "inside_upload":
+        monkeypatch.setattr(jobs, stage, fail)
     try:
         page.session.begin(["front"])
         item = Product(37, 1, "Сыр", 15000)
