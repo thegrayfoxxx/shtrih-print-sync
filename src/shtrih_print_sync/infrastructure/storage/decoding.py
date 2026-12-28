@@ -4,7 +4,6 @@ from collections.abc import Mapping
 from ipaddress import IPv4Address
 from uuid import UUID
 
-from ...catalog import bounded_integer
 from ...domain.settings import (
     DEFAULT_SOURCE_ID,
     DEFAULT_UDP_READ_RETRIES,
@@ -31,6 +30,7 @@ from ...domain.validation import (
     required,
     section,
 )
+from ...domain.values import bounded_integer
 
 
 def load_timezone(table: Mapping[str, object]) -> str | None:

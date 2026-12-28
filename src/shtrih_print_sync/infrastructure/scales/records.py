@@ -7,7 +7,8 @@ from shtrih_print_sdk import (
     MessageLine,
 )
 
-from ...catalog import Product, label_lines
+from ...domain.catalog import Product
+from ...domain.labels import label_lines
 
 
 @dataclass(frozen=True)

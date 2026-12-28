@@ -21,9 +21,9 @@ from shtrih_print_sdk import (
 )
 from shtrih_print_sdk import ScaleError as SDKError
 
-from ...catalog import bounded_integer
-from ...config import Scale, ScaleTransport
 from ...diagnostics import Trace, error_summary, step
+from ...domain.settings import Scale, ScaleTransport
+from ...domain.values import bounded_integer
 
 type OpenScale = Callable[[Scale, str], AbstractContextManager[ScaleClient]]
 

@@ -8,9 +8,10 @@ from shtrih_print_sdk import ScaleClient
 from shtrih_print_sdk import ScaleError as SDKError
 
 from ...application.results import WritePlanEntry
-from ...catalog import Product, bounded_integer, validate_catalog
-from ...config import Scale
 from ...diagnostics import Trace, step
+from ...domain.catalog import Product, validate_catalog
+from ...domain.settings import Scale
+from ...domain.values import bounded_integer
 from .client import (
     OpenScale,
     PluConflict,

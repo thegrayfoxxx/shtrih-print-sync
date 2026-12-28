@@ -12,9 +12,9 @@ from shtrih_print_sdk import (
 from shtrih_print_sdk import ScaleError as SDKError
 
 from ...application.results import UploadResult
-from ...catalog import Product, validate_catalog
-from ...config import Scale
 from ...diagnostics import Trace, error_summary, step
+from ...domain.catalog import Product, validate_catalog
+from ...domain.settings import Scale
 from ...presentation.formatting import upload_summary
 from .client import (
     OpenScale,
