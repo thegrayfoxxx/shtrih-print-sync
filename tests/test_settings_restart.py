@@ -9,8 +9,12 @@ from unittest.mock import patch
 
 import pytest
 
+from shtrih_print_sync.application.results import Outcome, OutcomeStatus
+from shtrih_print_sync.application.settings_service import SettingsService
+from shtrih_print_sync.application.transfer import ImportReview
 from shtrih_print_sync.config import parse_settings
-from shtrih_print_sync.local import LocalSettings, credential_refs
+from shtrih_print_sync.local import History, LocalSettings, credential_refs
+from shtrih_print_sync.settings_transfer import export_settings, read_versioned_export
 
 INTERRUPTED = 73
 
@@ -136,6 +140,99 @@ def test_restart_after_interrupted_rotation(tmp_path, stage, expected, unused):
     restarted = run("verify")
     assert restarted.returncode == 0, restarted.stderr
     assert b"SYNTHETIC_" not in restarted.stdout + restarted.stderr
+
+
+def _import_backup(store, path):
+    review = ImportReview.from_export(*read_versioned_export(path))
+    service = SettingsService(store)
+
+    def persist(**changes):
+        assert service.save(**changes) is None
+
+    review.apply(service, ["operator", "new-password", "1234"], persist)
+    settings = parse_settings(store.read())
+    source = settings.sources["default"]
+    assert store.get_secret(source.username_env) == "operator"
+    assert store.get_secret(source.password_env) == "new-password"
+    assert store.get_secret(settings.scales["front"].password_env) == "1234"
+    assert settings.scales["front"].profile == "retail"
+    assert settings.profiles["retail"].source_id == "default"
+    assert source.timezone == "Europe/Moscow"
+
+
+def test_restore_closed_files_and_transfer_without_sharing_credentials(
+    tmp_path, monkeypatch
+):
+    from unittest.mock import Mock
+
+    def vault():
+        values = {}
+        return Mock(
+            get_password=lambda key, _: values.get(key),
+            set_password=lambda key, _, value: values.update({key: value}),
+            delete_password=lambda key, _: values.pop(key, None),
+        )
+
+    original = vault()
+    monkeypatch.setattr("shtrih_print_sync.local.WinVaultKeyring", lambda: original)
+    root = tmp_path / "cashier"
+    store = LocalSettings(root)
+    data = _config("old")
+    data["profiles"]["retail"] = {
+        "entity": "Catalog_Goods",
+        "filter": "true",
+        "plu": "PLU",
+        "code": "Code",
+        "name": "Description",
+        "price": "Price",
+    }
+    data["scales"]["front"] = {
+        "name": "Весы",
+        "host": "127.0.0.1",
+        "port": 1111,
+        "local_port": 0,
+        "password_env": "scale",
+        "profile": "retail",
+    }
+    store.save(data, {**_values("old"), "scale": "30"})
+    store.set_admin_password("before-backup")
+    code = store.issue_admin_recovery_code("before-backup")
+    history = History(root / "history.sqlite3")
+    history.record(
+        "check", Outcome("front", "Весы", OutcomeStatus.SUCCESS, "До"), "front"
+    )
+    export = tmp_path / "export.json"
+    export_settings(store.read(), export)
+    assert "SYNTHETIC_" not in export.read_text(encoding="utf-8")
+    backup = {p.name: p.read_bytes() for p in root.iterdir() if p.suffix != ".lock"}
+
+    store.recover_admin_password(code, "after-backup")
+    store.save(_config("new"), _values("new"))
+    history.record(
+        "check", Outcome("front", "Весы", OutcomeStatus.SUCCESS, "После"), "front"
+    )
+    root.rename(tmp_path / "preserved")
+    root.mkdir()
+    for name, content in backup.items():
+        (root / name).write_bytes(content)
+    restored = LocalSettings(root)
+    assert restored.check_admin_password("before-backup")
+    assert not restored.check_admin_password("after-backup")
+    restored.recover_admin_password(code, "new-admin-password")
+    assert restored.check_admin_password("new-admin-password")
+    with pytest.raises(ValueError):
+        restored.get_secret("old_pass")
+    _import_backup(restored, export)
+    assert [row[-1] for row in History(root / "history.sqlite3").recent()] == ["До"]
+
+    other = vault()
+    monkeypatch.setattr("shtrih_print_sync.local.WinVaultKeyring", lambda: other)
+    target = LocalSettings(tmp_path / "other")
+    target.set_admin_password("different-admin")
+    _import_backup(target, export)
+    assert target.check_admin_password("different-admin")
+    assert not target.check_admin_password("before-backup")
+    assert not History(target.path.parent / "history.sqlite3").recent()
 
 
 if __name__ == "__main__":
