@@ -1,12 +1,10 @@
 """Настройки источника, профилей и весов внутри главного окна."""
 
 import asyncio
-import json
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from copy import deepcopy
 from datetime import datetime
-from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -15,7 +13,6 @@ from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
-    QFileDialog,
     QFrame,
     QHBoxLayout,
     QInputDialog,
@@ -34,15 +31,12 @@ from ... import admin
 from ...application.settings_service import SettingsService
 from ...catalog import CatalogResult
 from ...config import (
-    DEFAULT_SOURCE_ID,
     Profile,
     ScaleTransport,
     bind_profile,
     load_profile,
     load_scale,
     load_source,
-    normalize_mappings,
-    parse_settings,
     resolve_profile,
     section,
 )
@@ -71,13 +65,13 @@ from ...settings_map import (
     ScaleMapCheckStatus,
     ScaleMapChoice,
 )
-from ...settings_transfer import export_settings, read_settings_export
 from .auth import Access
 from .forms import FormTools
 from .maintenance import Maintenance
 from .scale_groups import ScaleGroups
 from .scales import Scales
 from .sources import Sources
+from .transfer import Transfer
 
 PROFILE_FIELDS = (
     ("filter", "Отбор товаров OData"),
@@ -203,6 +197,21 @@ class SettingsPage(QWidget, FormTools):
             scroll=lambda: self._scales_scroll,
             map_enabled=lambda: self._map_button.isEnabled(),
             route=self._route_map,
+        )
+        self.transfer = Transfer(
+            service=self.service,
+            persist=self._persist,
+            saved=self._saved,
+            set_error=self._set_error,
+            profile_title=self._profile_title,
+            reset_forms=self._reset_forms,
+            directory=storage.path.parent,
+            status=self._status,
+            operation_error=self._operation_error,
+            dialog_parent=self,
+            request_secrets=lambda *args: self._secret_dialog(*args),
+            open_section=self.open_section,
+            sources=self.sources,
         )
         self.scale_groups._build_scale_groups_dialog()
         self._build()
@@ -360,7 +369,7 @@ class SettingsPage(QWidget, FormTools):
                 "Обновления программы",
                 self.maintenance._build_updates_panel(),
             ),
-            ("Перенос", "Перенос настроек", self._build_transfer_panel()),
+            ("Перенос", "Перенос настроек", self.transfer._build_transfer_panel()),
         ):
             index = self._maintenance_tabs.addTab(self._scrollable_tab(panel), caption)
             self._maintenance_tabs.setTabToolTip(index, tooltip)
@@ -540,23 +549,6 @@ class SettingsPage(QWidget, FormTools):
         self._preview_box.hide()
         layout.addWidget(self._preview_box)
         self._profile_list.itemSelectionChanged.connect(self._preview_box.hide)
-        return panel
-
-    def _build_transfer_panel(self) -> QFrame:
-        panel, layout = self._panel("Перенос настроек")
-        hint = QLabel(
-            "Файл содержит настройки 1С, ассортименты, весы и группы. "
-            "При импорте проверьте адреса и заново введите учётные данные. "
-            "Применение файла заменяет настройки выгрузки на этой кассе."
-        )
-        hint.setWordWrap(True)
-        layout.addWidget(hint)
-        self._export_button = icon_button("Экспорт без паролей…", "export")
-        self._import_button = icon_button("Проверить и импортировать…", "view")
-        self._export_button.clicked.connect(self._export_configuration)
-        self._import_button.clicked.connect(self._import_configuration)
-        layout.addWidget(self._export_button)
-        layout.addWidget(self._import_button)
         return panel
 
     def _ensure_loaded(self) -> str | None:
@@ -1081,8 +1073,8 @@ class SettingsPage(QWidget, FormTools):
         )
         self._profile_copy.setEnabled(enabled and has_profile)
         self.auth._issue_recovery.setEnabled(enabled)
-        self._export_button.setEnabled(enabled and has_source)
-        self._import_button.setEnabled(enabled and not self.dirty)
+        self.transfer._export_button.setEnabled(enabled and has_source)
+        self.transfer._import_button.setEnabled(enabled and not self.dirty)
         self._map_button.setEnabled(enabled and not self.dirty)
         self.sources._source_button.setVisible(self.sources._source_form.isHidden())
         self.sources._source_button.setEnabled(
@@ -2060,243 +2052,6 @@ class SettingsPage(QWidget, FormTools):
         self._status.setText(message)
         self.saved.emit()
 
-    def _export_configuration(self) -> None:
-        if not self._export_button.isEnabled():
-            return
-        filename, _ = QFileDialog.getSaveFileName(
-            self, "Экспорт настроек", "shtrih-settings.json", "Настройки (*.json)"
-        )
-        if not filename:
-            return
-        self._set_error(self._operation_error, "")
-        try:
-            path = Path(filename).resolve()
-            if path.parent == self.storage.path.parent.resolve():
-                raise ValueError("Выберите папку вне рабочих файлов программы.")
-            export_settings(self.storage.read(), path)
-        except (OSError, ValueError) as error:
-            self._set_error(self._operation_error, describe_error(error))
-            return
-        self._status.setText("Настройки выгрузки экспортированы без учётных данных.")
-
-    def _import_configuration(self) -> None:
-        if not self._import_button.isEnabled():
-            return
-        filename, _ = QFileDialog.getOpenFileName(
-            self, "Импорт настроек", "", "Настройки (*.json)"
-        )
-        if not filename:
-            return
-        self._set_error(self._operation_error, "")
-        path = Path(filename)
-        try:
-            data = read_settings_export(path)
-            disabled_errors = parse_settings(data).disabled_scale_errors
-            canonical = normalize_mappings(data)
-            sources = {
-                key: dict(section(value, f"sources.{key}"))
-                for key, value in section(
-                    canonical.get("sources", {}), "sources"
-                ).items()
-            }
-            mappings = {
-                key: dict(section(value, f"mappings.{key}"))
-                for key, value in section(
-                    canonical.get("mappings", {}), "mappings"
-                ).items()
-            }
-            profiles = {
-                key: dict(section(value, key))
-                for key, value in section(
-                    canonical.get("profiles", {}), "profiles"
-                ).items()
-            }
-            scales = {
-                key: dict(section(value, key))
-                for key, value in section(canonical.get("scales", {}), "scales").items()
-            }
-            groups = {
-                key: dict(section(value, key))
-                for key, value in section(
-                    canonical.get("scale_groups", {}), "scale_groups"
-                ).items()
-            }
-        except (OSError, ValueError) as error:
-            self._set_error(self._operation_error, describe_error(error))
-            return
-        try:
-            raw_export = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, ValueError):
-            raw_export = None
-        legacy_import = isinstance(raw_export, dict) and raw_export.get("version") == 1
-
-        def source_title(key: str, entry: Mapping[str, object]) -> str:
-            return self.sources._source_entry_title(key, entry)
-
-        def profile_title(key: str, entry: Mapping[str, object]) -> str:
-            title = entry.get("title")
-            return title.strip() if isinstance(title, str) and title.strip() else key
-
-        def scale_title(key: str, entry: Mapping[str, object]) -> str:
-            name = entry.get("name")
-            return name.strip() if isinstance(name, str) and name.strip() else key
-
-        def scale_address(entry: Mapping[str, object]) -> str:
-            return f"{entry.get('host', '—')}:{entry.get('port', 1111)}"
-
-        def review_message() -> str:
-            lines: list[str] = []
-            if legacy_import:
-                lines.append(
-                    "Файл старого формата (версия 1): его единственный источник "
-                    f"будет сохранён как «{DEFAULT_SOURCE_ID}»."
-                )
-            lines.append("Источники 1С:")
-            for key, entry in sources.items():
-                title = source_title(key, entry)
-                address = str(entry.get("url", "")).strip() or "адрес не указан"
-                old = self.service.sources.get(key)
-                if not isinstance(old, dict):
-                    lines.append(f"  + новый «{title}» ({key}): {address}")
-                else:
-                    old_address = str(old.get("url", "")).strip() or "адрес не указан"
-                    if old_address != address:
-                        lines.append(
-                            f"  ~ замена «{title}» ({key}): {old_address} → {address}"
-                        )
-                    else:
-                        lines.append(
-                            f"  ~ замена «{title}» ({key}): "
-                            f"{address} (адрес без изменений)"
-                        )
-            for key in self.service.sources:
-                if key not in sources:
-                    lines.append(
-                        f"  - удаляется источник «{self.sources._source_title(key)}» ({key})"
-                    )
-            lines.append("Ассортимент:")
-            for key, entry in profiles.items():
-                title = profile_title(key, entry)
-                source_id = str(entry.get("source", "")).strip() or DEFAULT_SOURCE_ID
-                old = self.service.profiles.get(key)
-                if not isinstance(old, dict):
-                    lines.append(f"  + новый «{title}» ({key}) · источник {source_id}")
-                else:
-                    old_source = self.sources._profile_source_key(key)
-                    note = f" · источник {source_id}"
-                    if old_source != source_id:
-                        note += f" (был {old_source})"
-                    lines.append(f"  ~ замена «{title}» ({key}){note}")
-            for key in self.service.profiles:
-                if key not in profiles:
-                    lines.append(
-                        f"  - удаляется ассортимент "
-                        f"«{self._profile_title(key)}» ({key})"
-                    )
-            lines.append("Весы:")
-            for key, entry in scales.items():
-                if key in disabled_errors:
-                    lines.append(
-                        f"  Внимание: весы «{key}» отключены. Исправьте перед включением: {disabled_errors[key]}"
-                    )
-                title = scale_title(key, entry)
-                address = scale_address(entry)
-                old = self.service.scales.get(key)
-                if not isinstance(old, dict):
-                    lines.append(f"  + новые «{title}» ({key}): {address}")
-                else:
-                    old_address = scale_address(old)
-                    if old_address != address:
-                        lines.append(
-                            f"  ~ замена «{title}» ({key}): {old_address} → {address}"
-                        )
-                    else:
-                        lines.append(
-                            f"  ~ замена «{title}» ({key}): "
-                            f"{address} (адрес без изменений)"
-                        )
-            if not scales:
-                lines.append("  (нет весов)")
-            for key, entry in self.service.scales.items():
-                if key not in scales:
-                    name = (
-                        str(entry.get("name", key)).strip() or key
-                        if isinstance(entry, dict)
-                        else key
-                    )
-                    lines.append(f"  - удаляются «{name}» ({key})")
-            if groups:
-                lines.append(
-                    "Группы весов: "
-                    + ", ".join(
-                        f"{group.get('name', key)} ({key})"
-                        for key, group in groups.items()
-                    )
-                    + "."
-                )
-            lines.append(
-                "После подтверждения файл полностью заменит настройки выгрузки. "
-                "Введите учётные данные для этой кассы."
-            )
-            return "\n".join(lines)
-
-        fields: list[tuple[str, bool]] = []
-        for key, entry in sources.items():
-            title = source_title(key, entry)
-            address = str(entry.get("url", "")).strip() or "адрес не указан"
-            fields.append((f"Логин 1С «{title}» ({address})", False))
-            fields.append((f"Пароль 1С «{title}» ({address})", True))
-        for key, entry in scales.items():
-            title = scale_title(key, entry)
-            fields.append((f"Пароль весов «{title}» ({scale_address(entry)})", True))
-
-        def apply(values: list[str]) -> None:
-            before = self.service.pending.copy()
-            try:
-                expected = 2 * len(sources) + len(scales)
-                if len(values) != expected:
-                    raise ValueError("Недостаточно учётных данных для импорта.")
-                index = 0
-                for entry in sources.values():
-                    username = values[index].strip()
-                    password = values[index + 1]
-                    index += 2
-                    entry["username_env"] = self.service.secret_ref(username, None)
-                    entry["password_env"] = self.service.secret_ref(password, None)
-                for key, scale in scales.items():
-                    value = values[index]
-                    index += 1
-                    if not (
-                        1 <= len(value) <= 4 and value.isascii() and value.isdecimal()
-                    ):
-                        raise ValueError(
-                            f"Пароль весов «{scale.get('name', key)}» должен "
-                            "содержать от одной до четырёх цифр."
-                        )
-                    scale["password_env"] = self.service.secret_ref(value, None)
-                self._persist(
-                    reviewed_disabled=frozenset(disabled_errors),
-                    sources=sources,
-                    mappings=mappings,
-                    profiles=profiles,
-                    scales=scales,
-                    scale_groups=groups,
-                )
-            except (OSError, ValueError, Timeout):
-                self.service.pending = before
-                raise
-
-        if self._secret_dialog(
-            "Проверка импорта",
-            review_message(),
-            fields,
-            "Заменить настройки",
-            apply,
-        ):
-            self._reset_forms()
-            self._saved("Настройки импортированы. Начните с проверки подключения к 1С.")
-            self.open_section("source")
-
     def _set_error(self, label: QLabel, text: str) -> None:
         label.setText(text)
         label.setVisible(bool(text))
@@ -2464,6 +2219,7 @@ class SettingsPage(QWidget, FormTools):
                 self.__dict__.get("auth"),
                 self.__dict__.get("sources"),
                 self.__dict__.get("scales"),
+                self.__dict__.get("transfer"),
             ):
                 if panel is not None and hasattr(panel, name):
                     return getattr(panel, name)

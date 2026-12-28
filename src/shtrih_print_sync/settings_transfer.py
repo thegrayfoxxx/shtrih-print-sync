@@ -570,6 +570,13 @@ def read_settings_export(path: Path) -> dict[str, object]:
     запросите соответствующие секреты. Файлы версий 1–6 поддерживаются.
     Локальные настройки функция не изменяет.
     """
+    return read_versioned_export(path)[1]
+
+
+def read_versioned_export(
+    path: Path,
+) -> tuple[int, dict[str, object], Mapping[str, str]]:
+    """Версия, параметры и предупреждения относятся к одному чтению файла."""
     try:
         text = path.read_text(encoding="utf-8")
     except UnicodeError as error:
@@ -593,5 +600,5 @@ def read_settings_export(path: Path) -> dict[str, object]:
     }:
         raise ValueError("Файл настроек: неподдерживаемая версия экспорта.")
     settings = _with_placeholder_refs(_sanitized_settings(raw, version))
-    parse_settings(settings)
-    return settings
+    parsed = parse_settings(settings)
+    return version, settings, parsed.disabled_scale_errors
