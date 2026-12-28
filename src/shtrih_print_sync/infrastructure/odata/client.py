@@ -1,6 +1,7 @@
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from itertools import batched
+from ssl import SSLCertVerificationError
 from typing import Protocol
 
 from python_1c_odata import Infobase
@@ -26,6 +27,9 @@ async def _odata_response[T](request: Awaitable[T]) -> T:
     """Не передавать в интерфейс фрагменты ответа из ошибок разбора."""
     try:
         return await request
+    except SSLCertVerificationError:
+        # Ошибка проверки сертификата также наследует ValueError.
+        raise
     except ValueError:
         raise ValueError(
             "Не удалось разобрать ответ 1С. Проверьте публикацию OData."

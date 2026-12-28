@@ -2939,6 +2939,8 @@ def test_journal_keeps_legacy_plain_report(tmp_path: Path, qt: QApplication) -> 
 
     assert "Итог" in journal.details.toPlainText()
     assert journal.copy_report.isEnabled()
+    assert "Перед отправкой" in journal.report_hint.text()
+    assert "адреса" in journal.report_hint.text()
     journal.copy_report.click()
     wait_for(journal.copy_report.isEnabled)
     copied = qt.clipboard().text()

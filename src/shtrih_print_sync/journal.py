@@ -350,6 +350,12 @@ class JournalPage(QWidget):
         )
         self.copy_report.setEnabled(False)
         self.copy_report.clicked.connect(self.copy_diagnostics)
+        self.report_hint = label(
+            "Отчёт включает сводку и диагностику всех попыток. "
+            "Перед отправкой удалите из копии адреса, названия товаров и цены."
+        )
+        self.report_hint.setWordWrap(True)
+        side_layout.addWidget(self.report_hint)
         self.report_status = label("")
         self.report_status.setWordWrap(True)
         side_layout.addWidget(self.report_status)

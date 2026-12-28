@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from pathlib import Path
+from ssl import SSLCertVerificationError
 from uuid import UUID
 
 from aiohttp import ClientError
@@ -90,6 +91,11 @@ def describe_error(error: Exception) -> str:
         return f"1С вернула HTTP {error.status}. Проверьте доступ и настройки OData."
     if isinstance(error, TimeoutError):
         return "Истекло время ожидания ответа."
+    if isinstance(error, SSLCertVerificationError):
+        return (
+            "Не удалось проверить сертификат 1С. Проверьте адрес публикации, "
+            "срок действия сертификата и доверие к его издателю."
+        )
     if isinstance(error, ClientError):
         return "Не удалось получить ответ от 1С."
     if isinstance(error, OSError):
