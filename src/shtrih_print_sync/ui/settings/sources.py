@@ -829,12 +829,15 @@ class Sources(FormTools):
         if not isinstance(values, dict):
             self.set_error(self._source_error, "Источник 1С повреждён.")
             return
+        timezone = values.get("timezone")
+        if timezone is not None and not isinstance(timezone, str):
+            timezone = "Укажите часовой пояс 1С"
         self._editing_source = target
         self._source_form_pending = self.service.pending.copy()
         for field, value in (
             (self._source_title_edit, str(values.get("title", ""))),
             (self._source_url, str(values.get("url", ""))),
-            (self._source_timezone, source_timezone(values.get("timezone"))),
+            (self._source_timezone, source_timezone(timezone)),
             (self._source_user, ""),
             (self._source_password, ""),
         ):

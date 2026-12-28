@@ -1540,6 +1540,51 @@ def test_admin_multiple_sku_defaults_save_and_invalidate_check(
         window.deleteLater()
 
 
+def test_admin_can_repair_invalid_timezone_type(tmp_path, monkeypatch, qt):
+    secrets = {
+        f"shtrih-print-sync:{key}": "1234"
+        for key in (
+            "shop_user",
+            "shop_password",
+            "warehouse_user",
+            "warehouse_password",
+            "front",
+        )
+    }
+    monkeypatch.setattr(
+        "shtrih_print_sync.local.WinVaultKeyring", lambda: _vault(secrets)
+    )
+    storage = LocalSettings(tmp_path)
+    storage.set_admin_password("test-password")
+    config = _canonical_two_source_config()
+    sources = config["sources"]
+    assert isinstance(sources, dict)
+    sources["warehouse"]["timezone"] = 42
+    write_json(storage.path, config)
+    window = OperatorWindow(storage, None)
+    window.show()
+    try:
+        window.nav_buttons[2].click()
+        page = window.settings
+        page._auth_password.setText("test-password")
+        page._auth_button.click()
+        page.open_section("source")
+        page._select_key(page._source_list, "warehouse")
+        page._source_button.click()
+        assert page._source_timezone.isVisible()
+        assert page._source_timezone.text() != "Europe/Moscow"
+        page._save_source()
+        assert storage.read() == config
+        page._source_timezone.setText("Asia/Omsk")
+        page._save_source()
+        assert (
+            parse_settings(storage.read()).sources["warehouse"].timezone == "Asia/Omsk"
+        )
+    finally:
+        window.discard_and_close()
+        window.deleteLater()
+
+
 def test_admin_two_sources_show_labels_and_preview_uses_profile_source(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qt: QApplication
 ) -> None:
