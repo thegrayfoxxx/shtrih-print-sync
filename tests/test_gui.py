@@ -479,7 +479,7 @@ def test_write_summary_separates_assortments_and_excludes_failed_scales(
     )
     page = ExchangePage(storage, History(tmp_path / "test.sqlite3"))
     page.select_all()
-    page.session.active_keys = page.selected_keys()
+    page.session.begin(page.selected_keys())
     apples = Product(4, 1234, "Яблоки", 12990)
     bread = Product(5, 1235, "Хлеб", 15990)
     assert not page.finish_prepare(
@@ -3160,7 +3160,7 @@ def test_same_catalog_notices_in_preview_plan_exchange_and_journal(
             )
         )
         assert preview.skipped.count() == 4
-        page.session.active_keys = ["front"]
+        page.session.begin(["front"])
         assert not page.finish_prepare(prepared, "")
         page.update_buttons()
         check(page.write_summary)
@@ -3204,7 +3204,7 @@ def test_warnings_do_not_require_confirmation(tmp_path, qt, mixed_catalog):
     write_json(storage.path, _diagnostics_settings_data())
     page = ExchangePage(storage, None)
     try:
-        page.session.active_keys = ["front"]
+        page.session.begin(["front"])
         catalog = replace(
             mixed_catalog,
             skipped=[],
@@ -3257,7 +3257,7 @@ def test_prepare_records_trace_reference_not_report(
         assert "Подготовка проверена" in resolve_report(storage.path.parent, reference)
 
         page.settings = settings
-        page.session.active_keys = ["front"]
+        page.session.begin(["front"])
         assert page.finish_prepare(result, reference)
 
         row = history.recent_detailed()[0]
@@ -3407,7 +3407,7 @@ def test_unexpected_background_errors_do_not_expose_payload(tmp_path, qt):
             + page._update_status.text()
         )
         exchange = window.exchange
-        exchange.session.active_keys = ["front"]
+        exchange.session.begin(["front"])
         exchange.job_action = "prepare"
         exchange.job = failed_job(RuntimeError("PRIVATE"))
         exchange.collect_results()
@@ -3438,7 +3438,7 @@ def test_partial_history_failure_does_not_repeat_upload(tmp_path, qt, monkeypatc
 
     monkeypatch.setattr(history, "record", intermittent)
     try:
-        page.session.active_keys = ["front"]
+        page.session.begin(["front"])
         page.action = "sync"
         page.finish_prepare(
             {"retail": CatalogResult([Product(1, 1, "Сыр", 1200)], [])}, ""

@@ -3,6 +3,7 @@
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from time import monotonic
+from typing import Literal
 from uuid import uuid4
 
 from ..domain.catalog import CatalogResult
@@ -30,12 +31,13 @@ class ExchangeSession:
         self.check_run_id: str | None = None
         self.upload_attempt = 0
         self._profiles: dict[str, str] = {}
-        self._writing = False
+        self._active: Literal["prepare", "upload", "check"] | None = None
 
     def begin(self, keys: list[str]) -> None:
-        if self._writing or not keys or len(set(keys)) != len(keys):
+        if self._active or not keys or len(set(keys)) != len(keys):
             raise ValueError("Невозможно начать подготовку.")
         self.reset()
+        self._active = "prepare"
         self.snapshot_keys = keys.copy()
         self.active_keys = keys.copy()
         self.upload_run_id = uuid4().hex
@@ -49,9 +51,10 @@ class ExchangeSession:
         sources: Mapping[str, str],
     ) -> bool:
         """True — можно продолжить без подтверждения, если срок ещё не истёк."""
-        if not self.active_keys or self.prepared is not None or self._writing:
+        if self._active != "prepare":
             raise ValueError("Нет ожидающей подготовки.")
         self._profiles = {key: profiles[key] for key in self.active_keys}
+        self._active = None
         self.prepared = dict(prepared)
         for profile in self._profiles.values():
             if profile not in self.prepared:
@@ -80,10 +83,11 @@ class ExchangeSession:
 
     def eligible(self, selected: list[str], *, retry: bool = False) -> list[str]:
         candidates = self.retry_keys if retry else self.prepared_keys
+        selected_set = set(selected)
         return [
             key
             for key in candidates
-            if key in selected and isinstance(self.catalog(key), CatalogResult)
+            if key in selected_set and isinstance(self.catalog(key), CatalogResult)
         ]
 
     def expired(self) -> bool:
@@ -102,13 +106,13 @@ class ExchangeSession:
 
     def start_upload(self, keys: list[str], *, retry: bool = False) -> bool:
         if (
-            self._writing
+            self._active
             or self.expired()
             or not keys
             or self.eligible(keys, retry=retry) != keys
         ):
             return False
-        self._writing = True
+        self._active = "upload"
         if retry:
             self.upload_attempt += 1
         self.active_keys = keys.copy()
@@ -118,8 +122,9 @@ class ExchangeSession:
         return True
 
     def begin_check(self, keys: list[str]) -> None:
-        if self._writing or not keys:
+        if self._active or not keys or len(set(keys)) != len(keys):
             raise ValueError("Проверка сейчас недоступна.")
+        self._active = "check"
         self.check_run_id = uuid4().hex
         self.active_keys = keys.copy()
         self.checks.clear()
@@ -128,19 +133,20 @@ class ExchangeSession:
         results = self.checks if check else self.outcomes
         if outcome.key not in self.active_keys or outcome.key in results:
             return False
-        if check and (self.check_run_id is None or self._writing):
-            return False
-        if not check and not self._writing:
+        if self._active != ("check" if check else "upload"):
             return False
         results[outcome.key] = outcome
         if not check and outcome.status is OutcomeStatus.ERROR:
-            self.add_retry(outcome.key)
+            self.retry_keys.append(outcome.key)
         return True
 
-    def add_retry(self, key: str) -> None:
-        if key not in self.retry_keys:
-            self.retry_keys.append(key)
+    def finish_check(self) -> None:
+        if self._active != "check":
+            raise ValueError("Нет активной проверки.")
+        self._active = None
 
     def finish_upload(self) -> None:
-        self._writing = False
+        if self._active != "upload":
+            raise ValueError("Нет активной выгрузки.")
+        self._active = None
         self.prepared_keys.clear()

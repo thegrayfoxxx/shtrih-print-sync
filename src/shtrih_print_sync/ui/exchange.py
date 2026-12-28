@@ -881,7 +881,8 @@ class ExchangePage(QWidget):
                         )
                     else:
                         self._start_upload(self.upload_keys(), continuing=True)
-                        return
+                        if self.job is not None:
+                            return
             elif action == "upload":
                 self.finish_upload()
             else:
@@ -891,10 +892,10 @@ class ExchangePage(QWidget):
 
     def fail_job(self, message: str) -> None:
         if self.job_action == "prepare":
-            self.session.prepared_keys.clear()
             for key in self.session.active_keys:
                 self.set_result(key, f"Ошибка подготовки · {message}", ERROR_COLOR)
                 self._record_failure("prepare", key, message)
+            self.session.reset()
             self.status.setText(f"Подготовка не выполнена. {message}")
             announce(self.status, self.status.text())
             return
@@ -906,6 +907,7 @@ class ExchangePage(QWidget):
                 "Повторите на весах с ошибками или запустите новую выгрузку."
             )
         else:
+            self.session.finish_check()
             self.status.setText(f"Проверка прервана. {message}")
         announce(self.status, self.status.text())
 
@@ -916,17 +918,14 @@ class ExchangePage(QWidget):
             ):
                 self.set_result(key, "Не выполнено", ERROR_COLOR, detail=message)
                 self._record_failure(self.action, key, message)
-                if self.action == "sync":
-                    self.session.add_retry(key)
 
     def _record_failure(self, action: HistoryAction, key: str, message: str) -> None:
         assert self.settings is not None
         scale = self.settings.scales[key]
-        self.record_outcome(
-            action,
-            Outcome(key, scale.name, OutcomeStatus.ERROR, message),
-            journal_target(key, scale),
-        )
+        failure = Outcome(key, scale.name, OutcomeStatus.ERROR, message)
+        if action != "prepare":
+            self.session.record(failure, check=action == "check")
+        self.record_outcome(action, failure, journal_target(key, scale))
 
     def finish_prepare(
         self, prepared: dict[str, PreparationResult], reference: str
@@ -1056,6 +1055,7 @@ class ExchangePage(QWidget):
 
     def finish_check(self) -> None:
         self.mark_unfinished()
+        self.session.finish_check()
         ok = sum(
             1
             for key in self.session.active_keys

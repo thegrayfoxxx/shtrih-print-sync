@@ -1,12 +1,12 @@
 """Сборка каталога из карточек, назначений УНФ и цен на заданную дату."""
 
 from collections.abc import Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
 from typing import Protocol
 
-from ..diagnostics import Trace, step
 from ..domain.catalog import CatalogIssue, CatalogResult
 from ..domain.groups import catalog_entries, check_selected_products
 from ..domain.pricing import price_period, select_prices
@@ -15,6 +15,11 @@ from ..domain.settings import MultipleSku, Prices, Profile
 from ..domain.timezones import iana_timezone
 from ..domain.unf import assigned_codes, index_skus, sku_codes, wrong_price_units
 from ..domain.values import Row
+
+
+class CatalogTrace(Protocol):
+    def note(self, label: str, *, level: str = "INFO") -> None: ...
+    def step(self, label: str) -> AbstractContextManager[None]: ...
 
 
 class CatalogSource(Protocol):
@@ -103,12 +108,16 @@ async def read_catalog(
     db: CatalogSource,
     profile: Profile,
     *,
-    trace: Trace | None = None,
+    trace: CatalogTrace | None = None,
     timezone: str | None = None,
     cutoff: datetime | None = None,
 ) -> CatalogResult:
     issues: list[CatalogIssue] = []
-    with step(trace, "Чтение номенклатуры"):
+
+    def step(label: str) -> AbstractContextManager[None]:
+        return trace.step(label) if trace is not None else nullcontext()
+
+    with step("Чтение номенклатуры"):
         rows = await read_catalog_products(db, profile, issues)
 
     unf_price = profile.prices is not None and db.is_unf(profile.prices.entity)
@@ -119,14 +128,14 @@ async def read_catalog(
     issues.extend(key_issues)
     codes: dict[str, tuple[int, int]] = {}
     if profile.sku_as_plu and entries:
-        with step(trace, "Чтение SKU"):
+        with step("Чтение SKU"):
             names = {key: str(row.get(profile.name) or "") for key, row in entries}
             codes, sku_issues = sku_codes(
                 await db.skus(list(names)), names, profile.missing_sku
             )
             issues.extend(sku_issues)
     elif profile.exchange_rule and entries:
-        with step(trace, "Чтение ПЛУ по правилу обмена"):
+        with step("Чтение ПЛУ по правилу обмена"):
             codes, exchange_issues = await read_unf_codes(
                 db,
                 {key: str(row.get(profile.name) or "") for key, row in entries},
@@ -145,7 +154,7 @@ async def read_catalog(
         if not (profile.sku_as_plu or profile.exchange_rule) or key in codes
     }
     if profile.prices and price_names:
-        with step(trace, "Чтение и сопоставление цен"):
+        with step("Чтение и сопоставление цен"):
             prices, wrong_units = await read_prices(
                 db,
                 profile.prices,
@@ -157,7 +166,7 @@ async def read_catalog(
                 effective_periods=effective_periods,
             )
 
-    with step(trace, "Проверка ассортимента"):
+    with step("Проверка ассортимента"):
         result = validate_products(
             profile,
             entries,

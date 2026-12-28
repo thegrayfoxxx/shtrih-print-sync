@@ -37,6 +37,8 @@ def test_retry_retains_snapshot_and_other_failures_across_checks():
     session.finish_upload()
     session.begin_check(["two"])
     session.record(Outcome("two", "two", OutcomeStatus.SUCCESS, ""), check=True)
+    assert not session.start_upload(["two"], retry=True)
+    session.finish_check()
     assert not session.outcomes["two"].ok
     assert session.eligible(keys, retry=True) == ["two", "three"]
     assert session.eligible([], retry=True) == []
@@ -87,3 +89,19 @@ def test_deadline_includes_preparation():
     now = 600
     session.complete({"x": CatalogResult([], [])}, {"a": "x"}, {})
     assert session.expired() and not session.start_upload(["a"])
+
+
+def test_out_of_order_events_do_not_replace_the_active_operation():
+    session = ExchangeSession()
+    session.begin(["a"])
+    with pytest.raises(ValueError):
+        session.begin_check(["a"])
+    with pytest.raises(ValueError):
+        session.finish_upload()
+    session.reset()
+    session.begin_check(["a"])
+    with pytest.raises(ValueError):
+        session.complete({}, {"a": "x"}, {})
+    session.finish_check()
+    assert not session.record(Outcome("a", "a", OutcomeStatus.SUCCESS, ""), check=True)
+    assert not session.checks
