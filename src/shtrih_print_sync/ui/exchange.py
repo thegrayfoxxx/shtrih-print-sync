@@ -91,6 +91,7 @@ class ExchangePage(QWidget):
         self.events: SimpleQueue[str | ScaleProgress | Outcome] = SimpleQueue()
         self.job: Future[Any] | None = None
         self.upload_stop: Event | None = None
+        self._started_devices: set[str] = set()
         self.job_action = ""
         self.action: Action = "sync"
         self.history_failed = False
@@ -217,12 +218,9 @@ class ExchangePage(QWidget):
         self.pending_warning = QPushButton("Нет итога выгрузки. Требуется сверка…")
         self.pending_warning.clicked.connect(self._show_pending)
         layout.addWidget(self.pending_warning)
-        try:
-            self.pending = history.pending_syncs() if history is not None else []
-        except sqlite3.Error:
-            self.pending = []
+        self.pending: list[tuple[int, str, str, str, str]] = []
+        if not self._refresh_pending():
             layout.addWidget(label("Не удалось проверить незавершённые выгрузки."))
-        self.pending_warning.setVisible(bool(self.pending))
         self.status = label("", "status")
         self.scales.setAccessibleName("Весы для выгрузки")
         self.scales.setAccessibleDescription(
@@ -240,9 +238,20 @@ class ExchangePage(QWidget):
         self.timer.timeout.connect(self.collect_results)
         self.reload_settings()
 
+    def _refresh_pending(self) -> bool:
+        try:
+            if self.history is not None:
+                self.pending = self.history.pending_syncs()
+        except sqlite3.Error:
+            self.pending_warning.setVisible(bool(self.pending))
+            return False
+        self.pending_warning.setVisible(bool(self.pending))
+        return True
+
     def _show_pending(self) -> None:
         if not self.pending or self.history is None:
             return
+        shown = self.pending.copy()
         dialog = QMessageBox(self)
         dialog.setWindowTitle("Неизвестен результат выгрузки")
         dialog.setTextFormat(Qt.TextFormat.PlainText)
@@ -254,7 +263,7 @@ class ExchangePage(QWidget):
         dialog.setDetailedText(
             "\n".join(
                 f"{local_time(date)} · {name} · {target}"
-                for _, _, date, name, target in self.pending
+                for _, _, date, name, target in shown
             )
         )
         yes, no = QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No
@@ -264,14 +273,11 @@ class ExchangePage(QWidget):
         dialog.deleteLater()
         if answer == yes:
             try:
-                self.history.acknowledge_syncs(
-                    [(row[0], row[1]) for row in self.pending]
-                )
+                self.history.acknowledge_syncs([(row[0], row[1]) for row in shown])
             except sqlite3.Error:
                 self.status.setText("Не удалось сохранить отметку в журнале.")
                 return
-            self.pending.clear()
-            self.pending_warning.hide()
+            self._refresh_pending()
 
     def reload_settings(self) -> None:
         self.loading = True
@@ -427,6 +433,7 @@ class ExchangePage(QWidget):
 
     def update_buttons(self) -> None:
         busy = self.job is not None
+        self.pending_warning.setEnabled(not busy)
         selected = self.selected_keys()
         ready_keys = self.upload_keys()
         retry_keys = self._retry_ready()
@@ -812,9 +819,13 @@ class ExchangePage(QWidget):
         history = self.history
         run_id = self.session.upload_run_id
         attempt = self.session.upload_attempt
+        # Only the worker writes this set; the UI reads it after the job ends.
+        started: set[str] = set()
+        self._started_devices = started
 
         def mark_started(key: str) -> None:
             if history is None:
+                started.add(key)
                 return
             assert run_id is not None
             scale = settings.scales[key]
@@ -826,6 +837,7 @@ class ExchangePage(QWidget):
                 raise ValueError(
                     "Не удалось записать начало выгрузки в журнал. Данные не отправлены."
                 ) from None
+            started.add(key)
 
         self.job = self.executor.submit(
             run_scales,
@@ -965,25 +977,42 @@ class ExchangePage(QWidget):
             self.status.setText(f"Подготовка не выполнена. {message}")
             announce(self.status, self.status.text())
             return
-        self.mark_unfinished(message)
+        unknown = self.mark_unfinished(message)
         if self.job_action == "upload":
             self.session.finish_upload()
-            self.status.setText(
-                f"Выгрузка прервана. {message} "
-                "Повторите на весах с ошибками или запустите новую выгрузку."
+            remedy = (
+                "Итог неизвестен. Перед повтором сверьте план и ПЛУ на весах."
+                if unknown
+                else "Повторите на весах с ошибками или запустите новую выгрузку."
             )
+            self.status.setText(f"Выгрузка прервана. {message} {remedy}")
         else:
             self.session.finish_check()
             self.status.setText(f"Проверка прервана. {message}")
         announce(self.status, self.status.text())
 
-    def mark_unfinished(self, message: str = "Операция не вернула результат.") -> None:
+    def mark_unfinished(self, message: str = "Операция не вернула результат.") -> bool:
+        unknown = False
         for key in self.session.active_keys:
             if key not in (
                 self.session.checks if self.action == "check" else self.session.outcomes
             ):
+                if self.action == "sync" and key in self._started_devices:
+                    assert self.settings is not None
+                    unknown = True
+                    detail = f"Итог неизвестен. Требуется сверка. {message}"
+                    self.set_result(key, "Требуется сверка", ERROR_COLOR, detail=detail)
+                    name = self.settings.scales[key].name
+                    self.session.record(
+                        Outcome(key, name, OutcomeStatus.ERROR, detail), retryable=False
+                    )
+                    # A synthetic failure must not replace the durable start marker.
+                    continue
                 self.set_result(key, "Не выполнено", ERROR_COLOR, detail=message)
                 self._record_failure(self.action, key, message)
+        if unknown or self.history_failed:
+            self._refresh_pending()
+        return unknown
 
     def _record_failure(self, action: HistoryAction, key: str, message: str) -> None:
         assert self.settings is not None
@@ -1080,7 +1109,7 @@ class ExchangePage(QWidget):
         return None
 
     def finish_upload(self) -> None:
-        self.mark_unfinished()
+        unknown = self.mark_unfinished()
         delivered = [
             outcome
             for key in self.session.active_keys
@@ -1103,7 +1132,11 @@ class ExchangePage(QWidget):
             summary += f" Не подготовлено: {excluded}."
         if unprocessed:
             summary += f" Выгрузка остановлена. Не обработано: {unprocessed}."
-        if self.session.retry_keys:
+        if unknown:
+            self.status.setText(
+                f"{summary} Есть неизвестные итоги. Требуется сверка.{journal}"
+            )
+        elif self.session.retry_keys:
             self.status.setText(
                 f"{summary} Повторите на отмеченных весах с ошибками "
                 f"или запустите новую выгрузку.{journal}"

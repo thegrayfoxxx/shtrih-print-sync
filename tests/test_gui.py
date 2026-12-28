@@ -3630,6 +3630,42 @@ def test_unexpected_background_errors_do_not_expose_payload(tmp_path, qt):
         window.discard_and_close()
 
 
+def test_exception_after_write_preserves_unknown_result(tmp_path, qt, monkeypatch):
+    from shtrih_print_sync.application.results import UploadResult
+
+    storage = LocalSettings(tmp_path)
+    write_json(storage.path, _diagnostics_settings_data())
+    history = History(tmp_path / "history.sqlite3")
+    page = ExchangePage(storage, history)
+    writes = []
+
+    def upload(scale, password, products, **kwargs):
+        writes.extend(products)
+        return UploadResult(1, 1)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("PRIVATE")
+
+    monkeypatch.setattr(jobs, "operation_lock", lambda _: nullcontext())
+    monkeypatch.setattr(storage, "get_secret", lambda _: "30")
+    monkeypatch.setattr(jobs, "upload_scale", upload)
+    monkeypatch.setattr(jobs, "upload_scale_batch", upload)
+    monkeypatch.setattr(jobs, "catalog_notes", fail)
+    try:
+        page.session.begin(["front"])
+        item = Product(37, 1, "Сыр", 15000)
+        page.finish_prepare({"retail": CatalogResult([item], [])}, "")
+        page._start_upload(["front"])
+        wait_for(lambda: page.job is None)
+        assert writes == [item]
+        assert len(History(history.path).pending_syncs()) == 1
+        assert not page.pending_warning.isHidden()
+        assert not page.session.retry_keys and not history.last_successes()
+        assert "свер" in page.status.text() and "PRIVATE" not in page.status.text()
+    finally:
+        page.close()
+
+
 def test_failed_sync_marker_prevents_device_access(tmp_path, qt, monkeypatch):
     storage = LocalSettings(tmp_path)
     write_json(storage.path, _diagnostics_settings_data())
@@ -3683,8 +3719,10 @@ def test_pending_upload_warns_without_automatic_retry(tmp_path, qt, monkeypatch)
             QMessageBox, "exec", lambda self: QMessageBox.StandardButton.Yes
         )
         page.pending_warning.click()
-        assert page.pending_warning.isHidden()
+        assert not page.pending_warning.isHidden()
         assert len(history.pending_syncs()) == 1
+        page.pending_warning.click()
+        assert page.pending_warning.isHidden()
         assert not history.last_successes() and len(history.recent()) == 2
         assert page.job is None and not page.session.retry_keys
     finally:

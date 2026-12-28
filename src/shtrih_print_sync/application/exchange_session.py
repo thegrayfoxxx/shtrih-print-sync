@@ -129,14 +129,16 @@ class ExchangeSession:
         self.active_keys = keys.copy()
         self.checks.clear()
 
-    def record(self, outcome: Outcome, *, check: bool = False) -> bool:
+    def record(
+        self, outcome: Outcome, *, check: bool = False, retryable: bool = True
+    ) -> bool:
         results = self.checks if check else self.outcomes
         if outcome.key not in self.active_keys or outcome.key in results:
             return False
         if self._active != ("check" if check else "upload"):
             return False
         results[outcome.key] = outcome
-        if not check and outcome.status is OutcomeStatus.ERROR:
+        if not check and retryable and outcome.status is OutcomeStatus.ERROR:
             self.retry_keys.append(outcome.key)
         return True
 

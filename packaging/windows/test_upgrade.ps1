@@ -384,6 +384,17 @@ with closing(sqlite3.connect(os.environ["SHTRIH_TEST_JOURNAL"])) as src, \
             Select-Object -First 1
     }
 
+    Wait-Until 'candidate journal migration' {
+        @'
+import os
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+
+with closing(sqlite3.connect(Path(os.environ["SHTRIH_TEST_JOURNAL"]).as_uri() + "?mode=ro", uri=True)) as db:
+    print(int("sync_marker" in {row[1] for row in db.execute("PRAGMA table_info(results)")}))
+'@ | uv run --locked python - | Where-Object { $_ -eq '1' }
+    } | Out-Null
     if ((Get-FileHash -LiteralPath $settings).Hash -ne $settingsHash) {
         throw 'The upgrade modified the saved update settings.'
     }
