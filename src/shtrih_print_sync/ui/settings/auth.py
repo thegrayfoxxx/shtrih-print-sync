@@ -70,6 +70,7 @@ class Access(FormTools):
         self._auth_password.returnPressed.connect(self._submit_auth)
         self._auth_confirm_label = QLabel("Повторите пароль")
         self._auth_confirm = QLineEdit()
+        self._auth_confirm.setAccessibleName(self._auth_confirm_label.text())
         self._auth_confirm.setEchoMode(QLineEdit.EchoMode.Password)
         self._auth_confirm.returnPressed.connect(self._submit_auth)
         form.addRow(self._auth_password_label, self._auth_password)
@@ -137,6 +138,7 @@ class Access(FormTools):
             self._auth_title.setText("Настройки защищены")
             self._auth_hint.setText("Введите пароль настроек.")
             self._auth_password_label.setText("Пароль")
+            self._auth_password.setAccessibleName(self._auth_password_label.text())
             self._auth_fields.show()
             self._auth_confirm_label.hide()
             self._auth_confirm.hide()
@@ -157,6 +159,7 @@ class Access(FormTools):
             "Он не связан с паролями 1С и весов."
         )
         self._auth_password_label.setText("Новый пароль")
+        self._auth_password.setAccessibleName(self._auth_password_label.text())
         self._auth_fields.show()
         self._auth_confirm_label.show()
         self._auth_confirm.show()
@@ -230,6 +233,7 @@ class Access(FormTools):
             field.setTextFormat(Qt.TextFormat.PlainText)
             field.setWordWrap(True)
             edit = QLineEdit()
+            edit.setAccessibleName(caption)
             if hidden:
                 edit.setEchoMode(QLineEdit.EchoMode.Password)
             form.addRow(field, edit)

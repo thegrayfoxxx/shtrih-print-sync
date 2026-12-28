@@ -1,4 +1,5 @@
 import json
+import os
 import sqlite3
 import sys
 import time
@@ -13,9 +14,16 @@ from types import SimpleNamespace
 from urllib.parse import parse_qs, unquote, urlsplit
 
 import pytest
-from PySide6.QtCore import Qt, QUrl
+from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
+from PySide6.QtWidgets import (
+    QApplication,
+    QFileDialog,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPushButton,
+)
 
 from shtrih_print_sync import cli, jobs
 from shtrih_print_sync.application.results import (
@@ -55,7 +63,7 @@ from shtrih_print_sync.local import (
     write_json,
 )
 from shtrih_print_sync.odata import EMPTY_GUID, UNIT_CATALOG
-from shtrih_print_sync.operator_widgets import local_time
+from shtrih_print_sync.operator_widgets import ActionRow, local_time
 from shtrih_print_sync.presentation.formatting import format_write_plan, upload_summary
 from shtrih_print_sync.product_groups import ProductGroupFields
 from shtrih_print_sync.profile_discovery import Fields, NamedReference, PublishedSchema
@@ -85,7 +93,7 @@ from shtrih_print_sync.updates import (
 @pytest.fixture(scope="module")
 def qt() -> Iterator[QApplication]:
     with pytest.MonkeyPatch.context() as environment:
-        environment.setenv("QT_QPA_PLATFORM", "offscreen")
+        environment.setenv("QT_QPA_PLATFORM", os.getenv("QT_QPA_PLATFORM", "offscreen"))
         existing = QApplication.instance()
         app = existing if isinstance(existing, QApplication) else QApplication([])
         initialize_style(app)
@@ -216,6 +224,7 @@ def test_retry_selects_only_failed_scales(
     history = History(tmp_path / "test.sqlite3")
     window = OperatorWindow(storage, history)
     app = window.exchange
+    window.resize(660, 360)
     window.show()
 
     try:
@@ -242,7 +251,9 @@ def test_retry_selects_only_failed_scales(
         app.upload_button.click()
         wait_for(lambda: app.job is None)
         assert preparations[-1] == ["front"]
-        app.cancel_upload_button.click()
+        assert_visible_button(app.upload_button)
+        assert_visible_button(app.cancel_upload_button)
+        QTest.keyClick(app.cancel_upload_button, Qt.Key.Key_Space)
         assert not app.write_summary
         assert runs == []
         back.setCheckState(Qt.CheckState.Checked)
@@ -267,6 +278,13 @@ def test_retry_selects_only_failed_scales(
         assert "back" in retry_summary and "front" not in retry_summary
         failed = app.scales.item(app.rows["back"], 3)
         assert failed is not None and failed.text() == "Ошибка · Тест"
+        assert_visible_button(app.retry_button)
+        app.scales.setCurrentCell(app.rows["back"], 3)
+        QTest.keyClick(app.summary_button, Qt.Key.Key_Space)
+        assert app.details_dialog.isVisible()
+        assert "Тест" in app.details.toPlainText()
+        QTest.keyClick(app.details_dialog, Qt.Key.Key_Escape)
+        assert not app.details_dialog.isVisible()
         app.check_button.click()
         wait_for(lambda: app.job is None)
         assert app.retry_button.isEnabled()
@@ -275,7 +293,8 @@ def test_retry_selects_only_failed_scales(
         assert not app.write_summary
         assert "повтор" in window.updates._install_wait_reason()
         back.setCheckState(Qt.CheckState.Checked)
-        app.retry_button.click()
+        QTest.keyClick(app.retry_button, Qt.Key.Key_Space)
+        QTest.keyClick(app.retry_button, Qt.Key.Key_Space)
         wait_for(lambda: app.job is None)
         assert not window.updates._install_wait_reason()
         assert len(runs) == 2 and runs[1] == ["back"]
@@ -1149,6 +1168,8 @@ def test_unf_wizard_previews_selected_price_before_saving(
             wait_for(lambda: not window.settings_busy)
             wizard = page._wizard
             assert wizard.isVisible()
+            window.resize(660, 360)
+            assert_visible_button(wizard.next)
             assert wizard.catalog.currentData() == goods
             assert wizard.register.currentData() == register
             assert wizard.price_kind.itemText(1) == "Розничная"
@@ -1163,7 +1184,10 @@ def test_unf_wizard_previews_selected_price_before_saving(
             wait_for(lambda: not window.settings_busy)
             assert wizard.preview.skipped.count() == 1
             assert "Груши" in wizard.preview.skipped.item(0).text()
-            wizard.back.click()
+            assert_visible_button(wizard.confirm)
+            assert_visible_button(wizard.back)
+            QTest.keyClick(wizard.back, Qt.Key.Key_Space)
+            assert_visible_button(wizard.next)
             policies.allow_zero.setChecked(True)
             policies.wrong_unit.setCurrentIndex(policies.wrong_unit.findData("skip"))
             wizard.next.click()
@@ -3340,15 +3364,21 @@ def test_offline_help_keyboard_navigation_and_version(
     storage = LocalSettings(tmp_path)
     storage.set_admin_password("test-password")
     config = _diagnostics_settings_data()
+    name = "Весы самообслуживания овощного отдела № 12"
+    title = "Розничный ассортимент большого торгового зала"
     scales = config["scales"]
-    assert isinstance(scales, dict)
+    profiles = config["profiles"]
+    assert isinstance(scales, dict) and isinstance(profiles, dict)
+    scales["front"]["name"] = name
+    profiles["retail"]["title"] = title
     scales["back"] = {**scales["front"], "port": 1112, "name": "back"}
     write_json(storage.path, config)
     window = OperatorWindow(storage, None)
+    window.resize(660, 360)
     window.show()
     try:
         window.activateWindow()
-        wait_for(window.isActiveWindow)
+        wait_for(lambda: window.isActiveWindow() and qt.activeWindow() is window)
         QTest.keyClick(window, Qt.Key.Key_F1)
         assert window.pages.currentWidget() is window.help_page
         assert window.help_page.version_label.text() == "Установленная версия: 0.2.8"
@@ -3362,10 +3392,107 @@ def test_offline_help_keyboard_navigation_and_version(
         QTest.keyClick(window, Qt.Key.Key_1, Qt.KeyboardModifier.ControlModifier)
         assert window.pages.currentWidget() is window.exchange
         assert window.exchange.scales.hasFocus()
+        QTest.keyClick(window.exchange.scales, Qt.Key.Key_Tab)
+        focus = qt.focusWidget()
+        assert focus is not None
+        QTest.keyClick(focus, Qt.Key.Key_Backtab)
+        assert window.exchange.scales.hasFocus()
+        for column, text in [(1, name), (2, title)]:
+            cell = window.exchange.scales.item(0, column)
+            assert cell is not None and cell.toolTip() == text
+        assert_visible_button(window.exchange.upload_button)
+        assert_visible_button(window.exchange.check_button)
         assert window.exchange.selected_keys() == []
         QTest.keyClick(window.exchange.scales, Qt.Key.Key_Space)
         assert window.exchange.selected_keys() == ["front"]
         assert window.exchange.upload_button.isEnabled() and window.exchange.job is None
+    finally:
+        window.discard_and_close()
+
+
+def test_action_row_reflows_when_resized_and_when_action_changes(qt):
+    row = ActionRow()
+    primary = QPushButton("Проверить ассортимент")
+    secondary = QPushButton("Назад")
+    row.controls.addWidget(primary)
+    row.controls.addWidget(secondary)
+    # У родителя фиксированная ширина, как у страницы в узком окне.
+    row.setFixedWidth(360)
+    primary.setMinimumWidth(280)
+    secondary.setMinimumWidth(100)
+    row.show()
+    try:
+        qt.processEvents()
+        assert secondary.y() >= primary.y() + primary.height()
+        row.setFixedWidth(480)
+        qt.processEvents()
+        assert secondary.x() >= primary.x() + primary.width()
+        primary.setMinimumWidth(400)
+        row.reflow()
+        qt.processEvents()
+        assert secondary.y() >= primary.y() + primary.height()
+    finally:
+        row.close()
+
+
+def assert_visible_button(button):
+    QApplication.processEvents()
+    QTest.qWait(20)
+    assert button.isVisible()
+    assert button.visibleRegion().boundingRect() == button.rect(), button.text()
+    assert button.width() >= button.minimumSizeHint().width(), button.text()
+
+
+def test_keyboard_recovery_error_and_cancel(tmp_path, qt):
+    storage = LocalSettings(tmp_path)
+    storage.set_admin_password("test-password")
+    storage.issue_admin_recovery_code("test-password")
+    window = OperatorWindow(storage, None)
+    window.resize(660, 360)
+    window.show()
+    try:
+        window.activateWindow()
+        wait_for(window.isActiveWindow)
+        window.navigate(2)
+        auth = window.settings.auth
+        assert_visible_button(auth._recovery_button)
+        assert auth._auth_password.hasFocus()
+        result = []
+
+        def exercise():
+            dialog = qt.activeModalWidget()
+            try:
+                edits = dialog.findChildren(QLineEdit)
+                result.append([edit.accessibleName() for edit in edits])
+                assert edits[0].hasFocus()
+                for edit, value in zip(
+                    edits, ["incorrect", "password1", "password2"], strict=True
+                ):
+                    assert edit.hasFocus()
+                    edit.setText(value)
+                    QTest.keyClick(edit, Qt.Key.Key_Tab)
+                submit = qt.focusWidget()
+                assert isinstance(submit, QPushButton)
+                assert_visible_button(submit)
+                QTest.keyClick(submit, Qt.Key.Key_Space)
+                error = dialog.findChild(QLabel, "inlineError")
+                assert error.isVisible() and "не совпадают" in error.text()
+                assert_visible_button(submit)
+                result.append("error")
+            except Exception as exc:
+                result.append(exc)
+            finally:
+                QTest.keyClick(dialog, Qt.Key.Key_Escape)
+
+        QTimer.singleShot(50, exercise)
+        auth._recovery_button.click()
+        assert result == [
+            ["Код восстановления", "Новый пароль", "Повторите пароль"],
+            "error",
+        ]
+        assert storage.check_admin_password("test-password")
+        assert not auth._unlocked
+        assert auth._auth_password.accessibleName() == "Пароль"
     finally:
         window.discard_and_close()
 

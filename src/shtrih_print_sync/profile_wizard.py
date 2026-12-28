@@ -57,6 +57,7 @@ from .domain.schema import (
     weight_filter,
 )
 from .icons import glyph_icon, icon_button
+from .operator_widgets import ActionRow
 from .presentation.formatting import warning_overview
 from .product_groups import ProductGroupFields
 
@@ -454,6 +455,7 @@ class ProfileWizard(QWidget):
         layout.addWidget(intro)
         form = self._form()
         self.profile_name = QLineEdit()
+        self.profile_name.setAccessibleName("Название ассортимента")
         self.catalog = QComboBox()
         self.goods: dict[str, QComboBox] = {}
         form.addRow("Название ассортимента", self.profile_name)
@@ -520,6 +522,7 @@ class ProfileWizard(QWidget):
         panel.setContentsMargins(0, 0, 0, 0)
         search_row = QHBoxLayout()
         self.product_search = QLineEdit()
+        self.product_search.setAccessibleName("Поиск товаров в ассортименте")
         self.product_search.setPlaceholderText("Поиск по названию или идентификатору")
         self.load_products = icon_button("Загрузить товары", "export")
         self.load_products.clicked.connect(self._request_products)
@@ -624,9 +627,8 @@ class ProfileWizard(QWidget):
         self.advanced.hide()
         self.advanced_button.toggled.connect(self.advanced.setVisible)
 
-        self.navigation = QWidget()
-        controls = QHBoxLayout(self.navigation)
-        controls.setContentsMargins(0, 0, 0, 0)
+        self.navigation = ActionRow()
+        controls = self.navigation.controls
         preview = icon_button("Проверить ассортимент", "view", "primaryButton")
         preview.clicked.connect(self.preview_requested.emit)
         self.next = preview
@@ -640,10 +642,12 @@ class ProfileWizard(QWidget):
         self.back = icon_button("Назад", "back")
         self.back.clicked.connect(self.invalidate)
         self.back.hide()
-        controls.addWidget(self.back)
+        secondary = QHBoxLayout()
+        secondary.addWidget(self.back)
         cancel = icon_button("Отмена", "back")
         cancel.clicked.connect(self.cancelled.emit)
-        controls.addWidget(cancel)
+        secondary.addWidget(cancel)
+        controls.addLayout(secondary)
 
         self.result = QWidget()
         results = QVBoxLayout(self.result)
@@ -1041,6 +1045,7 @@ class ProfileWizard(QWidget):
         self.next.show()
         self.confirm.hide()
         self.back.hide()
+        self.navigation.reflow()
 
     def _catalog_changed(self) -> None:
         entity = selected(self.catalog)
@@ -1472,4 +1477,5 @@ class ProfileWizard(QWidget):
         self.next.hide()
         self.confirm.show()
         self.back.show()
+        self.navigation.reflow()
         self.result.show()

@@ -169,8 +169,9 @@ def test_geometry_buttons_fit_and_dialog_is_resizable(qt: QApplication) -> None:
     try:
         dialog.show()
         qt.processEvents()
-        assert dialog.width() == 620
-        assert dialog.height() == 450
+        # Windows округляет геометрию рамки при пересчёте физического DPI.
+        assert abs(dialog.width() - 620) <= 1
+        assert abs(dialog.height() - 450) <= 1
         assert dialog.minimumWidth() <= 620
         assert dialog.minimumWidth() < dialog.maximumWidth()
         buttons = (
@@ -191,8 +192,8 @@ def test_geometry_buttons_fit_and_dialog_is_resizable(qt: QApplication) -> None:
         )
         dialog.resize(860, 560)
         qt.processEvents()
-        assert dialog.width() == 860
-        assert dialog.height() == 560
+        assert abs(dialog.width() - 860) <= 1
+        assert abs(dialog.height() - 560) <= 1
         dialog.resize(520, 360)
         qt.processEvents()
         assert dialog.width() <= 620
@@ -519,8 +520,8 @@ def test_narrow_580_table_has_no_horizontal_scroll_and_short_error(
         dialog.resize(580, 420)
         dialog.show()
         qt.processEvents()
-        assert dialog.width() == 580
-        assert dialog.height() == 420
+        assert abs(dialog.width() - 580) <= 1
+        assert abs(dialog.height() - 420) <= 1
         table = dialog.table
         assert table.horizontalScrollBar().maximum() == 0
         assert not table.horizontalScrollBar().isVisible()

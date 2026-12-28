@@ -55,6 +55,7 @@ from ..operator_widgets import (
     OK_COLOR,
     PARTIAL_COLOR,
     RESULT_COLOR,
+    ActionRow,
     announce,
     first_line,
     label,
@@ -111,13 +112,14 @@ class ExchangePage(QWidget):
         self.details_dialog.resize(460, 260)
         details_layout = QVBoxLayout(self.details_dialog)
         self.details = QPlainTextEdit()
+        self.details.setAccessibleName("Подробности выгрузки")
         self.details.setReadOnly(True)
         details_layout.addWidget(self.details)
         close_details = icon_button("Закрыть", "back")
         close_details.clicked.connect(self.details_dialog.accept)
         details_layout.addWidget(close_details)
-        controls = QHBoxLayout()
-        controls.setSpacing(8)
+        self.upload_actions = ActionRow()
+        controls = self.upload_actions.controls
         self.upload_button = icon_button(
             "Выгрузить на выбранные весы", "export", "primaryButton"
         )
@@ -159,12 +161,10 @@ class ExchangePage(QWidget):
         controls.addStretch()
         controls.addWidget(self.settings_button)
         self.settings_button.hide()
-        layout.addLayout(controls)
+        layout.addWidget(self.upload_actions)
 
-        self.selection_bar = QWidget()
-        selection = QHBoxLayout(self.selection_bar)
-        selection.setContentsMargins(0, 0, 0, 0)
-        selection.setSpacing(8)
+        self.selection_bar = ActionRow()
+        selection = self.selection_bar.controls
         self.selection_label = label("", "subtitle")
         selection.addWidget(self.selection_label)
         self.scale_group = QComboBox()
@@ -182,9 +182,11 @@ class ExchangePage(QWidget):
         self.clear_selection_button = icon_button("Снять", "clear", "secondaryButton")
         self.clear_selection_button.setToolTip("Снять все отметки")
         self.clear_selection_button.clicked.connect(self.clear_selection)
-        selection.addWidget(self.select_all_button)
-        selection.addWidget(self.clear_selection_button)
-        selection.addWidget(self.check_button)
+        marks = QHBoxLayout()
+        marks.addWidget(self.select_all_button)
+        marks.addWidget(self.clear_selection_button)
+        marks.addWidget(self.check_button)
+        selection.addLayout(marks)
         layout.addWidget(self.selection_bar)
 
         self.scales = table(
@@ -479,6 +481,8 @@ class ExchangePage(QWidget):
             summary += f" Цены из 1С на {read_at}."
         self.summary_label.setText(summary)
         self.summary_label.setVisible(bool(summary))
+        self.upload_actions.reflow()
+        self.selection_bar.reflow()
         self.show_details()
 
     def show_write_summary(self) -> None:

@@ -1,9 +1,16 @@
 """Общие элементы страниц окна оператора."""
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QAccessible, QAccessibleAnnouncementEvent, QColor
+from PySide6.QtGui import (
+    QAccessible,
+    QAccessibleAnnouncementEvent,
+    QColor,
+    QResizeEvent,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QBoxLayout,
+    QHBoxLayout,
     QHeaderView,
     QLabel,
     QTableWidget,
@@ -17,6 +24,33 @@ ERROR_COLOR = QColor("#A84E44")
 PARTIAL_COLOR = QColor("#825C23")
 OK_COLOR = QColor("#457B6D")
 RESULT_COLOR = QColor("#6E6053")
+
+
+class ActionRow(QWidget):
+    """Переносит действия под основную кнопку, если подписи не помещаются."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.controls = QHBoxLayout(self)
+        self.controls.setContentsMargins(0, 0, 0, 0)
+        self.controls.setSpacing(8)
+
+    def reflow(self) -> None:
+        widths = [
+            item.minimumSize().width()
+            for index in range(self.controls.count())
+            if (item := self.controls.itemAt(index)) is not None and not item.isEmpty()
+        ]
+        required = sum(widths) + self.controls.spacing() * (len(widths) - 1)
+        self.controls.setDirection(
+            QBoxLayout.Direction.TopToBottom
+            if required > self.width()
+            else QBoxLayout.Direction.LeftToRight
+        )
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self.reflow()
 
 
 def announce(widget: QWidget, message: str) -> None:
