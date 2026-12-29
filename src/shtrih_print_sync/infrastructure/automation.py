@@ -46,6 +46,10 @@ def utc_now() -> datetime:
     return datetime.now(UTC)
 
 
+class StalePrices(ValueError):
+    """До записи нужно повторно запросить цены в пределах текущего окна."""
+
+
 def _confirm_ownership(records: list[CheckedRecord], owned: dict[str, str]) -> Snapshot:
     actual = Snapshot()
     for record in records:
@@ -101,6 +105,63 @@ def _eligible(state: State, config: str, now: datetime) -> bool:
     )
 
 
+def _active_rules(state: State, settings: Settings) -> dict[str, list[Rule]]:
+    active: dict[str, list[Rule]] = {}
+    for rule in state.rules.values():
+        if rule.phase == "on":
+            for key in rule.spec.targets(settings):
+                active.setdefault(key, []).append(rule)
+    return active
+
+
+def _update_queue(
+    device: Device,
+    rules: list[Rule],
+    slots: dict[str, tuple[str, datetime]],
+    now: datetime,
+) -> bool:
+    valid = {rule.revision for rule in rules}
+    before = device.pending
+    device.pending = {
+        rev: end
+        for rev, end in before.items()
+        if rev in valid and datetime.fromisoformat(end) > now
+    }
+    if not device.pending:
+        device.attempt = 0
+        device.retry = ""
+        device.run = ""
+    due = valid & slots.keys()
+    for rev in due:
+        device.pending[rev] = slots[rev][1].isoformat()
+    if device.pending and not device.run:
+        device.run = uuid4().hex
+    return device.pending != before or bool(due)
+
+
+def _baseline(
+    device: Device, key: str, rules: list[Rule], data: Snapshot
+) -> tuple[Snapshot, bool]:
+    if device.config != rules[0].config:
+        device.confirmed = ""
+        device.accepted.clear()
+        device.owned.clear()
+        device.missing.clear()
+    first = device.pending.keys() - set(device.accepted)
+    if first:
+        # После смены допуска обе проверки отсутствия выполняются заново.
+        device.missing.clear()
+        digest = fingerprint(asdict(data))
+        if any(r.preview.get(key) != digest for r in rules if r.revision in first):
+            raise ValueError(
+                "Данные изменились после проверки. Проверьте расписание заново."
+            )
+    previous = (
+        Snapshot(**json.loads(device.confirmed)) if device.confirmed else Snapshot()
+    )
+    return previous, bool(first)
+
+
 class Scheduler:
     def __init__(
         self,
@@ -143,12 +204,7 @@ class Scheduler:
                 self._test(key, rule, settings)
                 return
         devices = self.store.devices()
-        active: dict[str, list[Rule]] = {}
-        for rule in state.rules.values():
-            if rule.phase != "on":
-                continue
-            for key in rule.spec.targets(settings):
-                active.setdefault(key, []).append(rule)
+        active = _active_rules(state, settings)
         if not self._enqueue(state, active, devices, settings, now):
             return
         due = []
@@ -186,6 +242,14 @@ class Scheduler:
         report = []
         try:
             keys = rule.spec.targets(settings)
+            selected = set(rule.spec.scales)
+            for group in rule.spec.groups:
+                selected.update(settings.scale_groups[group].members)
+            if skipped := sorted(selected.difference(keys)):
+                report.append(
+                    "Пропущены отключённые или отсутствующие весы: "
+                    + ", ".join(skipped)
+                )
             catalogs = asyncio.run(
                 jobs.prepare_upload(settings, keys, self.storage.get_secret)
             )
@@ -239,22 +303,7 @@ class Scheduler:
         for key, rules in active.items():
             address = endpoint(settings.scales[key])
             device = devices.setdefault(address, Device())
-            valid = {rule.revision for rule in rules}
-            before = dict(device.pending)
-            device.pending = {
-                rev: end
-                for rev, end in before.items()
-                if rev in valid and datetime.fromisoformat(end) > now
-            }
-            if not device.pending:
-                device.attempt = 0
-                device.retry = ""
-                device.run = ""
-            for rev in valid & slots.keys():
-                device.pending[rev] = slots[rev][1].isoformat()
-            if device.pending != before or valid & slots.keys():
-                if device.pending and not device.run:
-                    device.run = uuid4().hex
+            if _update_queue(device, rules, slots, now):
                 updates[address] = device
         if updates:
             with self.store.edit(updates) as current:
@@ -300,7 +349,10 @@ class Scheduler:
             )
             if message is None:
                 device.message = "Изменений в 1С нет."
+                device.failed = False
+                device.unchanged += 1
                 device.pending.clear()
+                device.retry = ""
                 self.store.save(address, device)
                 return
         except Exception as error:
@@ -308,6 +360,9 @@ class Scheduler:
             device.missing.clear()
             if device.hold:
                 message = "Выгрузка не завершена. Требуется сверка ПЛУ."
+            elif isinstance(error, StalePrices):
+                retry = device.attempt < 3
+                message = str(error)
             elif not isinstance(error, Timeout) and _unreachable(error):
                 retry = device.attempt < 3
                 message = "Нет связи с весами." + (
@@ -319,6 +374,8 @@ class Scheduler:
                 message = str(error)
             else:
                 message = f"Проверка не пройдена ({type(error).__name__})."
+        device.unchanged = 0
+        device.failed = status == OutcomeStatus.ERROR
         device.message = message
         outcome = Outcome(key, scale.name, status, f"Автовыгрузка · {names}\n{message}")
         history.record("sync", outcome, target, run_id=run, attempt=device.attempt - 1)
@@ -351,7 +408,7 @@ class Scheduler:
         ):
             raise ValueError("Настройки изменились. План отменён.")
         if monotonic() - started >= PREPARED_MAX_AGE_SECONDS:
-            raise ValueError("Цены устарели. Нужна новая подготовка.")
+            raise StalePrices("Цены устарели. Нужна новая подготовка.")
         if not any(
             datetime.fromisoformat(end) > now for end in device.pending.values()
         ):
@@ -374,24 +431,7 @@ class Scheduler:
         if set(self.store.unresolved(address)) - set(device.reviewed):
             device.hold = "Нет итога предыдущей записи."
             raise ValueError(device.hold)
-        config = rules[0].config
-        if device.config != config:
-            device.confirmed = ""
-            device.accepted.clear()
-            device.owned.clear()
-            device.missing.clear()
-        first = device.pending.keys() - set(device.accepted)
-        if first and any(
-            r.preview.get(key) != fingerprint(asdict(data))
-            for r in rules
-            if r.revision in first
-        ):
-            raise ValueError(
-                "Данные изменились после проверки. Проверьте расписание заново."
-            )
-        previous = (
-            Snapshot(**json.loads(device.confirmed)) if device.confirmed else Snapshot()
-        )
+        previous, first = _baseline(device, key, rules, data)
         specs = [r.spec for r in rules]
         accepted = sorted(
             (set(device.accepted) | device.pending.keys()) & {r.revision for r in rules}
@@ -406,6 +446,7 @@ class Scheduler:
                 r.spec.mode == "changes" for r in rules if r.revision in device.pending
             )
         ):
+            self._guard(key, rules, device, started)
             return None
         password = self.storage.get_secret(scale.password_env)
         owned = dict(device.owned)
@@ -432,7 +473,7 @@ class Scheduler:
                 del owned[plu]
         device.confirmed = json.dumps(asdict(data))
         device.accepted = accepted
-        device.config = config
+        device.config = rules[0].config
         device.owned = owned
         device.missing = sorted(missing - deleting)
         device.synced = self.clock().isoformat()

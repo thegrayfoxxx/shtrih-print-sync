@@ -405,6 +405,7 @@ class AutomationDialog(QDialog):
             synced = local_time(device.synced) if device.synced else "—"
             details.append(
                 f"{address}: {device.hold or device.message}\nПроверка: {checked} · Выгрузка: {synced}"
+                f" · Проверок без изменений подряд: {device.unchanged}"
             )
         self.log.setPlainText("\n".join(details + self.state.notices))
 
@@ -447,6 +448,8 @@ class AutomationStatus(QWidget):
             devices = self.store.devices()
             if any(d.hold for d in devices.values()):
                 text += " Требуется сверка ПЛУ."
+            elif failed := next((d for d in devices.values() if d.failed), None):
+                text += " Ошибка: " + failed.message.partition("\n")[0][:130]
             elif state.notices:
                 text += " " + state.notices[0].splitlines()[0][:130]
             self.text.setText("Автовыгрузка · " + text)

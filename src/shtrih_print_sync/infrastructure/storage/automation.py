@@ -64,6 +64,8 @@ class Device:
     confirmed: str = ""
     checked: str = ""
     synced: str = ""
+    unchanged: int = 0
+    failed: bool = False
     message: str = ""
     hold: str = ""
     reviewed: list[str] = field(default_factory=list)
@@ -214,6 +216,9 @@ class AutomationStore:
             return
         device.confirmed = json.dumps(asdict(data))
         device.hold = ""
+        device.failed = False
+        device.unchanged = 0
+        device.message = "Ручная выгрузка подтверждена."
         device.synced = datetime.now(UTC).isoformat()
         self.save(endpoint(scale), device)
 
@@ -236,6 +241,8 @@ class AutomationStore:
         device.reviewed = self.unresolved(address)
         device.hold = ""
         device.message = "Нужна новая проверка расписания."
+        device.failed = False
+        device.unchanged = 0
         device.pending.clear()
         device.confirmed = ""
         device.owned.clear()

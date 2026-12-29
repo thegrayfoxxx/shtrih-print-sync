@@ -151,6 +151,7 @@ def test_merge_rules_preserve_device_options_and_skip_unchanged(simulated):
     assert len(shop.reads) == 3
     shop.tick()
     assert len(shop.calls) == 1
+    assert shop.store.devices()[endpoint(scale)].unchanged == 1
     shop.catalog.products[0] = replace(APPLE, price_kopecks=10001)
     shop.tick()
     assert len(shop.calls) == 2
@@ -189,11 +190,16 @@ def test_schedule_disabled_during_preflight_cannot_write(simulated, monkeypatch)
 
 
 def test_never_upload_stale_prices(simulated, monkeypatch):
-    clock = iter((0, 600))
+    simulated.activate(replace(RULE, mode="fixed", times=(541,)))
+    clock = iter((0, 600, 660, 661, 662))
     monkeypatch.setattr(automation, "monotonic", lambda: next(clock))
     simulated.tick()
     assert not simulated.calls
     assert "устарели" in simulated.store.devices()[endpoint(SCALE)].message
+    assert simulated.store.devices()[endpoint(SCALE)].failed
+    simulated.tick()
+    assert len(simulated.calls) == 1
+    assert not simulated.store.devices()[endpoint(SCALE)].failed
 
 
 def test_conflicting_deletion_policies_preserve_plu(simulated, monkeypatch):
@@ -206,6 +212,27 @@ def test_conflicting_deletion_policies_preserve_plu(simulated, monkeypatch):
     simulated.tick()
     simulated.tick()
     assert not simulated.store.devices()[endpoint(SCALE)].missing
+
+
+def test_new_revision_requires_two_fresh_absence_checks(simulated, monkeypatch):
+    rule = replace(RULE, delete_missing=True)
+    simulated.activate(rule)
+    deleted = []
+    monkeypatch.setattr(Scheduler, "_delete", lambda *args: deleted.append(args[-2]))
+    simulated.tick()
+    simulated.catalog.products.remove(APPLE)
+    simulated.tick()
+    simulated.activate(rule)
+    simulated.tick()
+    assert not deleted
+    simulated.tick()
+    assert deleted == [str(APPLE.plu)]
+
+
+def test_preflight_names_skipped_group_members(simulated):
+    simulated.settings.scale_groups["all"] = ScaleGroup("Все", ("front", "disabled"))
+    simulated.activate(replace(RULE, scales=(), groups=("all",)))
+    assert "disabled" in simulated.store.read().rules[RULE.name].report
 
 
 def test_mass_change_stops_until_manual_success(simulated):
