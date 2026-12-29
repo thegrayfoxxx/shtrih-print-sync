@@ -6,33 +6,21 @@ from uuid import UUID
 
 from PySide6.QtCore import QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
-    QAbstractItemView,
-    QCheckBox,
     QComboBox,
-    QFormLayout,
-    QGroupBox,
-    QHBoxLayout,
-    QHeaderView,
-    QLabel,
-    QLineEdit,
-    QListWidget,
     QListWidgetItem,
-    QTableWidget,
-    QTableWidgetItem,
-    QTabWidget,
-    QVBoxLayout,
-    QWidget,
 )
 
 from .application.mapping import OPTIONAL_MAPPING_FIELDS, validate_mapping
 from .application.profile_draft import DraftProfile as DraftProfile
-from .application.profile_draft import PricePolicies, profile_draft, split_price_filter
-from .catalog import LABEL_NAME_LENGTH, CatalogResult, Product
+from .application.profile_draft import profile_draft, split_price_filter
+from .catalog import CatalogResult
+from .catalog_preview import CatalogPreview as CatalogPreview
+from .catalog_preview import fill_product_table as fill_product_table
+from .catalog_preview import product_table as product_table
 from .config import (
     MissingPrice,
     MissingSku,
     MultipleSku,
-    load_price_policies,
 )
 from .domain.assortment import assortment_fields, filtered_products, product_choices
 from .domain.assortment import product_key as _product_key
@@ -56,308 +44,12 @@ from .domain.schema import (
     unambiguous,
     weight_filter,
 )
-from .icons import glyph_icon, icon_button
-from .operator_widgets import ActionRow
-from .presentation.formatting import warning_overview
-from .product_groups import ProductGroupFields
-
-ZERO_PRICE_HELP = (
-    "Прежний режим: разрешает явную нулевую цену и подставляет 0,00 ₽/кг, "
-    "если цена отсутствует. Ноль может заменить прежнюю цену ПЛУ; "
-    "при нулевой стоимости обычная этикетка не печатается."
-)
-ALLOW_ZERO_PRICE_HELP = (
-    "Разрешает только явную нулевую цену из 1С. Если цена отсутствует, "
-    "действует выбранное правило выше; при нулевой стоимости обычная этикетка "
-    "не печатается."
-)
-LEGACY_ZERO_LABEL = "Записать 0,00 ₽/кг (прежний режим)"
-MISSING_SKU_HELP = (
-    "Если в 1С нет SKU без характеристики и партии. При пропуске прежняя "
-    "запись ПЛУ сохраняется. Некорректный или неоднозначный SKU блокирует выгрузку."
-)
-
-
-class PricePolicyFields(QWidget):
-    """Одинаковый выбор действий с ценами в мастере и ручном редакторе."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self._legacy_zero = False
-        self.form = QFormLayout(self)
-        self.form.setContentsMargins(0, 0, 0, 0)
-        self.form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
-        self.missing = QComboBox()
-        self.missing.addItem("Остановить выгрузку", MissingPrice.STOP.value)
-        self.missing.addItem("Пропустить товар", MissingPrice.SKIP.value)
-        self.form.addRow("Если цена отсутствует", self.missing)
-        self.allow_zero = QCheckBox("Разрешить нулевую цену из 1С")
-        self.allow_zero.setToolTip(ALLOW_ZERO_PRICE_HELP)
-        self.form.addRow(self.allow_zero)
-        self.wrong_unit = QComboBox()
-        self.wrong_unit.addItem("Остановить выгрузку", "stop")
-        self.wrong_unit.addItem("Пропустить товар", "skip")
-        self.wrong_unit.setToolTip(
-            "Цена в другой единице не заменяется нулём. "
-            "При пропуске прежняя запись ПЛУ на весах сохраняется."
-        )
-        self.form.addRow("Если цена не за кг", self.wrong_unit)
-        self.missing_sku = QComboBox()
-        self.missing_sku.addItem("Остановить выгрузку", MissingSku.STOP.value)
-        self.missing_sku.addItem("Пропустить товар", MissingSku.SKIP.value)
-        self.missing_sku.setToolTip(MISSING_SKU_HELP)
-        self.form.addRow("Если нет подходящего SKU", self.missing_sku)
-        self.multiple_sku = QComboBox()
-        self.multiple_sku.addItem("Остановить выгрузку", MultipleSku.STOP.value)
-        self.multiple_sku.addItem(
-            "Использовать единственное назначение ПЛУ", MultipleSku.ASSIGNED.value
-        )
-        self.multiple_sku.setToolTip(
-            "Если у товара несколько SKU без характеристики и партии, можно выбрать "
-            "SKU по единственному назначению ПЛУ в правиле УНФ. Общий SKU двух "
-            "товаров или несколько назначений всегда блокируют выгрузку."
-        )
-        self.form.addRow("Если у товара несколько SKU", self.multiple_sku)
-        self.hint = QLabel()
-        self.hint.setObjectName("subtitle")
-        self.hint.setWordWrap(True)
-        self.form.addRow(self.hint)
-        self.missing.currentIndexChanged.connect(self._missing_changed)
-        self.allow_zero.toggled.connect(self._update_hint)
-        self._update_hint()
-        self.show_units(False)
-        self.show_sku(False)
-
-    def _legacy_active(self) -> bool:
-        return (
-            self._legacy_zero and self.missing.currentData() == MissingPrice.ZERO.value
-        )
-
-    def _missing_changed(self) -> None:
-        legacy = self._legacy_active()
-        if legacy:
-            with QSignalBlocker(self.allow_zero):
-                self.allow_zero.setChecked(True)
-        self.allow_zero.setEnabled(not legacy)
-        self.allow_zero.setToolTip(ZERO_PRICE_HELP if legacy else ALLOW_ZERO_PRICE_HELP)
-        self._update_hint()
-
-    def _update_hint(self, *_args: object) -> None:
-        parts: list[str] = []
-        missing = self.missing.currentData()
-        if self._legacy_active():
-            parts.append(ZERO_PRICE_HELP)
-        else:
-            if missing == MissingPrice.SKIP:
-                parts.append("При пропуске прежняя запись ПЛУ на весах сохраняется.")
-            if self.allow_zero.isChecked():
-                parts.append(ALLOW_ZERO_PRICE_HELP)
-        hint = " ".join(parts)
-        self.hint.setText(hint)
-        self.hint.setVisible(bool(hint))
-
-    def show_units(self, visible: bool) -> None:
-        self.form.setRowVisible(self.wrong_unit, visible)
-
-    def show_sku(self, visible: bool, *, exchange_rule: bool = False) -> None:
-        self.form.setRowVisible(self.missing_sku, visible)
-        self.form.setRowVisible(self.multiple_sku, exchange_rule)
-
-    def load(self, profile: dict[str, object]) -> None:
-        prices = profile.get("prices")
-        missing, skip_wrong_unit = load_price_policies(
-            profile, prices if isinstance(prices, dict) else {}
-        )
-        legacy = missing is MissingPrice.ZERO
-        allow_zero = profile.get("allow_zero_price") is True
-        zero_index = self.missing.findData(MissingPrice.ZERO.value)
-        missing_sku = profile.get("missing_sku")
-        if missing_sku not in (MissingSku.STOP.value, MissingSku.SKIP.value):
-            missing_sku = MissingSku.STOP.value
-        with (
-            QSignalBlocker(self.missing),
-            QSignalBlocker(self.allow_zero),
-            QSignalBlocker(self.missing_sku),
-            QSignalBlocker(self.multiple_sku),
-        ):
-            if legacy:
-                if zero_index < 0:
-                    self.missing.addItem(LEGACY_ZERO_LABEL, MissingPrice.ZERO.value)
-            elif zero_index >= 0:
-                self.missing.removeItem(zero_index)
-            self.missing.setCurrentIndex(self.missing.findData(missing.value))
-            self.allow_zero.setChecked(True if legacy else allow_zero)
-            self.missing_sku.setCurrentIndex(
-                max(0, self.missing_sku.findData(missing_sku))
-            )
-            default = (
-                MultipleSku.ASSIGNED
-                if profile.get("exchange_rule")
-                else MultipleSku.STOP
-            )
-            policy = profile.get("multiple_sku", default.value)
-            self.multiple_sku.setCurrentIndex(
-                max(0, self.multiple_sku.findData(policy))
-            )
-        self._legacy_zero = legacy
-        self.wrong_unit.setCurrentIndex(1 if skip_wrong_unit else 0)
-        self._missing_changed()
-
-    def policies(self) -> PricePolicies:
-        return PricePolicies(
-            multiple_sku=self.multiple_sku.currentData(),
-            legacy=self._legacy_active(),
-            missing=self.missing.currentData(),
-            allow_zero=self.allow_zero.isChecked(),
-            missing_sku=self.missing_sku.currentData(),
-            wrong_unit=self.wrong_unit.currentData(),
-        )
-
-    def save_to(self, profile: dict[str, object]) -> None:
-        self.policies().apply(profile)
-
-
-def product_table() -> QTableWidget:
-    table = QTableWidget(0, 4)
-    table.setHorizontalHeaderLabels(["ПЛУ", "Код", "Цена за кг", "Название"])
-    table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-    table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-    table.setAlternatingRowColors(True)
-    table.verticalHeader().hide()
-    table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-    for column, width in enumerate((64, 84, 110)):
-        table.setColumnWidth(column, width)
-    return table
-
-
-def fill_product_table(table: QTableWidget, products: list[Product]) -> None:
-    table.setRowCount(len(products))
-    for row, product in enumerate(products):
-        rubles, kopecks = divmod(product.price_kopecks, 100)
-        values = (
-            str(product.plu),
-            str(product.code),
-            f"{rubles},{kopecks:02d} ₽",
-            product.name,
-        )
-        for column, value in enumerate(values):
-            item = QTableWidgetItem(value)
-            item.setToolTip(value)
-            table.setItem(row, column, item)
-    table.setFixedHeight(
-        min(220, 48 + sum(table.rowHeight(row) for row in range(min(8, len(products)))))
-    )
-
-
-class CatalogPreview(QWidget):
-    """Таблица проверенных товаров и отдельная вкладка пропущенных."""
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        self.summary = QLabel()
-        self.summary.setWordWrap(True)
-        layout.addWidget(self.summary)
-        self.tabs = QTabWidget()
-        products_page = QWidget()
-        products_layout = QVBoxLayout(products_page)
-        products_layout.setContentsMargins(0, 0, 0, 0)
-        self.table = product_table()
-        products_layout.addWidget(self.table)
-        self.tabs.addTab(products_page, glyph_icon("catalog"), "Товары")
-        skipped_page = QWidget()
-        skipped_layout = QVBoxLayout(skipped_page)
-        skipped_layout.setContentsMargins(0, 0, 0, 0)
-        self.skipped_hint = QLabel()
-        self.skipped_hint.setWordWrap(True)
-        skipped_layout.addWidget(self.skipped_hint)
-        self.skipped = QListWidget()
-        self.skipped.setAlternatingRowColors(True)
-        self.skipped.setFixedHeight(180)
-        skipped_layout.addWidget(self.skipped)
-        self.tabs.addTab(skipped_page, glyph_icon("error", "#a84e44"), "Пропущено")
-        excluded_page = QWidget()
-        excluded_layout = QVBoxLayout(excluded_page)
-        excluded_layout.setContentsMargins(0, 0, 0, 0)
-        self.excluded_hint = QLabel()
-        self.excluded_hint.setWordWrap(True)
-        excluded_layout.addWidget(self.excluded_hint)
-        self.excluded = QListWidget()
-        self.excluded.setAlternatingRowColors(True)
-        self.excluded.setFixedHeight(180)
-        excluded_layout.addWidget(self.excluded)
-        self.tabs.addTab(excluded_page, glyph_icon("remove", "#a84e44"), "Исключено")
-        layout.addWidget(self.tabs)
-
-    def show_catalog(self, catalog: CatalogResult) -> None:
-        fill_product_table(self.table, catalog.products)
-        price_periods = dict(catalog.price_periods)
-        for row, product in enumerate(catalog.products):
-            if period := price_periods.get(product.plu):
-                item = self.table.item(row, 2)
-                if item is not None:
-                    item.setToolTip(f"Цена действует с {period}")
-        notices = catalog.summary
-        issue_lines = [
-            *notices.skipped,
-            *(issue.message() for issue in notices.warnings),
-        ]
-        skipped_count, warning_count = len(notices.skipped), len(notices.warnings)
-        summary = f"К выгрузке: {len(catalog.products)}. Пропущено: {skipped_count}."
-        if catalog.excluded:
-            summary += f" Исключено вручную: {len(catalog.excluded)}."
-        if catalog.inactive_exclusions:
-            summary += (
-                f" Исключений вне текущего отбора: {catalog.inactive_exclusions}."
-            )
-        if overview := warning_overview(notices):
-            summary += " " + overview
-        self.skipped.clear()
-        self.skipped.addItems(issue_lines)
-        for index, line in enumerate(issue_lines):
-            item = self.skipped.item(index)
-            if item is not None:
-                item.setToolTip(line)
-        self.skipped.setVisible(bool(issue_lines))
-        if issue_lines:
-            details = []
-            if skipped_count:
-                details.append(
-                    f"Пропущено товаров: {skipped_count}. "
-                    "Их прежние данные на весах сохранятся."
-                )
-            if warning_count:
-                details.append(f"Предупреждений: {warning_count}.")
-            self.skipped_hint.setText(" ".join(details))
-        else:
-            self.skipped_hint.setText("Пропущенных товаров нет.")
-        self.excluded.clear()
-        self.excluded.addItems(list(catalog.excluded))
-        self.excluded.setVisible(bool(catalog.excluded))
-        excluded_hint = (
-            f"Исключено вручную товаров: {len(catalog.excluded)}. "
-            "Они не отправляются на весы; их прежние данные на весах сохранятся."
-            if catalog.excluded
-            else "Исключённых вручную товаров нет."
-        )
-        if catalog.inactive_exclusions:
-            excluded_hint += (
-                " Исключений вне текущего отбора: "
-                f"{catalog.inactive_exclusions}. Они не входят в текущую выборку "
-                "и не перечисляются."
-            )
-        self.excluded_hint.setText(excluded_hint)
-        self.tabs.setTabText(0, f"К выгрузке ({len(catalog.products)})")
-        skipped_tab = (
-            f"Пропущено ({len(issue_lines)})"
-            if not warning_count
-            else f"Пропущено ({skipped_count}) · предупреждений: {warning_count}"
-        )
-        self.tabs.setTabText(1, skipped_tab)
-        self.tabs.setTabText(2, f"Исключено ({len(catalog.excluded)})")
-        self.tabs.setCurrentIndex(0)
-        self.summary.setText(summary)
+from .price_policy_fields import ALLOW_ZERO_PRICE_HELP as ALLOW_ZERO_PRICE_HELP
+from .price_policy_fields import LEGACY_ZERO_LABEL as LEGACY_ZERO_LABEL
+from .price_policy_fields import MISSING_SKU_HELP as MISSING_SKU_HELP
+from .price_policy_fields import ZERO_PRICE_HELP as ZERO_PRICE_HELP
+from .price_policy_fields import PricePolicyFields as PricePolicyFields
+from .profile_wizard_form import ProfileWizardForm
 
 
 def set_options(
@@ -376,7 +68,7 @@ def selected(combo: QComboBox) -> str:
     return value if isinstance(value, str) else ""
 
 
-class ProfileWizard(QWidget):
+class ProfileWizard(ProfileWizardForm):
     preview_requested = Signal()
     products_requested = Signal()
     groups_requested = Signal()
@@ -400,279 +92,20 @@ class ProfileWizard(QWidget):
         self._fixed_source_conflict = False
         self.source_id = ""
         self.source_title = ""
-        stages = QVBoxLayout(self)
-        stages.setContentsMargins(0, 0, 0, 0)
-        source_panel = QWidget()
-        source_layout = QHBoxLayout(source_panel)
-        source_layout.setContentsMargins(0, 0, 0, 0)
-        self.source_label = QLabel()
-        self.source_label.setObjectName("wizardSourceLabel")
-        self.source_label.setTextFormat(Qt.TextFormat.PlainText)
-        self.source_label.setWordWrap(True)
-        source_layout.addWidget(self.source_label, 1)
-        self.open_source = icon_button("Открыть в 1С", "source", "secondaryButton")
-        self.open_source.setObjectName("wizardOpenSourceButton")
-        self.open_source.setToolTip(
-            "Открыть вкладку «1С» и выбрать источник и сопоставление полей "
-            "этого ассортимента."
-        )
+        self._build_form()
+        self._connect_signals()
+
+    def _connect_signals(self) -> None:
         self.open_source.clicked.connect(self.open_source_requested.emit)
-        self.open_source.hide()
-        source_layout.addWidget(self.open_source)
-        self.source_change = icon_button(
-            "Сменить источник или сопоставление…", "source"
-        )
-        self.source_change.setObjectName("wizardSourceChangeButton")
-        self.source_change.setToolTip(
-            "Загрузить поля другого источника 1С или сопоставления полей. "
-            "Выбранные товары и отборы цен будут сброшены, результат "
-            "потребуется проверить заново."
-        )
         self.source_change.clicked.connect(self.source_change_requested.emit)
-        source_layout.addWidget(self.source_change)
-        source_panel.hide()
-        self.source_panel = source_panel
-        stages.addWidget(source_panel)
-        self.mapping_context = QLabel()
-        self.mapping_context.setObjectName("wizardMappingContext")
-        self.mapping_context.setTextFormat(Qt.TextFormat.PlainText)
-        self.mapping_context.setWordWrap(True)
-        self.mapping_context.hide()
-        stages.addWidget(self.mapping_context)
-        self.fixed_warning = QLabel()
-        self.fixed_warning.setObjectName("inlineError")
-        self.fixed_warning.setWordWrap(True)
-        self.fixed_warning.hide()
-        stages.addWidget(self.fixed_warning)
-        self.mapping = QWidget()
-        stages.addWidget(self.mapping)
-        layout = QVBoxLayout(self.mapping)
-        layout.setContentsMargins(0, 0, 0, 0)
-        intro = QLabel(
-            "Выберите товары и вид цены. Перед сохранением проверьте результат."
-        )
-        intro.setWordWrap(True)
-        layout.addWidget(intro)
-        form = self._form()
-        self.profile_name = QLineEdit()
-        self.profile_name.setAccessibleName("Название ассортимента")
-        self.catalog = QComboBox()
-        self.goods: dict[str, QComboBox] = {}
-        form.addRow("Название ассортимента", self.profile_name)
-        layout.addLayout(form)
-        self.fixed_filters = QWidget()
-        self.fixed_filters_layout = QVBoxLayout(self.fixed_filters)
-        self.fixed_filters_layout.setContentsMargins(0, 0, 0, 0)
-        self.fixed_filters.hide()
-        layout.addWidget(self.fixed_filters)
-        technical = QWidget()
-        self.technical = technical
-        technical_layout = QVBoxLayout(technical)
-        technical_layout.setContentsMargins(0, 0, 0, 0)
-        technical_form = self._form()
-        technical_form.addRow("Справочник товаров", self.catalog)
-        self.use_sku = QCheckBox("Брать ПЛУ и код этикетки из SKU УНФ")
-        technical_form.addRow(self.use_sku)
-        technical_layout.addLayout(technical_form)
-        self.sku_hint = QLabel("ПЛУ и код этикетки берутся из SKU УНФ.")
-        self.sku_hint.setWordWrap(True)
-        self.sku_hint.setObjectName("subtitle")
-        self.goods_mapping = icon_button("Поля товара", "prepare")
-        self.goods_mapping.setCheckable(True)
-        technical_layout.addWidget(self.goods_mapping)
-        goods = QWidget()
-        self.goods_widget = goods
-        goods_layout = QVBoxLayout(goods)
-        self.goods_layout = goods_layout
-        goods_layout.setContentsMargins(0, 0, 0, 0)
-        self.weight_panel = QWidget()
-        weight_form = self._form(self.weight_panel)
-        self.goods["weight"] = QComboBox()
-        weight_form.addRow("Признак весового товара", self.goods["weight"])
-        goods_form = self._form()
-        for key, title in (
-            ("plu", "Номер на весах (ПЛУ)"),
-            ("code", "Код товара для этикетки"),
-            ("name", "Название товара"),
-        ):
-            combo = QComboBox()
-            self.goods[key] = combo
-            goods_form.addRow(title, combo)
-        goods_layout.addWidget(self.weight_panel)
-        goods_layout.addLayout(goods_form)
-        self.goods_mapping.toggled.connect(goods.setVisible)
-        goods.hide()
-        technical_layout.addWidget(goods)
-        assortment_form = self._form()
-        self.assortment_mode = QComboBox()
-        self.assortment_mode.addItem("Все подходящие весовые товары", "all")
-        self.assortment_mode.addItem("Только отмеченные", "specific")
-        self.assortment_mode.addItem("Все по отбору, кроме выбранных", "exclude")
-        assortment_form.addRow("Что выгружать", self.assortment_mode)
-        layout.addLayout(assortment_form)
-        self.assortment_hint = QLabel()
-        self.assortment_hint.setWordWrap(True)
-        layout.addWidget(self.assortment_hint)
-        self.product_groups = ProductGroupFields()
         self.product_groups.load_requested.connect(self.groups_requested.emit)
         self.product_groups.changed.connect(self._groups_changed)
-        layout.addWidget(self.product_groups)
-        self.assortment_panel = QWidget()
-        panel = QVBoxLayout(self.assortment_panel)
-        panel.setContentsMargins(0, 0, 0, 0)
-        search_row = QHBoxLayout()
-        self.product_search = QLineEdit()
-        self.product_search.setAccessibleName("Поиск товаров в ассортименте")
-        self.product_search.setPlaceholderText("Поиск по названию или идентификатору")
-        self.load_products = icon_button("Загрузить товары", "export")
         self.load_products.clicked.connect(self._request_products)
-        search_row.addWidget(self.product_search, 1)
-        search_row.addWidget(self.load_products)
-        panel.addLayout(search_row)
-        self.only_marked = QCheckBox("Только отмеченные")
-        self.only_marked.setToolTip(
-            "Показывать в списке только отмеченные товары, включая недоступные "
-            "в текущем списке."
-        )
-        panel.addWidget(self.only_marked)
-        self.product_list = QListWidget()
-        self.product_list.setAlternatingRowColors(True)
-        self.product_list.setFixedHeight(220)
         self.product_list.itemChanged.connect(self._product_checked)
-        panel.addWidget(self.product_list)
-        self.product_count = QLabel()
-        self.product_count.setWordWrap(True)
-        panel.addWidget(self.product_count)
-        self.assortment_panel.hide()
-        layout.addWidget(self.assortment_panel)
-
-        price_section = QGroupBox("Цена за кг")
-        price_layout = QVBoxLayout(price_section)
-        self.price_mode_panel = QWidget()
-        price_source = self._form(self.price_mode_panel)
-        self.price_mode = QComboBox()
-        self.price_mode.addItems(["Цена в карточке товара", "Отдельный набор цен"])
-        price_source.addRow("Источник цены", self.price_mode)
-        price_layout.addWidget(self.price_mode_panel)
-
-        self.inline = QWidget()
-        self.inline_price = QComboBox()
-        self._form(self.inline).addRow("Поле с ценой", self.inline_price)
-        price_layout.addWidget(self.inline)
-
-        self.separate = QWidget()
-        self.separate_form = self._form(self.separate)
-        self.register = QComboBox()
-        self.price_kind = QComboBox()
-        self.external: dict[str, QComboBox] = {}
-        self.separate_form.addRow("Набор цен", self.register)
-        self.separate_form.addRow("Вид цены", self.price_kind)
-        self.kind_hint = QLabel()
-        self.kind_hint.setWordWrap(True)
-        self.separate_form.addRow(self.kind_hint)
-        self.latest_price = QCheckBox("Брать последнюю цену на текущую дату")
-        self.separate_form.addRow(self.latest_price)
-        self.price_technical = QWidget()
-        price_settings = QVBoxLayout(self.price_technical)
-        price_settings.setContentsMargins(0, 0, 0, 0)
-        self.price_mapping = icon_button("Поля набора цен", "prepare")
-        self.price_mapping.setCheckable(True)
-        price_settings.addWidget(self.price_mapping)
-        price_fields = QWidget()
-        external_fields = self._form(price_fields)
-        for key, title in (
-            ("product_key", "Ключ товара в справочнике"),
-            ("price_product_key", "Ссылка на товар в ценах"),
-            ("price_value", "Поле с ценой"),
-        ):
-            combo = QComboBox()
-            self.external[key] = combo
-            external_fields.addRow(title, combo)
-        price_settings.addWidget(price_fields)
-        self.price_mapping.toggled.connect(price_fields.setVisible)
-        price_fields.hide()
-        technical_layout.addWidget(self.price_technical)
-        price_layout.addWidget(self.separate)
-        layout.addWidget(price_section)
-        rules = QGroupBox("Правила выгрузки")
-        self.price_policies = PricePolicyFields()
-        QVBoxLayout(rules).addWidget(self.price_policies)
-        layout.addWidget(rules)
-
-        self.shorten_names = QCheckBox(
-            f"Сокращать названия длиннее {LABEL_NAME_LENGTH} символов для этикеток"
-        )
-        layout.addWidget(self.shorten_names)
-        layout.addWidget(self.sku_hint)
-        self.advanced_button = icon_button("Расширенные настройки", "settings")
-        self.advanced_button.setCheckable(True)
-        layout.addWidget(self.advanced_button)
-        self.advanced = QWidget()
-        advanced_layout = QVBoxLayout(self.advanced)
-        advanced_layout.setContentsMargins(0, 0, 0, 0)
-        advanced_layout.addWidget(technical)
-        advanced = self._form()
-        self.advanced_form = advanced
-        advanced_layout.addLayout(advanced)
-        self.custom_goods = QLineEdit()
-        self.custom_goods.setPlaceholderText("Вместо автоматического отбора")
-        advanced.addRow("Отбор товаров OData", self.custom_goods)
-        self.custom_prices = QLineEdit()
-        advanced.addRow("Дополнительный отбор цен OData", self.custom_prices)
-        self.exchange_rule = QLineEdit()
-        self.exchange_rule.setPlaceholderText("UUID правила обмена для старых профилей")
-        self.exchange_rule_label = QLabel("Правило обмена УНФ")
-        advanced.addRow(self.exchange_rule_label, self.exchange_rule)
-        layout.addWidget(self.advanced)
-        self.advanced.hide()
-        self.advanced_button.toggled.connect(self.advanced.setVisible)
-
-        self.navigation = ActionRow()
-        controls = self.navigation.controls
-        preview = icon_button("Проверить ассортимент", "view", "primaryButton")
-        preview.clicked.connect(self.preview_requested.emit)
-        self.next = preview
-        controls.addWidget(preview)
-
-        self.confirm = icon_button("Сохранить ассортимент", "save", "primaryButton")
-        self.confirm.setEnabled(False)
+        self.next.clicked.connect(self.preview_requested.emit)
         self.confirm.clicked.connect(self.profile_confirmed.emit)
-        self.confirm.hide()
-        controls.addWidget(self.confirm)
-        self.back = icon_button("Назад", "back")
         self.back.clicked.connect(self.invalidate)
-        self.back.hide()
-        secondary = QHBoxLayout()
-        secondary.addWidget(self.back)
-        cancel = icon_button("Отмена", "back")
-        cancel.clicked.connect(self.cancelled.emit)
-        secondary.addWidget(cancel)
-        controls.addLayout(secondary)
-
-        self.result = QWidget()
-        results = QVBoxLayout(self.result)
-        results.setContentsMargins(0, 0, 0, 0)
-        heading = QLabel("Сверьте ПЛУ, код для этикетки и цену за кг")
-        heading.setWordWrap(True)
-        results.addWidget(heading)
-        self.review_sources = QLabel()
-        self.review_sources.setTextFormat(Qt.TextFormat.PlainText)
-        self.review_sources.setWordWrap(True)
-        self.review_sources.setObjectName("subtitle")
-        results.addWidget(self.review_sources)
-        self.preview = CatalogPreview()
-        self.summary = self.preview.summary
-        self.table = self.preview.table
-        self.skipped_hint = self.preview.skipped_hint
-        self.skipped = self.preview.skipped
-        self.preview_tabs = self.preview.tabs
-        results.addWidget(self.preview)
-        self.agreed = QCheckBox("ПЛУ, код для этикетки и цена совпадают")
-        results.addWidget(self.agreed)
-        self.agreed.toggled.connect(self.confirm.setEnabled)
-        self.result.hide()
-        stages.addWidget(self.result)
-
+        self.cancel_button.clicked.connect(self.cancelled.emit)
         self.catalog.currentIndexChanged.connect(self._catalog_changed)
         self.register.currentIndexChanged.connect(self._register_changed)
         self.price_mode.currentIndexChanged.connect(self._mode_changed)
@@ -697,13 +130,6 @@ class ProfileWizard(QWidget):
             combo.currentIndexChanged.connect(self.invalidate)
         for field in (self.profile_name, self.custom_goods, self.custom_prices):
             field.textChanged.connect(self.invalidate)
-
-    @staticmethod
-    def _form(parent: QWidget | None = None) -> QFormLayout:
-        form = QFormLayout(parent)
-        form.setContentsMargins(0, 0, 0, 0)
-        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
-        return form
 
     @staticmethod
     def _text(value: object) -> str:

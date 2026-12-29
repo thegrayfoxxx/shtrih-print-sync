@@ -338,8 +338,8 @@ def test_retry_selects_only_failed_scales(
         ]
         assert visible_windows == [window]
 
-        page._auth_password.setText("test-password")
-        page._auth_button.click()
+        page.auth._auth_password.setText("test-password")
+        page.auth._auth_button.click()
         assert [page._tabs.tabText(index) for index in range(page._tabs.count())] == [
             "1С",
             "Ассортимент",
@@ -347,38 +347,40 @@ def test_retry_selects_only_failed_scales(
             "Обслуживание",
         ]
         page._tabs.setCurrentIndex(page._scales_tab)
-        page._open_scale_form(None)
-        assert not page._scale_advanced_button.isChecked()
-        assert not page._scale_batch.isVisible()
-        assert page._scale_transport.currentData() == "udp"
-        assert not page._scale_batch.isChecked()
-        assert not page._scale_fast_load.isChecked()
-        assert not page._scale_lookup_new_only.isChecked()
-        assert page._scale_udp_read_retries.isEnabled()
-        assert page._scale_udp_read_retries.currentData() == 1
-        page._cancel_scale()
-        page._open_scale_form("front")
-        page._scale_advanced_button.click()
-        assert page._scale_batch.isVisible()
-        page._scale_udp_read_retries.setCurrentIndex(
-            page._scale_udp_read_retries.findData(3)
+        page.scales._open_scale_form(None)
+        assert not page.scales._scale_advanced_button.isChecked()
+        assert not page.scales._scale_batch.isVisible()
+        assert page.scales._scale_transport.currentData() == "udp"
+        assert not page.scales._scale_batch.isChecked()
+        assert not page.scales._scale_fast_load.isChecked()
+        assert not page.scales._scale_lookup_new_only.isChecked()
+        assert page.scales._scale_udp_read_retries.isEnabled()
+        assert page.scales._scale_udp_read_retries.currentData() == 1
+        page.scales._cancel_scale()
+        page.scales._open_scale_form("front")
+        page.scales._scale_advanced_button.click()
+        assert page.scales._scale_batch.isVisible()
+        page.scales._scale_udp_read_retries.setCurrentIndex(
+            page.scales._scale_udp_read_retries.findData(3)
         )
-        page._scale_transport.setCurrentIndex(page._scale_transport.findData("driver"))
-        assert not page._scale_udp_read_retries.isEnabled()
-        page._scale_edits["timeout"].setText("2.5")
-        page._scale_batch.setChecked(True)
-        page._scale_fast_load.setChecked(True)
-        assert page._scale_fast_load_warning.isVisible()
-        assert "взвешивание и печать" in page._scale_fast_load_warning.text()
-        page._scale_lookup_new_only.setChecked(True)
-        assert not page._scale_verify_messages.isEnabled()
-        assert page._scale_verify_messages.isChecked()
-        page._scale_upload_descriptions.setChecked(True)
-        assert page._scale_verify_messages.isEnabled()
-        page._scale_verify_messages.setChecked(False)
-        page._scale_upload_descriptions.setChecked(False)
-        assert not page._scale_verify_messages.isEnabled()
-        page._save_scale()
+        page.scales._scale_transport.setCurrentIndex(
+            page.scales._scale_transport.findData("driver")
+        )
+        assert not page.scales._scale_udp_read_retries.isEnabled()
+        page.scales._scale_edits["timeout"].setText("2.5")
+        page.scales._scale_batch.setChecked(True)
+        page.scales._scale_fast_load.setChecked(True)
+        assert page.scales._scale_fast_load_warning.isVisible()
+        assert "взвешивание и печать" in page.scales._scale_fast_load_warning.text()
+        page.scales._scale_lookup_new_only.setChecked(True)
+        assert not page.scales._scale_verify_messages.isEnabled()
+        assert page.scales._scale_verify_messages.isChecked()
+        page.scales._scale_upload_descriptions.setChecked(True)
+        assert page.scales._scale_verify_messages.isEnabled()
+        page.scales._scale_verify_messages.setChecked(False)
+        page.scales._scale_upload_descriptions.setChecked(False)
+        assert not page.scales._scale_verify_messages.isEnabled()
+        page.scales._save_scale()
         saved = parse_settings(storage.read()).scales["front"]
         assert saved.transport is ScaleTransport.DRIVER
         assert saved.timeout == 2.5
@@ -388,29 +390,29 @@ def test_retry_selects_only_failed_scales(
         assert saved.udp_read_retries == 3
         assert saved.upload_descriptions is False
         assert saved.verify_messages is False
-        page._open_scale_form("front")
-        assert not page._scale_advanced_button.isChecked()
-        assert not page._scale_batch.isVisible()
-        assert page._scale_batch.isChecked()
-        assert page._scale_fast_load.isChecked()
-        assert page._scale_lookup_new_only.isChecked()
-        assert page._scale_udp_read_retries.currentData() == 3
-        assert not page._scale_udp_read_retries.isEnabled()
-        page._scale_upload_descriptions.setChecked(True)
-        assert page._scale_verify_messages.isEnabled()
-        assert not page._scale_verify_messages.isChecked()
-        page._scale_upload_descriptions.setChecked(False)
-        page._scale_fast_load.setChecked(False)
+        page.scales._open_scale_form("front")
+        assert not page.scales._scale_advanced_button.isChecked()
+        assert not page.scales._scale_batch.isVisible()
+        assert page.scales._scale_batch.isChecked()
+        assert page.scales._scale_fast_load.isChecked()
+        assert page.scales._scale_lookup_new_only.isChecked()
+        assert page.scales._scale_udp_read_retries.currentData() == 3
+        assert not page.scales._scale_udp_read_retries.isEnabled()
+        page.scales._scale_upload_descriptions.setChecked(True)
+        assert page.scales._scale_verify_messages.isEnabled()
+        assert not page.scales._scale_verify_messages.isChecked()
+        page.scales._scale_upload_descriptions.setChecked(False)
+        page.scales._scale_fast_load.setChecked(False)
         assert page.dirty
-        page._save_scale()
+        page.scales._save_scale()
         assert not parse_settings(storage.read()).scales["front"].fast_load
-        page._scale_diagnose.click()
-        assert page._scale_diagnostics.isVisible()
-        page._diagnostic_plu.setText("42")
-        page._run_scale_diagnostics()
+        page.scales._scale_diagnose.click()
+        assert page.scales._scale_diagnostics.isVisible()
+        page.scales._diagnostic_plu.setText("42")
+        page.scales._run_scale_diagnostics()
         wait_for(lambda: not window.settings_busy)
-        assert "ПЛУ 42 прочитан" in page._diagnostic_output.toPlainText()
-        page._diagnostic_copy.click()
+        assert "ПЛУ 42 прочитан" in page.scales._diagnostic_output.toPlainText()
+        page.scales._diagnostic_copy.click()
         assert "Канал: driver" in qt.clipboard().text()
         assert "test-secret" not in qt.clipboard().text()
 
@@ -432,26 +434,26 @@ def test_retry_selects_only_failed_scales(
             planning.setattr(
                 "shtrih_print_sync.ui.settings.operations.plan_scales", plan_scales
             )
-            page._select_key(page._scale_list, "back")
-            assert page._scale_plan.isEnabled()
-            page._scale_plan.click()
-            wait_for(lambda: page._write_plan_dialog.isVisible())
-            text = page._write_plan_output.toPlainText()
+            page._select_key(page.scales._scale_list, "back")
+            assert page.scales._scale_plan.isEnabled()
+            page.scales._scale_plan.click()
+            wait_for(lambda: page.scales._write_plan_dialog.isVisible())
+            text = page.scales._write_plan_output.toPlainText()
             assert "back — план записи без изменения весов" in text
             assert "119,90 → 129,90 ₽/кг" in text
-            page._write_plan_dialog.accept()
+            page.scales._write_plan_dialog.accept()
         page._tabs.setCurrentIndex(page._source_tab)
-        page._source_button.click()
-        page._source_url.setText("https://example.com/a/sbm/new")
+        page.sources._source_button.click()
+        page.sources._source_url.setText("https://example.com/a/sbm/new")
         assert page.dirty
 
         window.nav_buttons[0].click()
         assert window.pages.currentWidget() is app
         window.nav_buttons[2].click()
         assert page._auth_panel.isVisible()
-        page._auth_password.setText("test-password")
-        page._auth_button.click()
-        assert page._source_url.text() == "https://example.com/a/sbm/new"
+        page.auth._auth_password.setText("test-password")
+        page.auth._auth_button.click()
+        assert page.sources._source_url.text() == "https://example.com/a/sbm/new"
         assert not window.close()
         assert window.close_notice.isVisible()
         assert [widget for widget in qt.topLevelWidgets() if widget.isVisible()] == [
@@ -806,8 +808,8 @@ def test_long_catalog_report_is_scrollable_without_blocking_navigation(
     try:
         window.nav_buttons[2].click()
         page = window.settings
-        page._auth_password.setText("test-password")
-        page._auth_button.click()
+        page.auth._auth_password.setText("test-password")
+        page.auth._auth_button.click()
         report = "\n".join(f"Товар №{index}: не найден SKU." for index in range(40))
         page._show_read_error(report)
         qt.processEvents()
@@ -1110,23 +1112,25 @@ def test_unf_wizard_previews_selected_price_before_saving(
             assert window.exchange.setup_section == "source"
             window.exchange.settings_button.click()
             page = window.settings
-            page._auth_password.setText("test-password")
-            page._auth_confirm.setText("test-password")
-            page._auth_button.click()
+            page.auth._auth_password.setText("test-password")
+            page.auth._auth_confirm.setText("test-password")
+            page.auth._auth_button.click()
             assert "1С: Не настроено" in page._setup_route.text()
-            page._source_button.click()
-            page._source_url.setText(f"http://127.0.0.1:{server.server_port}/demo")
-            page._source_user.setText("reader")
-            page._source_password.setText("test-secret")
-            assert page._source_timezone.text() == "Europe/Moscow"
-            page._source_timezone.clear()
-            page._source_check.click()
+            page.sources._source_button.click()
+            page.sources._source_url.setText(
+                f"http://127.0.0.1:{server.server_port}/demo"
+            )
+            page.sources._source_user.setText("reader")
+            page.sources._source_password.setText("test-secret")
+            assert page.sources._source_timezone.text() == "Europe/Moscow"
+            page.sources._source_timezone.clear()
+            page.sources._source_check.click()
             wait_for(lambda: not window.settings_busy)
             assert page._tabs.currentIndex() == page._source_tab
-            assert page._wizard.isHidden()
+            assert page.profiles._wizard.isHidden()
             assert not storage.path.exists()
-            assert "1С отвечает" in page._connection_result.text()
-            page._save_source()
+            assert "1С отвечает" in page.sources._connection_result.text()
+            page.sources._save_source()
             assert "1С: Проверено" in page._setup_route.text()
             raw_settings = storage.read()
             assert "source" not in raw_settings
@@ -1142,16 +1146,23 @@ def test_unf_wizard_previews_selected_price_before_saving(
                 == "Europe/Moscow"
             )
             assert window.exchange.setup_section == "source"
-            page._mapping_add.click()
+            page.sources._mapping_add.click()
             wait_for(
-                lambda: page._mapping_dialog is not None and not window.settings_busy
+                lambda: (
+                    page.sources._mapping_dialog is not None
+                    and not window.settings_busy
+                )
             )
-            mapping_dialog = page._mapping_dialog
+            mapping_dialog = page.sources._mapping_dialog
             assert mapping_dialog is not None
             mapping_dialog.title_edit.setText("Основные поля")
             mapping_dialog.price_mode.setCurrentIndex(1)
             mapping_dialog.save_button.click()
-            wait_for(lambda: page._mapping_dialog is None and not window.settings_busy)
+            wait_for(
+                lambda: (
+                    page.sources._mapping_dialog is None and not window.settings_busy
+                )
+            )
             raw_settings = storage.read()
             raw_mappings = section(raw_settings.get("mappings"), "mappings")
             [(mapping_id, expected_mapping)] = raw_mappings.items()
@@ -1172,9 +1183,9 @@ def test_unf_wizard_previews_selected_price_before_saving(
             assert window.exchange.setup_section == "profiles"
             page.open_section("profiles")
             monkeypatch.setattr(page.profiles, "_choose_source", lambda *_: source_id)
-            page._profile_wizard_button.click()
+            page.profiles._profile_wizard_button.click()
             wait_for(lambda: not window.settings_busy)
-            wizard = page._wizard
+            wizard = page.profiles._wizard
             assert wizard.isVisible()
             window.resize(660, 360)
             assert_visible_button(wizard.next)
@@ -1279,7 +1290,7 @@ def test_unf_wizard_previews_selected_price_before_saving(
                 and saved.prices.filter == expected_price_filter
                 and saved.prices.skip_wrong_unit
             )
-            page._profile_edit_button.click()
+            page.profiles._profile_edit_button.click()
             wait_for(lambda: not window.settings_busy)
             assert wizard.isVisible()
             assert policies.missing.currentData() == "skip"
@@ -1294,7 +1305,7 @@ def test_unf_wizard_previews_selected_price_before_saving(
                 dialog.setattr(
                     QMessageBox, "question", lambda *args: QMessageBox.StandardButton.No
                 )
-                page._request_cancel_wizard()
+                page.profiles._request_cancel_wizard()
             assert wizard.isVisible()
             assert wizard.profile_name.text() == "Фрукты для кассы"
             wizard.next.click()
@@ -1305,7 +1316,7 @@ def test_unf_wizard_previews_selected_price_before_saving(
             assert edited_saved.title == "Фрукты для кассы"
             assert edited_saved.mapping_id == mapping_id
             assert "Ассортимент: Проверено" in page._setup_route.text()
-            page._profile_copy.click()
+            page.profiles._profile_copy.click()
             profiles = parse_settings(storage.read()).profiles
             (copy_id,) = profiles.keys() - {key}
             assert profiles[copy_id] == replace(
@@ -1316,16 +1327,16 @@ def test_unf_wizard_previews_selected_price_before_saving(
                 mapping_id: expected_mapping
             }
             assert "Ассортимент: Сохранено" in page._setup_route.text()
-            page._open_profile_form(copy_id)
-            assert page._profile_mapping.currentData() == mapping_id
-            manual_policies = page._profile_price_policies
+            page.profiles._open_profile_form(copy_id)
+            assert page.profiles._profile_mapping.currentData() == mapping_id
+            manual_policies = page.profiles._profile_price_policies
             assert manual_policies.missing.currentData() == "skip"
             assert manual_policies.allow_zero.isChecked()
             assert manual_policies.wrong_unit.currentData() == "skip"
             manual_policies.missing.setCurrentIndex(
                 manual_policies.missing.findData("stop")
             )
-            page._save_profile()
+            page.profiles._save_profile()
             manual = parse_settings(storage.read()).profiles[copy_id]
             assert manual.missing_price is MissingPrice.STOP
             assert manual.allow_zero_price
@@ -1333,17 +1344,17 @@ def test_unf_wizard_previews_selected_price_before_saving(
             assert manual.mapping_id == mapping_id
             assert manual.prices is not None and manual.prices.skip_wrong_unit
             page.open_section("source")
-            page._select_key(page._mapping_list, mapping_id)
-            assert page._mapping_delete.isEnabled()
+            page._select_key(page.sources._mapping_list, mapping_id)
+            assert page.sources._mapping_delete.isEnabled()
             with monkeypatch.context() as dialog:
                 dialog.setattr(
                     QMessageBox,
                     "question",
                     lambda *args: QMessageBox.StandardButton.Yes,
                 )
-                page._mapping_delete.click()
-            assert "использу" in page._mapping_error.text()
-            assert "Фрукты для кассы" in page._mapping_error.text()
+                page.sources._mapping_delete.click()
+            assert "использу" in page.sources._mapping_error.text()
+            assert "Фрукты для кассы" in page.sources._mapping_error.text()
             assert section(storage.read().get("mappings"), "mappings") == {
                 mapping_id: expected_mapping
             }
@@ -1377,42 +1388,44 @@ def test_admin_manages_scale_groups_without_removing_member_scales(
     try:
         window.nav_buttons[2].click()
         page = window.settings
-        page._auth_password.setText("test-password")
-        page._auth_button.click()
+        page.auth._auth_password.setText("test-password")
+        page.auth._auth_button.click()
         page._tabs.setCurrentIndex(page._scales_tab)
-        assert page._scale_groups_button.isEnabled()
-        page._scale_groups_button.click()
-        assert page._scale_groups_dialog.isVisible()
-        page._scale_group_name.setText("Прилавок")
+        assert page.scales._scale_groups_button.isEnabled()
+        page.scales._scale_groups_button.click()
+        assert page.scale_groups._scale_groups_dialog.isVisible()
+        page.scale_groups._scale_group_name.setText("Прилавок")
         for key in ("front", "off"):
-            page._scale_group_member_boxes[key].setChecked(True)
-        page._scale_group_save.click()
+            page.scale_groups._scale_group_member_boxes[key].setChecked(True)
+        page.scale_groups._scale_group_save.click()
         (group_id,) = parse_settings(storage.read()).scale_groups
         assert window.exchange.scale_group.findData(group_id) > 0
 
-        page._scale_group_name.setText("Зал")
-        page._scale_group_save.click()
+        page.scale_groups._scale_group_name.setText("Зал")
+        page.scale_groups._scale_group_save.click()
         group = parse_settings(storage.read()).scale_groups[group_id]
         assert group.name == "Зал"
         assert group.members == ("front", "off")
 
-        page._scale_group_new.click()
-        page._scale_group_name.setText("зал")
-        page._scale_group_save.click()
-        assert "название уже используется" in page._scale_group_error.text()
+        page.scale_groups._scale_group_new.click()
+        page.scale_groups._scale_group_name.setText("зал")
+        page.scale_groups._scale_group_save.click()
+        assert (
+            "название уже используется" in page.scale_groups._scale_group_error.text()
+        )
         assert list(parse_settings(storage.read()).scale_groups) == [group_id]
 
-        page._scale_groups_dialog.accept()
+        page.scale_groups._scale_groups_dialog.accept()
         monkeypatch.setattr(page, "_confirm_removal", lambda _message: True)
-        page._select_key(page._scale_list, "off")
-        page._remove_scale()
+        page._select_key(page.scales._scale_list, "off")
+        page.scales._remove_scale()
         assert parse_settings(storage.read()).scale_groups[group_id].members == (
             "front",
         )
 
-        page._scale_groups_button.click()
-        page._select_key(page._scale_group_list, group_id)
-        page._scale_group_delete.click()
+        page.scales._scale_groups_button.click()
+        page._select_key(page.scale_groups._scale_group_list, group_id)
+        page.scale_groups._scale_group_delete.click()
         saved = parse_settings(storage.read())
         assert not saved.scale_groups
         assert list(saved.scales) == ["front"]
@@ -1519,29 +1532,33 @@ def test_admin_multiple_sku_defaults_save_and_invalidate_check(
     try:
         window.nav_buttons[2].click()
         page = window.settings
-        page._auth_password.setText("test-password")
-        page._auth_button.click()
+        page.auth._auth_password.setText("test-password")
+        page.auth._auth_button.click()
         page.open_section("profiles")
-        page._open_profile_form("retail")
-        option = page._profile_price_policies.multiple_sku
+        page.profiles._open_profile_form("retail")
+        option = page.profiles._profile_price_policies.multiple_sku
         assert option.isVisible() and option.currentData() == "assigned"
-        page._checked_profiles.add("retail")
+        page.service.checked_profiles.add("retail")
         option.setCurrentIndex(option.findData("stop"))
-        page._save_profile()
-        assert page._profile_form.isHidden(), page._profile_error.text()
-        assert "retail" not in page._checked_profiles
+        page.profiles._save_profile()
+        assert page.profiles._profile_form.isHidden(), (
+            page.profiles._profile_error.text()
+        )
+        assert "retail" not in page.service.checked_profiles
         assert parse_settings(storage.read()).profiles["retail"].multiple_sku == "stop"
-        page._open_profile_form("retail")
+        page.profiles._open_profile_form("retail")
         assert option.currentData() == "stop"
         option.setCurrentIndex(option.findData("assigned"))
-        page._cancel_profile()
-        page._open_profile_form(None)
-        page._profile_source.setCurrentIndex(page._profile_source.findData("shop"))
-        page._profile_mapping.setCurrentIndex(
-            page._profile_mapping.findData("shop_mapping")
+        page.profiles._cancel_profile()
+        page.profiles._open_profile_form(None)
+        page.profiles._profile_source.setCurrentIndex(
+            page.profiles._profile_source.findData("shop")
+        )
+        page.profiles._profile_mapping.setCurrentIndex(
+            page.profiles._profile_mapping.findData("shop_mapping")
         )
         assert option.isVisible() and option.currentData() == "stop"
-        page._cancel_profile()
+        page.profiles._cancel_profile()
     finally:
         window.close()
         window.deleteLater()
@@ -1573,17 +1590,17 @@ def test_admin_can_repair_invalid_timezone_type(tmp_path, monkeypatch, qt):
     try:
         window.nav_buttons[2].click()
         page = window.settings
-        page._auth_password.setText("test-password")
-        page._auth_button.click()
+        page.auth._auth_password.setText("test-password")
+        page.auth._auth_button.click()
         page.open_section("source")
-        page._select_key(page._source_list, "warehouse")
-        page._source_button.click()
-        assert page._source_timezone.isVisible()
-        assert page._source_timezone.text() != "Europe/Moscow"
-        page._save_source()
+        page._select_key(page.sources._source_list, "warehouse")
+        page.sources._source_button.click()
+        assert page.sources._source_timezone.isVisible()
+        assert page.sources._source_timezone.text() != "Europe/Moscow"
+        page.sources._save_source()
         assert storage.read() == config
-        page._source_timezone.setText("Asia/Omsk")
-        page._save_source()
+        page.sources._source_timezone.setText("Asia/Omsk")
+        page.sources._save_source()
         assert (
             parse_settings(storage.read()).sources["warehouse"].timezone == "Asia/Omsk"
         )
@@ -1613,36 +1630,36 @@ def test_admin_two_sources_show_labels_and_preview_uses_profile_source(
     try:
         window.nav_buttons[2].click()
         page = window.settings
-        page._auth_password.setText("test-password")
-        page._auth_button.click()
+        page.auth._auth_password.setText("test-password")
+        page.auth._auth_button.click()
         page.open_section("source")
 
         assert [
-            page._source_list.item(row).text()
-            for row in range(page._source_list.count())
+            page.sources._source_list.item(row).text()
+            for row in range(page.sources._source_list.count())
         ] == [
             "Магазин — https://shop.example.com/base",
             "Склад — https://warehouse.example.com/base",
         ]
-        page._select_key(page._source_list, "warehouse")
-        assert page._source_label.text() == (
+        page._select_key(page.sources._source_list, "warehouse")
+        assert page.sources._source_label.text() == (
             "Выбран: Склад — https://warehouse.example.com/base"
         )
-        page._source_button.click()
-        assert page._source_id_view.text() == "warehouse"
-        assert page._source_title_edit.text() == "Склад"
-        assert page._source_url.text() == "https://warehouse.example.com/base"
-        assert page._source_timezone.text() == "Europe/Moscow"
-        page._cancel_source()
+        page.sources._source_button.click()
+        assert page.sources._source_id_view.text() == "warehouse"
+        assert page.sources._source_title_edit.text() == "Склад"
+        assert page.sources._source_url.text() == "https://warehouse.example.com/base"
+        assert page.sources._source_timezone.text() == "Europe/Moscow"
+        page.sources._cancel_source()
 
-        page._select_key(page._source_list, "shop")
-        page._source_button.click()
-        assert page._source_id_view.text() == "shop"
-        assert page._source_title_edit.text() == "Магазин"
-        assert page._source_url.text() == "https://shop.example.com/base"
-        assert page._source_timezone.text() == "Europe/Moscow"
-        page._source_title_edit.setText("Магазин у дома")
-        page._save_source()
+        page._select_key(page.sources._source_list, "shop")
+        page.sources._source_button.click()
+        assert page.sources._source_id_view.text() == "shop"
+        assert page.sources._source_title_edit.text() == "Магазин"
+        assert page.sources._source_url.text() == "https://shop.example.com/base"
+        assert page.sources._source_timezone.text() == "Europe/Moscow"
+        page.sources._source_title_edit.setText("Магазин у дома")
+        page.sources._save_source()
         raw = storage.read()
         assert "source" not in raw
         raw_sources = section(raw.get("sources"), "sources")
@@ -1662,7 +1679,7 @@ def test_admin_two_sources_show_labels_and_preview_uses_profile_source(
         assert section(raw_profiles.get("stock"), "profiles.stock")["source"] == (
             "warehouse"
         )
-        assert page._source_list.item(0).text() == (
+        assert page.sources._source_list.item(0).text() == (
             "Магазин у дома — https://shop.example.com/base"
         )
 
@@ -1683,28 +1700,28 @@ def test_admin_two_sources_show_labels_and_preview_uses_profile_source(
             "shtrih_print_sync.ui.settings.operations.preview_catalog", preview
         )
         page.open_section("profiles")
-        page._select_key(page._source_list, "shop")
-        page._select_key(page._profile_list, "stock")
-        page._profile_open_source.click()
+        page._select_key(page.sources._source_list, "shop")
+        page._select_key(page.profiles._profile_list, "stock")
+        page.profiles._profile_open_source.click()
         assert page._tabs.currentIndex() == page._source_tab
-        assert page._selected_source_id() == "warehouse"
-        assert page._selected_mapping_id() == "warehouse_mapping"
+        assert page.sources._selected_source_id() == "warehouse"
+        assert page.sources._selected_mapping_id() == "warehouse_mapping"
         assert storage.read() == raw
 
         page.open_section("profiles")
-        page._open_profile_form("stock")
-        filter_edit = page._profile_edits["filter"]
+        page.profiles._open_profile_form("stock")
+        filter_edit = page.profiles._profile_edits["filter"]
         draft = "IsWeighted eq true and DeletionMark eq false"
         filter_edit.setText(draft)
-        page._profile_open_source_form.click()
+        page.profiles._profile_open_source_form.click()
         assert page._tabs.currentIndex() == page._source_tab
-        assert page._selected_mapping_id() == "warehouse_mapping"
+        assert page.sources._selected_mapping_id() == "warehouse_mapping"
         page._tabs.setCurrentIndex(page._profiles_tab)
         assert filter_edit.isVisible() and filter_edit.text() == draft
         assert storage.read() == raw
-        page._cancel_profile()
+        page.profiles._cancel_profile()
 
-        page._preview_button.click()
+        page.profiles._preview_button.click()
         wait_for(lambda: not window.settings_busy)
         assert preview_calls[-1] == (
             "https://warehouse.example.com/base",
@@ -1712,11 +1729,11 @@ def test_admin_two_sources_show_labels_and_preview_uses_profile_source(
             "warehouse-login",
             "warehouse-secret",
         )
-        assert page._preview_box.isVisible()
+        assert page.profiles._preview_box.isVisible()
 
-        page._select_key(page._source_list, "warehouse")
-        page._select_key(page._profile_list, "retail")
-        page._preview_button.click()
+        page._select_key(page.sources._source_list, "warehouse")
+        page._select_key(page.profiles._profile_list, "retail")
+        page.profiles._preview_button.click()
         wait_for(lambda: not window.settings_busy)
         assert preview_calls[-1] == (
             "https://shop.example.com/base",
@@ -1766,26 +1783,26 @@ def test_admin_scale_map_routes_saved_bindings_without_writes(
     try:
         window.nav_buttons[2].click()
         page = window.settings
-        page._auth_password.setText("test-password")
-        page._auth_button.click()
+        page.auth._auth_password.setText("test-password")
+        page.auth._auth_button.click()
         page.open_section("scales")
-        page._select_key(page._source_list, "warehouse")
-        assert page._selected_source_id() == "warehouse"
+        page._select_key(page.sources._source_list, "warehouse")
+        assert page.sources._selected_source_id() == "warehouse"
         page._map_button.click()
         assert page._tabs.currentIndex() == page._source_tab
-        assert page._selected_source_id() == "shop"
-        assert page._source_label.text() == (
+        assert page.sources._selected_source_id() == "shop"
+        assert page.sources._source_label.text() == (
             "Выбран: Магазин — https://shop.example.com/base"
         )
         planned: list[str | None] = []
         monkeypatch.setattr(
-            page,
+            page.scales,
             "_run_write_plan",
-            lambda: planned.append(page._selected_key(page._scale_list)),
+            lambda: planned.append(page._selected_key(page.scales._scale_list)),
         )
         page._map_button.click()
         assert page._tabs.currentIndex() == page._scales_tab
-        assert page._selected_key(page._scale_list) == "front"
+        assert page._selected_key(page.scales._scale_list) == "front"
         assert planned == ["front"]
         assert len(map_calls) == 2
         entries, parent = map_calls[0]
@@ -1851,21 +1868,21 @@ def test_mapping_check_waits_for_previous_read(tmp_path, monkeypatch, qt, scenar
     )
 
     def open_dialog():
-        page._show_mapping_form(
-            schema, "shop_mapping", "shop", page._mappings["shop_mapping"]
+        page.sources._show_mapping_form(
+            schema, "shop_mapping", "shop", page.service.mappings["shop_mapping"]
         )
-        dialog = page._mapping_dialog
+        dialog = page.sources._mapping_dialog
         assert dialog is not None
         return dialog
 
     def draft_status():
-        check = page._mapping_draft_check
+        check = page.sources._mapping_draft_check
         return check[0] if check is not None else None
 
     try:
         window.nav_buttons[2].click()
-        page._auth_password.setText("test-password")
-        page._auth_button.click()
+        page.auth._auth_password.setText("test-password")
+        page.auth._auth_button.click()
         monkeypatch.setattr(page, "_snapshot_secrets", lambda: lambda _: "test")
         dialog = open_dialog()
         original = dialog.title_edit.text()
@@ -1874,7 +1891,7 @@ def test_mapping_check_waits_for_previous_read(tmp_path, monkeypatch, qt, scenar
         assert page._running and dialog.title_edit.isEnabled()
         if scenario == "closed":
             dialog.reject()
-            assert page._mapping_dialog is None
+            assert page.sources._mapping_dialog is None
         else:
             dialog.title_edit.setText("Правка")
             if scenario == "reverted":
@@ -1884,11 +1901,11 @@ def test_mapping_check_waits_for_previous_read(tmp_path, monkeypatch, qt, scenar
             assert "Дождитесь" in dialog.sample_success.text()
             dialog.check_button.click()
             dialog.save_button.click()
-            assert page._mapping_dialog is dialog
+            assert page.sources._mapping_dialog is dialog
         gate.set()
         wait_for(lambda: not page._running)
         assert calls == [original]
-        assert not page._mapping_error.text()
+        assert not page.sources._mapping_error.text()
         assert not page._status.text()
         assert draft_status() is None
         if scenario == "closed":
@@ -1932,14 +1949,14 @@ def test_admin_scale_map_marks_mapping_check_stale_after_saved_field_change(
     try:
         window.nav_buttons[2].click()
         page = window.settings
-        page._auth_password.setText("test-password")
-        page._auth_button.click()
+        page.auth._auth_password.setText("test-password")
+        page.auth._auth_button.click()
         page._record_check("mapping_sample", "shop_mapping", ScaleMapCheckStatus.PASSED)
 
         def mapping_check():
             return next(
                 check
-                for check in page._scale_map_checks()["front"]
+                for check in page.scales._scale_map_checks()["front"]
                 if check.title == "Сопоставление полей"
             )
 
@@ -1947,10 +1964,10 @@ def test_admin_scale_map_marks_mapping_check_stale_after_saved_field_change(
         assert passed.status is ScaleMapCheckStatus.PASSED
         assert passed.timestamp
         changed = {
-            **section(page._mappings["shop_mapping"], "mappings.shop_mapping"),
+            **section(page.service.mappings["shop_mapping"], "mappings.shop_mapping"),
             "title": "Поля магазина (изменены)",
         }
-        page._persist(mappings={**page._mappings, "shop_mapping": changed})
+        page._persist(mappings={**page.service.mappings, "shop_mapping": changed})
         saved = section(
             section(storage.read().get("mappings"), "mappings")["shop_mapping"],
             "mappings.shop_mapping",
@@ -1992,10 +2009,13 @@ def test_admin_transfer_applies_only_after_credentials_and_confirmation(
     try:
         window.nav_buttons[2].click()
         page = window.settings
-        page._auth_password.setText("test-password")
-        page._auth_button.click()
+        page.auth._auth_password.setText("test-password")
+        page.auth._auth_button.click()
         page.open_section("transfer")
-        assert page._export_button.isVisible() and page._import_button.isVisible()
+        assert (
+            page.transfer._export_button.isVisible()
+            and page.transfer._import_button.isVisible()
+        )
         exchange_file = tmp_path / "transfer.json"
         monkeypatch.setattr(
             QFileDialog, "getSaveFileName", lambda *_: (str(exchange_file), "")
@@ -2003,7 +2023,7 @@ def test_admin_transfer_applies_only_after_credentials_and_confirmation(
         monkeypatch.setattr(
             QFileDialog, "getOpenFileName", lambda *_: (str(exchange_file), "")
         )
-        page._export_button.click()
+        page.transfer._export_button.click()
         payload = exchange_file.read_text(encoding="utf-8")
         exported = json.loads(payload)
         assert exported["version"] == 5
@@ -2018,7 +2038,7 @@ def test_admin_transfer_applies_only_after_credentials_and_confirmation(
 
         with monkeypatch.context() as dialog:
             dialog.setattr(page, "_secret_dialog", lambda *_: False)
-            page._import_button.click()
+            page.transfer._import_button.click()
         assert storage.read() == config
 
         def confirm(_title, message, fields, _action, apply) -> bool:
@@ -2026,12 +2046,12 @@ def test_admin_transfer_applies_only_after_credentials_and_confirmation(
             assert len(fields) == 3
             with pytest.raises(ValueError, match="от одной до четырёх цифр"):
                 apply(["new-user", "new-password", "not digits"])
-            assert storage.read() == config and not page._pending
+            assert storage.read() == config and not page.service.pending
             apply(["new-user", "new-password", "30"])
             return True
 
         monkeypatch.setattr(page, "_secret_dialog", confirm)
-        page._import_button.click()
+        page.transfer._import_button.click()
         raw = storage.read()
         assert "source" not in raw
         raw_sources = section(raw.get("sources"), "sources")
@@ -2079,8 +2099,8 @@ def test_admin_repairs_disabled_scale_from_old_export(tmp_path, monkeypatch, qt)
     try:
         window.nav_buttons[2].click()
         page = window.settings
-        page._auth_password.setText("test-password")
-        page._auth_button.click()
+        page.auth._auth_password.setText("test-password")
+        page.auth._auth_button.click()
         page.open_section("transfer")
         reviews = []
 
@@ -2093,31 +2113,33 @@ def test_admin_repairs_disabled_scale_from_old_export(tmp_path, monkeypatch, qt)
         shop = data["sources"]["shop"]
         shop["url"] = "https://shop.example.com:abc/base"
         write_json(path, {"version": 5, **data})
-        page._import_button.click()
+        page.transfer._import_button.click()
         assert not reviews and not secrets and storage.read() == original
         assert "порт" in page._operation_error.text()
         shop["url"] = "https://shop.example.com/base"
         write_json(path, {"version": 5, **data})
-        page._import_button.click()
+        page.transfer._import_button.click()
         assert "Исправьте перед включением" in reviews[0]
-        assert "требуется исправление" in page._scale_list.item(0).text()
+        assert "требуется исправление" in page.scales._scale_list.item(0).text()
         before = storage.read()
         old_secrets = secrets.copy()
         assert "front" in parse_settings(before).disabled_scale_errors
         page.open_section("scales")
-        page._open_scale_form("front")
-        page._scale_enabled.setCurrentText("Да")
-        page._save_scale()
-        assert "ассортимент" in page._scale_error.text()
-        page._scale_profile.setCurrentIndex(page._scale_profile.findData("retail"))
-        page._scale_password.setText("123")
+        page.scales._open_scale_form("front")
+        page.scales._scale_enabled.setCurrentText("Да")
+        page.scales._save_scale()
+        assert "ассортимент" in page.scales._scale_error.text()
+        page.scales._scale_profile.setCurrentIndex(
+            page.scales._scale_profile.findData("retail")
+        )
+        page.scales._scale_password.setText("123")
         for enabled in ("Нет", "Да"):
-            page._scale_enabled.setCurrentText(enabled)
-            page._save_scale()
-            assert "IPv4" in page._scale_error.text()
+            page.scales._scale_enabled.setCurrentText(enabled)
+            page.scales._save_scale()
+            assert "IPv4" in page.scales._scale_error.text()
             assert storage.read() == before and secrets == old_secrets
-        page._scale_edits["host"].setText("127.0.0.1")
-        page._save_scale()
+        page.scales._scale_edits["host"].setText("127.0.0.1")
+        page.scales._save_scale()
         settings = parse_settings(storage.read())
         assert set(settings.scales) == {"front"} and not settings.disabled_scale_errors
         assert settings.scale_groups["all"].members == ("front",)
@@ -2181,8 +2203,8 @@ def test_import_recovery_and_reexport(tmp_path, qt, monkeypatch, version):
         window.show()
         window.nav_buttons[2].click()
         page = window.settings
-        page._auth_password.setText("test-password")
-        page._auth_button.click()
+        page.auth._auth_password.setText("test-password")
+        page.auth._auth_button.click()
         monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_: (str(path), ""))
         reviewed = []
 
@@ -2208,8 +2230,8 @@ def test_import_recovery_and_reexport(tmp_path, qt, monkeypatch, version):
                     patch.setattr(
                         QFileDialog, "getOpenFileName", lambda *_, file=name: (file, "")
                     )
-                    page._import_configuration()
-                assert not reviewed and not page._pending
+                    page.transfer._import_configuration()
+                assert not reviewed and not page.service.pending
                 assert storage.path.read_bytes() == original and old_secrets == secrets
                 assert history.recent() == before
             replace_file = Path.replace
@@ -2222,20 +2244,20 @@ def test_import_recovery_and_reexport(tmp_path, qt, monkeypatch, version):
             with monkeypatch.context() as patch:
                 patch.setattr(Path, "replace", no_space)
                 with pytest.raises(OSError, match="disk full"):
-                    page._import_configuration()
+                    page.transfer._import_configuration()
             assert storage.path.read_bytes() == original and old_secrets == secrets
-            assert not page._pending and history.recent() == before
+            assert not page.service.pending and history.recent() == before
             reviewed.clear()
         for i in range(2):
             previous = credential_refs(storage.read())
             page.open_section("transfer")
-            page._import_configuration()
+            page.transfer._import_configuration()
             assert len(reviewed) == i + 1 and "Зал" in reviewed[-1]
             saved = storage.read()
             refs = credential_refs(saved)
             assert refs.isdisjoint(previous)
             assert set(secrets) == {f"shtrih-print-sync:{key}" for key in refs}
-            assert history.recent() == before and not page._pending
+            assert history.recent() == before and not page.service.pending
             backup = tmp_path / "backup.json"
             export_settings(saved, backup)
             assert read_settings_export(backup) == expected
@@ -2281,8 +2303,8 @@ def test_admin_multi_source_import_requires_all_credentials_and_cancel_keeps_con
     try:
         window.nav_buttons[2].click()
         page = window.settings
-        page._auth_password.setText("test-password")
-        page._auth_button.click()
+        page.auth._auth_password.setText("test-password")
+        page.auth._auth_button.click()
         page.open_section("transfer")
         monkeypatch.setattr(
             QFileDialog, "getOpenFileName", lambda *_: (str(export_file), "")
@@ -2296,9 +2318,9 @@ def test_admin_multi_source_import_requires_all_credentials_and_cancel_keeps_con
 
         with monkeypatch.context() as dialog:
             dialog.setattr(page, "_secret_dialog", cancel)
-            page._import_button.click()
+            page.transfer._import_button.click()
         assert storage.read() == old_config
-        assert secrets == original_secrets and not page._pending
+        assert secrets == original_secrets and not page.service.pending
         assert len(seen_fields) == 1
         fields = seen_fields[0]
         assert len(fields) == 5
@@ -2348,19 +2370,19 @@ def test_admin_multi_source_import_requires_all_credentials_and_cancel_keeps_con
             missing_password[password_warehouse] = ""
             with pytest.raises(ValueError, match="учётные данные"):
                 apply(missing_password)
-            assert storage.read() == old_config and not page._pending
+            assert storage.read() == old_config and not page.service.pending
             assert secrets == original_secrets
             missing_login = values.copy()
             missing_login[login_shop] = ""
             with pytest.raises(ValueError, match="учётные данные"):
                 apply(missing_login)
-            assert storage.read() == old_config and not page._pending
+            assert storage.read() == old_config and not page.service.pending
             assert secrets == original_secrets
             bad_scale = values.copy()
             bad_scale[scale_front] = "not digits"
             with pytest.raises(ValueError, match="от одной до четырёх цифр"):
                 apply(bad_scale)
-            assert storage.read() == old_config and not page._pending
+            assert storage.read() == old_config and not page.service.pending
             assert secrets == original_secrets
             apply(values)
             return True
@@ -2376,7 +2398,7 @@ def test_admin_multi_source_import_requires_all_credentials_and_cancel_keeps_con
                 raise RuntimeError("PRIVATE")
 
             monkeypatch.setattr(storage.vault, "delete_password", refuse_delete)
-        page._import_button.click()
+        page.transfer._import_button.click()
         raw = storage.read()
         assert "source" not in raw
         raw_sources = section(raw.get("sources"), "sources")
@@ -2448,7 +2470,7 @@ def test_admin_multi_source_import_requires_all_credentials_and_cancel_keeps_con
         assert parsed.profiles["stock"].mapping_id == stock_mapping
         assert storage.check_admin_password("test-password")
         assert page._tabs.currentIndex() == page._source_tab
-        assert page._source_list.count() == 2
+        assert page.sources._source_list.count() == 2
         if cleanup_error:
             (warning,) = warnings
             assert "сохранены" in warning and "удалить" in warning
@@ -2475,31 +2497,31 @@ def test_admin_label_confirmation_is_invalidated_by_scale_edit(
     try:
         window.nav_buttons[2].click()
         page = window.settings
-        page._auth_password.setText("test-password")
-        page._auth_button.click()
+        page.auth._auth_password.setText("test-password")
+        page.auth._auth_button.click()
         page.open_section("scales")
-        page._select_key(page._scale_list, "front")
-        assert not page._label_check.isEnabled()
+        page._select_key(page.scales._scale_list, "front")
+        assert not page.scales._label_check.isEnabled()
         monkeypatch.setattr(
             "shtrih_print_sync.ui.settings.operations.check_scale", lambda *_, **kw: 100
         )
-        page._scale_check.click()
+        page.scales._scale_check.click()
         wait_for(lambda: not window.settings_busy)
         assert "Весы: Проверено" in page._setup_route.text()
-        assert page._label_check.isEnabled()
-        assert page._label_check.text() == "Подтвердить контрольную этикетку…"
+        assert page.scales._label_check.isEnabled()
+        assert page.scales._label_check.text() == "Подтвердить контрольную этикетку…"
         monkeypatch.setattr(
             QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Yes
         )
-        page._label_check.click()
+        page.scales._label_check.click()
         assert "Контрольная этикетка: Проверено" in page._setup_route.text()
 
-        page._open_scale_form("front")
-        page._scale_edits["port"].setText("1112")
-        page._save_scale()
+        page.scales._open_scale_form("front")
+        page.scales._scale_edits["port"].setText("1112")
+        page.scales._save_scale()
         assert "Весы: Сохранено" in page._setup_route.text()
         assert "Контрольная этикетка: Не проверено" in page._setup_route.text()
-        assert not page._label_check.isEnabled()
+        assert not page.scales._label_check.isEnabled()
     finally:
         window.discard_and_close()
 
@@ -2517,7 +2539,7 @@ def test_admin_recovery_requires_login_with_new_password(
     try:
         window.nav_buttons[2].click()
         page = window.settings
-        assert page._recovery_button.isVisible()
+        assert page.auth._recovery_button.isVisible()
 
         def confirm(_title, _message, fields, _action, apply) -> bool:
             assert all(hidden for _, hidden in fields)
@@ -2525,14 +2547,14 @@ def test_admin_recovery_requires_login_with_new_password(
             return True
 
         monkeypatch.setattr(page, "_secret_dialog", confirm)
-        page._recovery_button.click()
+        page.auth._recovery_button.click()
         assert page._auth_panel.isVisible() and not page._editor.isVisible()
         assert storage.read() == config
-        page._auth_password.setText("test-password")
-        page._auth_button.click()
+        page.auth._auth_password.setText("test-password")
+        page.auth._auth_button.click()
         assert page._auth_panel.isVisible()
-        page._auth_password.setText("new-password")
-        page._auth_button.click()
+        page.auth._auth_password.setText("new-password")
+        page.auth._auth_button.click()
         assert page._editor.isVisible()
     finally:
         window.discard_and_close()
@@ -3364,24 +3386,26 @@ def test_diagnostics_settings_persist_from_gui(
     window = OperatorWindow(storage, History(tmp_path / "diagnostics.sqlite3"))
     page = window.settings
     try:
-        page._auth_password.setText("test-password")
-        page._auth_button.click()
+        page.auth._auth_password.setText("test-password")
+        page.auth._auth_button.click()
         page.open_section("diagnostics")
         assert page._tabs.currentIndex() == page._maintenance_tab
         assert page._maintenance_tabs.currentIndex() == page._diagnostics_tab
         assert load_log_settings(tmp_path) == LogSettings()
 
-        page._log_level.setCurrentIndex(page._log_level.findData("DEBUG"))
-        page._log_limit.setValue(200)
+        page.maintenance._log_level.setCurrentIndex(
+            page.maintenance._log_level.findData("DEBUG")
+        )
+        page.maintenance._log_limit.setValue(200)
         assert page.dirty
-        page._diagnostics_save.click()
+        page.maintenance._diagnostics_save.click()
 
         assert load_log_settings(tmp_path) == LogSettings(level="DEBUG", max_mib=200)
         assert not page.dirty
 
-        page._load_diagnostics()
-        assert page._log_level.currentData() == "DEBUG"
-        assert page._log_limit.value() == 200
+        page.maintenance._load_diagnostics()
+        assert page.maintenance._log_level.currentData() == "DEBUG"
+        assert page.maintenance._log_limit.value() == 200
     finally:
         window.discard_and_close()
 
@@ -3464,7 +3488,7 @@ def test_offline_help_keyboard_navigation_and_version(
         assert window.pages.currentWidget() is window.help_page
         assert window.help_page.version_label.text() == "Установленная версия: 0.2.8"
         assert window.help_page.scroll_area.hasFocus()
-        assert not window.settings._unlocked
+        assert not window.settings.auth._unlocked
         assert window.updates._update_job is None
 
         QTest.keyClick(window, Qt.Key.Key_2, Qt.KeyboardModifier.ControlModifier)
@@ -3599,7 +3623,7 @@ def test_unexpected_background_errors_do_not_expose_payload(tmp_path, qt):
         )
         wait_for(lambda: page._job is None)
         assert "RuntimeError" in page._operation_error.text()
-        page._copy_last_report()
+        page.maintenance._copy_last_report()
         text = qt.clipboard().text()
         assert "Чтение данных" in text and "RuntimeError" in text
         window.updates._notes_job = failed_job(KeyError("SECRET"))
@@ -3607,12 +3631,12 @@ def test_unexpected_background_errors_do_not_expose_payload(tmp_path, qt):
         window.updates._download_job = failed_job(OSError("PRIVATE"))
         window.updates.collect_update()
         assert "KeyError" in window.updates._notes_text.toPlainText()
-        assert "RuntimeError" in page._update_diagnostics
-        assert "установщик" in page._update_status.text()
+        assert "RuntimeError" in page.maintenance._update_diagnostics
+        assert "установщик" in page.maintenance._update_status.text()
         text += (
             window.updates._notes_text.toPlainText()
-            + page._update_diagnostics
-            + page._update_status.text()
+            + page.maintenance._update_diagnostics
+            + page.maintenance._update_status.text()
         )
         exchange = window.exchange
         exchange.session.begin(["front"])
@@ -3835,34 +3859,34 @@ def test_manual_update_check_shows_banner_and_opens_release(
     window.show()
     try:
         assert window.updates._update_job is None
-        assert page._update_status.text() == ""
+        assert page.maintenance._update_status.text() == ""
         window.nav_buttons[2].click()
         assert page._auth_panel.isVisible()
         assert not page._editor.isVisible()
 
-        page._auth_password.setText("test-password")
-        page._auth_button.click()
+        page.auth._auth_password.setText("test-password")
+        page.auth._auth_button.click()
         assert page._editor.isVisible()
         page.open_section("updates")
         assert page._tabs.currentIndex() == page._maintenance_tab
         assert page._maintenance_tabs.currentIndex() == page._updates_tab
-        assert page._installed_version.text() == "Текущая версия: 0.1.0"
+        assert page.maintenance._installed_version.text() == "Текущая версия: 0.1.0"
 
-        page._check_update.click()
+        page.maintenance._check_update.click()
         wait_for(lambda: checked == ["0.1.0"])
         assert window.updates._update_job is not None
-        assert page._update_status.text() == "Проверяем обновления…"
-        assert not page._check_update.isEnabled()
+        assert page.maintenance._update_status.text() == "Проверяем обновления…"
+        assert not page.maintenance._check_update.isEnabled()
         assert window.isEnabled()
 
         gate.set()
         wait_for(lambda: window.updates._update_job is None)
-        assert page._update_status.text() == "Доступна версия 0.2.0."
+        assert page.maintenance._update_status.text() == "Доступна версия 0.2.0."
         assert window.updates.update_message.text() == "Доступна версия 0.2.0."
         assert window.updates.update_notice.isVisible()
         assert window.updates.update_release.isEnabled()
-        assert page._open_release.isVisible()
-        assert page._open_release.isEnabled()
+        assert page.maintenance._open_release.isVisible()
+        assert page.maintenance._open_release.isEnabled()
 
         window.updates.update_notes.click()
         wait_for(lambda: window.updates._notes_job is None)
@@ -3872,21 +3896,21 @@ def test_manual_update_check_shows_banner_and_opens_release(
             == "Изменения <b>показываются текстом</b>."
         )
         window.updates._notes_dialog.accept()
-        page._release_notes.click()
+        page.maintenance._release_notes.click()
         wait_for(lambda: window.updates._notes_job is None)
         assert "GitHub не ответил" in window.updates._notes_text.toPlainText()
-        assert page._update_status.text() == "Доступна версия 0.2.0."
+        assert page.maintenance._update_status.text() == "Доступна версия 0.2.0."
         window.updates._notes_dialog.accept()
-        page._open_release.click()
+        page.maintenance._open_release.click()
         window.updates.update_release.click()
         assert opened == [release_url, release_url]
         window.updates.update_later.click()
         assert not window.updates.update_notice.isVisible()
-        assert "отложено до перезапуска" in page._update_wait.text()
-        assert page._release_notes.isVisible()
+        assert "отложено до перезапуска" in page.maintenance._update_wait.text()
+        assert page.maintenance._release_notes.isVisible()
         cached = load_cached_check(tmp_path)
         assert cached is not None and cached.release == release
-        page._copy_update_diagnostics.click()
+        page.maintenance._copy_update_diagnostics.click()
         assert "HTTP: 302" in qt.clipboard().text()
         assert "Длительность:" in qt.clipboard().text()
     finally:
@@ -3898,8 +3922,14 @@ def test_manual_update_check_shows_banner_and_opens_release(
         restarted.updates.start_update_checks()
         assert restarted.updates._update_job is None
         assert checked == ["0.1.0"]
-        assert restarted.settings._update_status.text() == "Доступна версия 0.2.0."
-        assert "предыдущей успешной проверки" in restarted.settings._update_diagnostics
+        assert (
+            restarted.settings.maintenance._update_status.text()
+            == "Доступна версия 0.2.0."
+        )
+        assert (
+            "предыдущей успешной проверки"
+            in restarted.settings.maintenance._update_diagnostics
+        )
 
         restarted.updates.check_updates()
         wait_for(lambda: restarted.updates._update_job is None)
@@ -4247,11 +4277,11 @@ def test_update_download_shows_real_progress_and_waits_for_exchange(
         download.set()
         message = "Скачиваем установщик: 50% (2,0 из 4,0 МиБ)"
         wait_for(lambda: window.updates.update_message.text() == message)
-        assert window.settings._update_status.text() == message
+        assert window.settings.maintenance._update_status.text() == message
         assert window.updates.update_progress.isVisible()
         assert (
             window.updates.update_progress.value()
-            == window.settings._update_progress.value()
+            == window.settings.maintenance._update_progress.value()
             == 50
         )
         verify.set()
@@ -4320,21 +4350,21 @@ def test_update_check_failure_keeps_application_usable(
     window.show()
     try:
         window.nav_buttons[2].click()
-        page._auth_password.setText("test-password")
-        page._auth_button.click()
+        page.auth._auth_password.setText("test-password")
+        page.auth._auth_button.click()
         page.open_section("updates")
 
-        page._check_update.click()
+        page.maintenance._check_update.click()
         wait_for(lambda: window.updates._update_job is None)
         assert checked == ["0.1.0"]
-        assert page._update_status.text() == message
-        assert page._check_update.isEnabled()
+        assert page.maintenance._update_status.text() == message
+        assert page.maintenance._check_update.isEnabled()
         assert not window.updates.update_notice.isVisible()
-        assert page._open_release.isVisible()
-        assert page._open_release.isEnabled()
-        page._open_release.click()
+        assert page.maintenance._open_release.isVisible()
+        assert page.maintenance._open_release.isEnabled()
+        page.maintenance._open_release.click()
         assert opened == [LATEST_RELEASE_URL]
-        page._copy_update_diagnostics.click()
+        page.maintenance._copy_update_diagnostics.click()
         assert "HTTP: 429" in qt.clipboard().text()
         assert load_cached_check(tmp_path) == cached
         assert window.isEnabled()

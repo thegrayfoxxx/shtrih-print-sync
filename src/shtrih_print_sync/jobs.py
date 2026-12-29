@@ -20,10 +20,11 @@ from .application.results import (
     PreparationResult,
     ScalePlanOutcome,
     ScaleProgress,
+    UploadResult,
     catalog_status,
 )
 from .application.write_plan import ComparisonError, plan_device
-from .catalog import CatalogResult
+from .catalog import CatalogResult, CatalogSummary
 from .config import DEFAULT_SOURCE_ID, Profile, Scale, Settings, Source
 from .diagnostics import Trace, error_summary, step
 from .infrastructure.odata.client import open_source
@@ -242,6 +243,19 @@ async def prepare_upload(
     }
 
 
+def _prepare_catalogs(
+    settings: Settings,
+    keys: list[str],
+    get_secret: SecretReader,
+    report: Callable[[str], None],
+    directory: Path,
+    title: str,
+) -> dict[str, PreparationResult]:
+    report("Чтение товаров и цен из 1С…")
+    with Trace(title, directory) as trace:
+        return asyncio.run(prepare_upload(settings, keys, get_secret, trace=trace))
+
+
 def plan_scales(
     settings: Settings,
     keys: list[str],
@@ -258,11 +272,9 @@ def plan_scales(
     report = on_progress or (lambda _message: None)
     outcomes: list[ScalePlanOutcome] = []
     with operation_lock("exchange"):
-        report("Чтение товаров и цен из 1С…")
-        with Trace("Подготовка плана записи", directory) as trace:
-            catalogs = asyncio.run(
-                prepare_upload(settings, keys, get_secret, trace=trace)
-            )
+        catalogs = _prepare_catalogs(
+            settings, keys, get_secret, report, directory, "Подготовка плана записи"
+        )
         for key in keys:
             scale = settings.scales[key]
             plan = ScalePlanOutcome(
@@ -324,16 +336,20 @@ def run_scales(
         diagnostics_directory if diagnostics_directory is not None else data_dir()
     )
     with operation_lock("exchange"):
-        catalogs: dict[str, PreparationResult] = {}
-        if action == "sync":
-            if prepared is None:
-                on_progress("Чтение товаров и цен из 1С…")
-                with Trace("Подготовка выгрузки", directory) as trace:
-                    catalogs = asyncio.run(
-                        prepare_upload(settings, keys, get_secret, trace=trace)
-                    )
-            else:
-                catalogs = prepared
+        catalogs: dict[str, PreparationResult]
+        if action == "check":
+            catalogs = {}
+        elif prepared is not None:
+            catalogs = prepared
+        else:
+            catalogs = _prepare_catalogs(
+                settings,
+                keys,
+                get_secret,
+                on_progress,
+                directory,
+                "Подготовка выгрузки",
+            )
         exchange.run_scales(
             settings,
             keys,
@@ -357,6 +373,75 @@ def run_scales(
         )
 
 
+def _check_connection(
+    scale: Scale,
+    get_secret: SecretReader,
+    trace: Trace,
+    progress: exchange.Progress | None,
+) -> str:
+    if progress is not None:
+        progress("Подключение к весам…")
+    capacity = check_scale(scale, get_secret(scale.password_env), trace=trace)
+    trace.note(f"Вместимость: {capacity} ПЛУ.")
+    return f"На связи, вместимость — {capacity} ПЛУ."
+
+
+def _ready_catalog(catalog: PreparationResult | None) -> CatalogResult:
+    if catalog is None:
+        raise ValueError("Ассортимент не подготовлен.")
+    if isinstance(catalog, PreparationError):
+        raise ValueError(catalog.message)
+    return catalog
+
+
+def _log_upload(trace: Trace, summary: CatalogSummary, scale: Scale, mode: str) -> None:
+    if overview := warning_overview(summary):
+        trace.note(overview, level="WARNING")
+    if summary.skipped:
+        trace.note(f"Пропущено товаров: {len(summary.skipped)}.", level="WARNING")
+    if summary.excluded:
+        trace.note(f"Исключено вручную товаров: {len(summary.excluded)}.")
+    if summary.inactive_exclusions:
+        trace.note(f"Исключений вне текущего отбора: {summary.inactive_exclusions}.")
+    trace.note(f"Режим выгрузки: {mode}.")
+    lookup_scope = "выключен"
+    if scale.verify_item_code:
+        lookup_scope = "для пустых ПЛУ" if scale.lookup_new_plu_only else "для всех ПЛУ"
+    trace.note(
+        f"Поиск по коду: {lookup_scope}. Таймаут ответа: {scale.timeout:g} с.",
+        level="DEBUG",
+    )
+
+
+def _upload_catalog(
+    scale: Scale,
+    password: str,
+    catalog: CatalogResult,
+    trace: Trace,
+    progress: exchange.Progress | None,
+) -> UploadResult:
+    upload = upload_scale_batch if scale.batch_upload else upload_scale
+    if progress is None:
+        return upload(scale, password, catalog.products, trace=trace)
+    return upload(scale, password, catalog.products, trace=trace, on_progress=progress)
+
+
+def _with_catalog_notes(
+    message: str,
+    summary: CatalogSummary | None,
+    name: str,
+    on_warning: Callable[[str, str], None] | None,
+) -> str:
+    if summary is None:
+        return message
+    if notes := catalog_notes(summary, include_warnings=on_warning is None):
+        message += "\n\n" + notes
+    if on_warning is not None:
+        for warning in warning_lines(summary):
+            on_warning(name, warning)
+    return message
+
+
 def _run_scale(
     key: str,
     scale: Scale,
@@ -364,7 +449,7 @@ def _run_scale(
     get_secret: SecretReader,
     catalog: PreparationResult | None,
     directory: Path,
-    progress: Callable[[str], None] | None,
+    progress: exchange.Progress | None,
     on_warning: Callable[[str, str], None] | None,
     before_upload: Callable[[str], None] | None,
 ) -> Outcome:
@@ -380,67 +465,18 @@ def _run_scale(
         try:
             with trace.step(title):
                 if action == "check":
-                    if progress is not None:
-                        progress("Подключение к весам…")
-                    capacity = check_scale(
-                        scale, get_secret(scale.password_env), trace=trace
-                    )
-                    message = f"На связи, вместимость — {capacity} ПЛУ."
-                    trace.note(f"Вместимость: {capacity} ПЛУ.")
+                    message = _check_connection(scale, get_secret, trace, progress)
                 else:
-                    if catalog is None:
-                        raise ValueError("Ассортимент не подготовлен.")
-                    if isinstance(catalog, PreparationError):
-                        raise ValueError(catalog.message)
+                    catalog = _ready_catalog(catalog)
                     summary = catalog.summary
-                    if overview := warning_overview(summary):
-                        trace.note(overview, level="WARNING")
-                    if summary.skipped:
-                        trace.note(
-                            f"Пропущено товаров: {len(summary.skipped)}.",
-                            level="WARNING",
-                        )
-                    if summary.excluded:
-                        trace.note(
-                            f"Исключено вручную товаров: {len(summary.excluded)}."
-                        )
-                    if summary.inactive_exclusions:
-                        trace.note(
-                            f"Исключений вне текущего отбора: {summary.inactive_exclusions}."
-                        )
                     mode = "пакетный" if scale.batch_upload else "последовательный"
-                    trace.note(f"Режим выгрузки: {mode}.")
-                    lookup_scope = (
-                        "для пустых ПЛУ"
-                        if scale.lookup_new_plu_only
-                        else "для всех ПЛУ"
-                    )
-                    if not scale.verify_item_code:
-                        lookup_scope = "выключен"
-                    trace.note(
-                        f"Поиск по коду: {lookup_scope}. "
-                        f"Таймаут ответа: {scale.timeout:g} с.",
-                        level="DEBUG",
-                    )
-                    upload = upload_scale_batch if scale.batch_upload else upload_scale
+                    _log_upload(trace, summary, scale, mode)
                     if before_upload is not None:
                         before_upload(key)
                         tracked = True
-                    if progress is None:
-                        result = upload(
-                            scale,
-                            get_secret(scale.password_env),
-                            catalog.products,
-                            trace=trace,
-                        )
-                    else:
-                        result = upload(
-                            scale,
-                            get_secret(scale.password_env),
-                            catalog.products,
-                            trace=trace,
-                            on_progress=progress,
-                        )
+                    result = _upload_catalog(
+                        scale, get_secret(scale.password_env), catalog, trace, progress
+                    )
                     upload_returned = True
                     message = format_upload(
                         result,
@@ -461,10 +497,5 @@ def _run_scale(
                 # Ошибка после начала обмена: сохранить маркер до ручной сверки.
                 raise
             status, message = OutcomeStatus.ERROR, unexpected_error(title, error, trace)
-    if summary is not None:
-        if notes := catalog_notes(summary, include_warnings=on_warning is None):
-            message += "\n\n" + notes
-        if on_warning is not None:
-            for warning in warning_lines(summary):
-                on_warning(scale.name, warning)
+    message = _with_catalog_notes(message, summary, scale.name, on_warning)
     return Outcome(key, scale.name, status, message, trace.reference)

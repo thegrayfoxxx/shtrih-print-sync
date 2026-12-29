@@ -21,28 +21,15 @@
 :meth:`MappingEditorDialog.show_sample_error`.
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 
-from PySide6.QtCore import QSignalBlocker, Qt, Signal
-from PySide6.QtWidgets import (
-    QCheckBox,
-    QComboBox,
-    QDialog,
-    QFormLayout,
-    QGroupBox,
-    QHBoxLayout,
-    QLabel,
-    QLineEdit,
-    QScrollArea,
-    QVBoxLayout,
-    QWidget,
-)
+from PySide6.QtCore import QSignalBlocker, Signal
+from PySide6.QtWidgets import QWidget
 
 from .application.drafts import MappingDraft
 from .application.mapping import (
     _SHELF_LIFE_FIELD_TYPES,
     _SHELF_LIFE_UNIT_TYPES,
-    PERIOD_TYPES,
     UNF_DEFAULT_DESCRIPTION_FIELD,
     UNF_DEFAULT_SHELF_LIFE_FIELD,
     UNF_DEFAULT_SHELF_LIFE_UNIT_FIELD,
@@ -53,40 +40,30 @@ from .application.mapping_sample import PRICE_REGISTER_NOTE as PRICE_REGISTER_NO
 from .application.mapping_sample import SAMPLE_LIMIT as SAMPLE_LIMIT
 from .application.mapping_sample import MappingSample as MappingSample
 from .application.mapping_sample import MappingSampleSection as MappingSampleSection
-from .application.mapping_sample import _entity_title
 from .domain.schema import (
-    CATALOG_NAMES,
     LINK,
     NUMBER_OR_TEXT,
-    PRICE_REGISTER_NAMES,
-    ROLE_FIELDS,
     TEXT,
     UNF_CATALOG,
-    UNF_PRICES,
-    UNF_SKU,
     Fields,
     PublishedSchema,
     can_use_sku,
-    unambiguous,
 )
-from .domain.settings import (
-    SHELF_LIFE_UNITS as SHELF_LIFE_UNIT_VALUES,
-)
-from .icons import icon_button
 from .infrastructure.mapping_sample import sample_mapping as sample_mapping
+from .mapping_editor_form import HINT as HINT
+from .mapping_editor_form import LEGACY_RULE_HINT as LEGACY_RULE_HINT
+from .mapping_editor_form import SKU_HINT as SKU_HINT
+from .mapping_editor_form import MappingEditorForm
+from .mapping_options import (
+    SHELF_LIFE_UNITS,
+    _selected,
+    _set_entity_options,
+    _set_field_options,
+    _set_period_options,
+)
 from .presentation.mapping_sample import format_mapping_sample as format_mapping_sample
 
 TITLE = "Сопоставление полей 1С"
-HINT = (
-    "Поля выбираются из уже прочитанных метаданных источника. "
-    "Сохранение меняет только сопоставление в настройках, а не данные 1С."
-)
-LEGACY_RULE_HINT = (
-    "Сохранённое правило обмена УНФ используется вместо полей ПЛУ и кода "
-    "этикетки и сохранится при записи."
-)
-SKU_HINT = "ПЛУ и код этикетки берутся из регистра SKU УНФ."
-SHELF_LIFE_UNITS = tuple(sorted(SHELF_LIFE_UNIT_VALUES))
 _DESCRIPTION_SUGGESTIONS = (
     "Комментарий",
     "Описание",
@@ -108,102 +85,7 @@ _SHELF_LIFE_UNIT_SUGGESTIONS = (
 )
 
 
-def _form(parent: QWidget | None = None) -> QFormLayout:
-    form = QFormLayout(parent)
-    form.setContentsMargins(0, 0, 0, 0)
-    form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
-    return form
-
-
-def _selected(combo: QComboBox) -> str:
-    value = combo.currentData()
-    return value if isinstance(value, str) else ""
-
-
-def _set_field_options(
-    combo: QComboBox,
-    fields: Fields,
-    role: str,
-    types: frozenset[str],
-    current: str = "",
-    *,
-    preferred_names: Sequence[str] = (),
-) -> None:
-    options = sorted(name for name, kind in fields.items() if kind in types)
-    with QSignalBlocker(combo):
-        combo.clear()
-        combo.addItem("Выберите значение", "")
-        for name in options:
-            combo.addItem(name, name)
-        preferred = _text(current)
-        if preferred and preferred not in options:
-            if preferred in fields:
-                combo.addItem(
-                    f"{preferred} — неподходящий тип {fields[preferred]}", preferred
-                )
-            else:
-                combo.addItem(f"{preferred} — нет в источнике", preferred)
-            combo.setCurrentIndex(combo.count() - 1)
-        elif preferred:
-            combo.setCurrentIndex(combo.findData(preferred))
-        else:
-            suggested = unambiguous(
-                tuple(preferred_names) or ROLE_FIELDS[role], options
-            )
-            combo.setCurrentIndex(combo.findData(suggested) if suggested else 0)
-
-
-def _set_entity_options(
-    combo: QComboBox,
-    names: Mapping[str, object],
-    current: str = "",
-    *,
-    register: bool = False,
-) -> None:
-    options = sorted(names)
-    with QSignalBlocker(combo):
-        combo.clear()
-        combo.addItem("Выберите значение", "")
-        for name in options:
-            combo.addItem(_entity_title(name), name)
-        preferred = _text(current)
-        if preferred and preferred not in options:
-            combo.addItem(f"{_entity_title(preferred)} — нет в метаданных", preferred)
-            combo.setCurrentIndex(combo.count() - 1)
-        elif preferred:
-            combo.setCurrentIndex(combo.findData(preferred))
-        else:
-            if register:
-                suggested = (
-                    UNF_PRICES
-                    if UNF_SKU in options and UNF_PRICES in options
-                    else unambiguous(PRICE_REGISTER_NAMES, options)
-                )
-            else:
-                suggested = unambiguous(CATALOG_NAMES, options)
-            if not suggested and len(options) == 1:
-                suggested = options[0]
-            combo.setCurrentIndex(combo.findData(suggested) if suggested else 0)
-
-
-def _set_period_options(combo: QComboBox, fields: Fields, current: str = "") -> None:
-    options = sorted(name for name, kind in fields.items() if kind in PERIOD_TYPES)
-    with QSignalBlocker(combo):
-        combo.clear()
-        combo.addItem("Без периода", "")
-        for name in options:
-            combo.addItem(name, name)
-        preferred = _text(current)
-        if preferred and preferred not in options:
-            combo.addItem(f"{preferred} — нет в источнике", preferred)
-            combo.setCurrentIndex(combo.count() - 1)
-        elif preferred:
-            combo.setCurrentIndex(combo.findData(preferred))
-        else:
-            combo.setCurrentIndex(0)
-
-
-class MappingEditorDialog(QDialog):
+class MappingEditorDialog(MappingEditorForm):
     """Редактор одного сопоставления полей для уже выбранного источника 1С."""
 
     sample_requested = Signal()
@@ -255,221 +137,10 @@ class MappingEditorDialog(QDialog):
         )
 
     def _build(self) -> None:
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 16, 16, 16)
-        layout.setSpacing(10)
-
-        self.source_label = QLabel()
-        self.source_label.setObjectName("subtitle")
-        self.source_label.setTextFormat(Qt.TextFormat.PlainText)
-        self.source_label.setWordWrap(True)
-        layout.addWidget(self.source_label)
-        hint = QLabel(HINT)
-        hint.setObjectName("subtitle")
-        hint.setTextFormat(Qt.TextFormat.PlainText)
-        hint.setWordWrap(True)
-        layout.addWidget(hint)
-
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        self.scroll_area = scroll
-        content = QWidget()
-        body = QVBoxLayout(content)
-        body.setContentsMargins(0, 0, 0, 0)
-        body.setSpacing(10)
-
-        general = _form()
-        self.title_edit = QLineEdit()
-        self.title_edit.setPlaceholderText("Например, «Основные поля»")
-        self.title_edit.setAccessibleName("Название сопоставления")
-        general.addRow("Название сопоставления", self.title_edit)
-        body.addLayout(general)
-
-        goods_group = QGroupBox("Товары")
-        goods_layout = QVBoxLayout(goods_group)
-        goods_layout.setContentsMargins(10, 10, 10, 10)
-        goods_layout.setSpacing(6)
-        self._catalog_form = _form()
-        self.catalog = QComboBox()
-        self.catalog.setAccessibleName("Справочник товаров")
-        self._catalog_form.addRow("Справочник товаров", self.catalog)
-        self.goods: dict[str, QComboBox] = {}
-        for role, caption in (
-            ("name", "Название товара"),
-            ("plu", "Номер на весах (ПЛУ)"),
-            ("code", "Код товара для этикетки"),
-        ):
-            combo = QComboBox()
-            combo.setAccessibleName(caption)
-            self.goods[role] = combo
-            self._catalog_form.addRow(caption, combo)
-        self.plu = self.goods["plu"]
-        self.code = self.goods["code"]
-        self.use_sku = QCheckBox("Брать ПЛУ и код этикетки из SKU УНФ")
-        self.use_sku.setAccessibleName("Брать ПЛУ и код из SKU УНФ")
-        self._catalog_form.addRow(self.use_sku)
-        self.sku_hint = QLabel(SKU_HINT)
-        self.sku_hint.setObjectName("subtitle")
-        self.sku_hint.setTextFormat(Qt.TextFormat.PlainText)
-        self.sku_hint.setWordWrap(True)
-        self._catalog_form.addRow(self.sku_hint)
-
-        self.exchange_rule_label = QLabel("Правило обмена УНФ")
-        self.exchange_rule = QLineEdit()
-        self.exchange_rule.setReadOnly(True)
-        self.exchange_rule.setAccessibleName("Сохранённое правило обмена УНФ")
-        self._catalog_form.addRow(self.exchange_rule_label, self.exchange_rule)
-        self.legacy_hint = QLabel(LEGACY_RULE_HINT)
-        self.legacy_hint.setObjectName("subtitle")
-        self.legacy_hint.setTextFormat(Qt.TextFormat.PlainText)
-        self.legacy_hint.setWordWrap(True)
-        self._catalog_form.addRow(self.legacy_hint)
-
-        self.product_key = QComboBox()
-        self.product_key.setAccessibleName("Ключ товара в справочнике")
-        self._catalog_form.addRow("Ключ товара в справочнике", self.product_key)
-        goods_layout.addLayout(self._catalog_form)
-        body.addWidget(goods_group)
-
-        optional_group = QGroupBox("Описание и срок годности")
-        optional_layout = QVBoxLayout(optional_group)
-        optional_layout.setContentsMargins(10, 10, 10, 10)
-        optional_layout.setSpacing(6)
-        self._description_form = _form()
-        self.description_mode = QComboBox()
-        self.description_mode.addItem("Автоматически (правила УНФ)", "auto")
-        self.description_mode.addItem("Не читать (явно отключено)", "disabled")
-        self.description_mode.addItem("Поле источника", "custom")
-        self.description_mode.setAccessibleName("Режим чтения описания товара")
-        self._description_form.addRow("Описание товара", self.description_mode)
-        self.description_field = QComboBox()
-        self.description_field.setAccessibleName("Поле описания товара")
-        self._description_form.addRow("Поле описания", self.description_field)
-        self.description_hint = QLabel()
-        self.description_hint.setObjectName("subtitle")
-        self.description_hint.setTextFormat(Qt.TextFormat.PlainText)
-        self.description_hint.setWordWrap(True)
-        self._description_form.addRow(self.description_hint)
-        optional_layout.addLayout(self._description_form)
-
-        self._shelf_life_form = _form()
-        self.shelf_life_mode = QComboBox()
-        self.shelf_life_mode.addItem("Автоматически (правила УНФ)", "auto")
-        self.shelf_life_mode.addItem("Не читать (явно отключено)", "disabled")
-        self.shelf_life_mode.addItem("Поле источника", "custom")
-        self.shelf_life_mode.setAccessibleName("Режим чтения срока годности")
-        self._shelf_life_form.addRow("Срок годности", self.shelf_life_mode)
-        self.shelf_life_field = QComboBox()
-        self.shelf_life_field.setAccessibleName("Поле срока годности")
-        self._shelf_life_form.addRow("Поле срока годности", self.shelf_life_field)
-        self.shelf_life_unit_mode = QComboBox()
-        self.shelf_life_unit_mode.addItem("Не выбрано", "")
-        self.shelf_life_unit_mode.addItem("Поле единицы в источнике", "field")
-        self.shelf_life_unit_mode.addItem("Фиксированная единица", "fixed")
-        self.shelf_life_unit_mode.setAccessibleName(
-            "Способ определения единицы срока годности"
-        )
-        self._shelf_life_form.addRow(
-            "Единица срока годности", self.shelf_life_unit_mode
-        )
-        self.shelf_life_unit_field = QComboBox()
-        self.shelf_life_unit_field.setAccessibleName("Поле единицы срока годности")
-        self._shelf_life_form.addRow("Поле единицы", self.shelf_life_unit_field)
-        self.shelf_life_unit = QComboBox()
-        self._set_shelf_life_unit_options(self.shelf_life_unit, "")
-        self.shelf_life_unit.setAccessibleName("Фиксированная единица срока годности")
-        self._shelf_life_form.addRow("Фиксированная единица", self.shelf_life_unit)
-        self.shelf_life_hint = QLabel()
-        self.shelf_life_hint.setObjectName("subtitle")
-        self.shelf_life_hint.setTextFormat(Qt.TextFormat.PlainText)
-        self.shelf_life_hint.setWordWrap(True)
-        self._shelf_life_form.addRow(self.shelf_life_hint)
-        optional_layout.addLayout(self._shelf_life_form)
-        body.addWidget(optional_group)
-
-        price_group = QGroupBox("Цена за кг")
-        price_layout = QVBoxLayout(price_group)
-        price_layout.setContentsMargins(10, 10, 10, 10)
-        price_layout.setSpacing(6)
-        price_form = _form()
-        self.price_mode = QComboBox()
-        self.price_mode.addItem("Цена в карточке товара", "inline")
-        self.price_mode.addItem("Отдельный набор цен", "separate")
-        self.price_mode.setAccessibleName("Источник цены")
-        price_form.addRow("Источник цены", self.price_mode)
-        price_layout.addLayout(price_form)
-
-        self.inline = QWidget()
-        inline_form = _form(self.inline)
-        self.inline_price = QComboBox()
-        self.inline_price.setAccessibleName("Поле с ценой")
-        inline_form.addRow("Поле с ценой", self.inline_price)
-        price_layout.addWidget(self.inline)
-
-        self.separate = QWidget()
-        separate_form = _form(self.separate)
-        self.register = QComboBox()
-        self.register.setAccessibleName("Набор цен")
-        separate_form.addRow("Набор цен", self.register)
-        self.price_product_key = QComboBox()
-        self.price_product_key.setAccessibleName("Ссылка на товар в ценах")
-        separate_form.addRow("Ссылка на товар в ценах", self.price_product_key)
-        self.price_value = QComboBox()
-        self.price_value.setAccessibleName("Поле с ценой")
-        separate_form.addRow("Поле с ценой", self.price_value)
-        self.period = QComboBox()
-        self.period.setAccessibleName("Период цены")
-        separate_form.addRow("Период цены", self.period)
-        price_layout.addWidget(self.separate)
-        body.addWidget(price_group)
-
-        self.error = QLabel()
-        self.error.setObjectName("inlineError")
-        self.error.setTextFormat(Qt.TextFormat.PlainText)
-        self.error.setWordWrap(True)
-        self.error.setAccessibleName("Ошибка полей сопоставления")
-        self.error.hide()
-        body.addWidget(self.error)
-
-        self.sample_success = QLabel()
-        self.sample_success.setObjectName("status")
-        self.sample_success.setTextFormat(Qt.TextFormat.PlainText)
-        self.sample_success.setWordWrap(True)
-        self.sample_success.setAccessibleName("Результат проверки полей")
-        self.sample_success.hide()
-        body.addWidget(self.sample_success)
-
-        self.sample_error = QLabel()
-        self.sample_error.setObjectName("inlineError")
-        self.sample_error.setTextFormat(Qt.TextFormat.PlainText)
-        self.sample_error.setWordWrap(True)
-        self.sample_error.setAccessibleName("Ошибка проверки полей")
-        self.sample_error.hide()
-        body.addWidget(self.sample_error)
-        body.addStretch(1)
-
-        scroll.setWidget(content)
-        layout.addWidget(scroll, 1)
-
-        actions = QHBoxLayout()
-        actions.setSpacing(6)
-        self.check_button = icon_button("Проверить поля", "view", "secondaryButton")
-        self.check_button.setToolTip(
-            "Прочитать до 3 первых строк из 1С только для проверки полей. "
-            "Данные в 1С не записываются."
-        )
-        self.check_button.setAccessibleName("Проверить поля по образцу")
+        self._build_form()
         self.check_button.clicked.connect(self._check_fields)
-        actions.addWidget(self.check_button)
-        actions.addStretch(1)
-        self.save_button = icon_button("Сохранить", "save", "primaryButton")
         self.save_button.clicked.connect(self.accept)
-        actions.addWidget(self.save_button)
-        self.cancel_button = icon_button("Отмена", "back", "secondaryButton")
         self.cancel_button.clicked.connect(self.reject)
-        actions.addWidget(self.cancel_button)
-        layout.addLayout(actions)
-
         self.catalog.currentIndexChanged.connect(self._catalog_changed)
         self.register.currentIndexChanged.connect(self._register_changed)
         self.price_mode.currentIndexChanged.connect(self._mode_changed)
@@ -535,20 +206,6 @@ class MappingEditorDialog(QDialog):
             else None
         )
         self._populate_register_fields(register_current)
-
-    def _set_shelf_life_unit_options(self, combo: QComboBox, current: str = "") -> None:
-        with QSignalBlocker(combo):
-            combo.clear()
-            combo.addItem("Дни (days)", "days")
-            combo.addItem("Месяцы (months)", "months")
-            preferred = _text(current)
-            if preferred and preferred not in SHELF_LIFE_UNITS:
-                combo.addItem(f"{preferred} — недопустимо", preferred)
-                combo.setCurrentIndex(combo.count() - 1)
-            elif preferred:
-                combo.setCurrentIndex(combo.findData(preferred))
-            else:
-                combo.setCurrentIndex(0)
 
     def _load_optional_modes(self) -> None:
         self._shelf_unit_conflict: tuple[str, str] | None = None

@@ -866,7 +866,7 @@ class SettingsPage(QWidget, FormTools):
                 self._tabs.setCurrentIndex(self._scales_tab)
                 self._select_key(self.scales._scale_list, scale_id)
                 self._update_actions_enabled()
-                self._run_write_plan()
+                self.scales._run_write_plan()
             return
         if choice.action is ScaleMapAction.SCALE:
             self._tabs.setCurrentIndex(self._scales_tab)
@@ -902,70 +902,3 @@ class SettingsPage(QWidget, FormTools):
             self._tabs.setCurrentIndex(self._source_tab)
             self._select_key(self.sources._source_list, source_id)
             self._update_actions_enabled()
-
-    def _run_write_plan(self) -> None:
-        self.scales._run_write_plan()
-
-    @property
-    def _sources(self):
-        return self.service.sources
-
-    @property
-    def _mappings(self):
-        return self.service.mappings
-
-    @property
-    def _profiles(self):
-        return self.service.profiles
-
-    @property
-    def _scales(self):
-        return self.service.scales
-
-    @property
-    def _scale_groups(self):
-        return self.service.scale_groups
-
-    @property
-    def _source_results(self):
-        return self.service.source_results
-
-    @property
-    def _pending(self):
-        return self.service.pending
-
-    @property
-    def _source_checked(self):
-        return self.service.source_checked
-
-    @property
-    def _checked_profiles(self):
-        return self.service.checked_profiles
-
-    @property
-    def _checked_scales(self):
-        return self.service.checked_scales
-
-    @property
-    def _checked_labels(self):
-        return self.service.checked_labels
-
-    @property
-    def _check_marks(self):
-        return self.service.check_marks
-
-    def __getattr__(self, name: str) -> Any:
-        """Совместимость со старыми обращениями к виджетам через admin.SettingsPage."""
-        if name.startswith("_") and not name.startswith("__"):
-            for panel in (
-                self.__dict__.get("scale_groups"),
-                self.__dict__.get("maintenance"),
-                self.__dict__.get("auth"),
-                self.__dict__.get("sources"),
-                self.__dict__.get("scales"),
-                self.__dict__.get("transfer"),
-                self.__dict__.get("profiles"),
-            ):
-                if panel is not None and hasattr(panel, name):
-                    return getattr(panel, name)
-        raise AttributeError(name)
