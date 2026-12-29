@@ -40,8 +40,10 @@ def test_notices_include_both_qt_licenses_and_wheel_text(tmp_path):
 
 def test_source_checksums_match_both_release_downloads():
     version = run_path(str(SCRIPT))["QT_VERSION"]
-    lines = SCRIPT.with_name("qt-sources.sha256").read_text().splitlines()
-    workflow = (SCRIPT.parents[2] / ".github/workflows/release.yml").read_text()
+    sums = SCRIPT.with_name("qt-sources.sha256")
+    lines = sums.read_text(encoding="utf-8").splitlines()
+    release = SCRIPT.parents[2] / ".github/workflows/release.yml"
+    workflow = release.read_text(encoding="utf-8")
     names = []
     for line in lines:
         digest, name = line.split("  ")
