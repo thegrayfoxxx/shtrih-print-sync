@@ -5,12 +5,14 @@ It installs only for the current Windows user, creates a Start menu shortcut
 and an optional desktop shortcut, and leaves settings, history, diagnostics
 and credentials untouched.
 
-The installer installs only `ShtrihPrintSync.exe` and `LICENSE.txt`. It does not
+The installer includes `ShtrihPrintSync.exe`, `LICENSE.txt` and the optional
+`ShtrihPrintSync-ServiceManager.exe`. Service management requests elevation.
+The installer does not
 install, replace or modify DrvLP / `AddIn.DrvLP`.
 
 The Release workflow inspects the portable archive for the application theme,
 icons, version metadata, Europe/Moscow time zone and the SDK's `_driver_host.ps1`.
-It checks upgrades from 0.4.1, 0.5.0, 0.6.0, 0.7.0, 0.8.0 and 0.9.0 on separate disposable
+It checks upgrades from 0.4.1, 0.5.0, 0.6.0, 0.7.0, 0.8.0, 0.9.0 and 0.10.0 on separate disposable
 Windows runners. See the [upgrade checklist](../../docs/windows-upgrade-check.md).
 
 ## Icon
@@ -36,7 +38,7 @@ Build the portable executable first, from the repository root:
 ```powershell
 uv sync --locked
 $icon = (Resolve-Path 'src/shtrih_print_sync/assets/icon.ico').Path
-uv run --isolated --locked --no-dev --group build python packaging/windows/notices.py
+uv run --isolated --locked --no-dev --group build --group service python packaging/windows/notices.py
 if ($LASTEXITCODE -ne 0) { throw 'Cannot collect license notices.' }
 $notices = (Resolve-Path 'build/THIRD-PARTY.txt').Path
 uv run --isolated --locked --no-dev --group build pyinstaller --onefile --windowed --name ShtrihPrintSync --icon $icon --copy-metadata shtrih-print-sync --add-data "${notices}:shtrih_print_sync" --collect-data shtrih_print_sync --collect-data shtrih_print_sdk --collect-all tzdata --specpath build --distpath dist/windows src/shtrih_print_sync/__main__.py
@@ -66,6 +68,9 @@ script's `OutputDir` is relative to the script location.
 
 ```powershell
 $version = (uv run --locked python -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])").Trim()
+./packaging/windows/build_automation.ps1
+ISCC.exe "/DAppVersion=$version" "packaging\windows\ServiceManager.iss"
+if ($LASTEXITCODE -ne 0) { throw "Manager build failed: $LASTEXITCODE" }
 ISCC.exe "/DAppVersion=$version" "packaging\windows\ShtrihPrintSync.iss"
 if ($LASTEXITCODE -ne 0) { throw "ISCC failed: $LASTEXITCODE" }
 ```

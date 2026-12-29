@@ -37,6 +37,7 @@ from ...infrastructure.storage.files import operation_lock
 from ...infrastructure.storage.settings import SettingsStore
 from ...presentation.journal import local_time
 from ..widgets.operator import label
+from .service import ServicePanel
 
 PHASE = {
     "off": "Выключено",
@@ -247,6 +248,9 @@ class AutomationDialog(QDialog):
         self.setWindowTitle("Автовыгрузка")
         self.resize(730, 540)
         layout = QVBoxLayout(self)
+        self.service = ServicePanel(self.store)
+        self.service.changed.connect(lambda: self._reload(self.rules.currentData()))
+        layout.addWidget(self.service)
         self.status = label("")
         layout.addWidget(self.status)
         self.rules = QComboBox()
@@ -283,6 +287,10 @@ class AutomationDialog(QDialog):
         timer = QTimer(self)
         timer.timeout.connect(self._refresh_test)
         timer.start(3000)
+
+    def reject(self) -> None:
+        if not self.service.pending:
+            super().reject()
 
     def _refresh_test(self) -> None:
         if any(rule.phase == "test" for rule in self.state.rules.values()):
@@ -340,6 +348,10 @@ class AutomationDialog(QDialog):
 
     def _action(self, name: str) -> None:
         try:
+            if self.service.pending not in ("", "Status"):
+                return
+            if name == "Обновить":
+                self.service.refresh()
             key = self.rules.currentData()
             rule = self.state.rules.get(key)
             if name in ("Добавить", "Изменить", "Проверить"):

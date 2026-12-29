@@ -3,13 +3,14 @@ import os
 import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QAccessible
-from PySide6.QtWidgets import QApplication, QComboBox
+from PySide6.QtWidgets import QApplication, QComboBox, QMessageBox
 
 from shtrih_print_sync.domain.settings import Scale, Settings
 from shtrih_print_sync.infrastructure.storage.local import LocalSettings
 from shtrih_print_sync.ui.settings import maintenance
 from shtrih_print_sync.ui.settings.automation import AutomationDialog, RuleEditor
 from shtrih_print_sync.ui.settings.page import SettingsPage
+from shtrih_print_sync.ui.settings.service import command
 
 
 @pytest.fixture
@@ -57,6 +58,45 @@ def test_automation_editor_requires_admin_and_explicit_device(page):
         not page._automation_button.isEnabled()
         or not page._automation_button.isVisible()
     )
+
+
+def test_service_controls_follow_windows_state_and_require_confirmation(
+    page, monkeypatch
+):
+    dialog = AutomationDialog(page.storage, page)
+    panel = dialog.service
+    requested = []
+    monkeypatch.setattr(panel, "_run", requested.append)
+    for status, expected in (
+        ("Absent", {"Install"}),
+        ("Running", {"Stop", "Remove"}),
+        ("Stopped", {"Start", "Remove"}),
+    ):
+        panel.pending = "Status"
+        panel._show_result(0, status)
+        assert {k for k, b in panel.buttons.items() if not b.isHidden()} == expected
+    monkeypatch.setattr(
+        QMessageBox, "question", lambda *args: QMessageBox.StandardButton.No
+    )
+    panel.buttons["Start"].click()
+    assert not requested
+    monkeypatch.setattr(
+        QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Yes
+    )
+    panel.buttons["Start"].click()
+    assert requested == ["Start"]
+    panel._show_result(20, "")
+    assert "Ошибка" in panel.text.text()
+
+
+def test_service_command_uses_fixed_actions_and_no_password(tmp_path):
+    path = tmp_path / "shop's manager.exe"
+    script = command("Install", path)
+    assert "shop''s manager.exe" in script and "-Verb RunAs" in script
+    assert "password" not in script.lower() and "/OWNER=$sid" in script
+    assert "RunAs" not in command("Status", path)
+    with pytest.raises(ValueError):
+        command("Invalid", path)
 
 
 def test_settings_accessible_names_identify_controls_even_without_selection(page):
