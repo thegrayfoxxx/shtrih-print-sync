@@ -3,12 +3,12 @@ import os
 import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QAccessible
-from PySide6.QtWidgets import QApplication, QComboBox, QMessageBox
+from PySide6.QtWidgets import QApplication, QComboBox, QScrollArea
 
 from shtrih_print_sync.domain.settings import Scale, Settings
+from shtrih_print_sync.infrastructure.storage.automation import Device
 from shtrih_print_sync.infrastructure.storage.local import LocalSettings
-from shtrih_print_sync.ui.settings import maintenance
-from shtrih_print_sync.ui.settings.automation import AutomationDialog, RuleEditor
+from shtrih_print_sync.ui.settings import automation, maintenance
 from shtrih_print_sync.ui.settings.page import SettingsPage
 from shtrih_print_sync.ui.settings.service import command
 
@@ -30,41 +30,162 @@ def page(tmp_path):
     app.processEvents()
 
 
-def test_automation_editor_requires_admin_and_explicit_device(page):
+def test_automation_editor_requires_admin_and_explicit_device(page, monkeypatch):
     settings = Settings(
         {}, {}, {"front": Scale("Весы", "localhost", 1111, 0, "unused", "fruit")}
     )
-    editor = RuleEditor(settings, None, page)
+    monkeypatch.setattr(automation, "parse_settings", lambda raw: settings)
+    page.open_section("automation")
+    panel = page.automation
+    assert panel.isVisible() and panel.window() is page
+    assert page._maintenance_tabs.tabText(page._automation_tab) == "Автовыгрузка"
+    assert not panel.buttons["Включить"].isEnabled()
+    panel.buttons["Добавить"].click()
+    editor = panel.editor
+    assert editor is not None and editor.window() is page and page.dirty
+    assert not panel.overview.isVisible()
     editor.name.setText("Утро")
     editor.mode.setCurrentIndex(2)
     editor.minutes.setValue(23)
-    editor._submit()
+    editor.save.click()
     assert "выберите весы" in editor.error.text()
     editor.targets.item(0).setCheckState(Qt.CheckState.Checked)
-    editor._submit()
+    editor.save.click()
     assert editor.spec.scales == ("front",)
     assert editor.spec.mode == "changes" and editor.spec.minutes == 23
     assert not editor.spec.delete_missing
-    dialog = AutomationDialog(page.storage, page)
-    assert not dialog.buttons["Включить"].isEnabled()
-    dialog.store.request("test", editor.spec, "config")
-    dialog._reload("test")
-    assert not dialog.buttons["Включить"].isEnabled()
-    assert "23 мин" in dialog.report.toPlainText()
-    dialog.buttons["Отключить"].click()
-    assert dialog.store.read().rules["test"].phase == "off"
+    assert panel.editor is None and not page.dirty
+    assert not panel.buttons["Включить"].isEnabled()
+    assert "23 мин" in panel.report.text()
+    key = panel.rules.currentData()
+    panel.buttons["Отключить"].click()
+    assert panel.store.read().rules[key].phase == "off"
+    panel.buttons["Изменить"].click()
+    panel.editor.name.setText("Черновик")
+    panel.editor.cancel.click()
+    assert panel.store.read().rules[key].spec.name == "Утро"
+    panel.buttons["Удалить"].click()
+    assert panel.prompt.isVisible() and panel.prompt.window() is page
+    panel.back.click()
+    assert key in panel.store.read().rules
+    panel.buttons["Удалить"].click()
     page.auth._lock()
-    assert (
-        not page._automation_button.isEnabled()
-        or not page._automation_button.isVisible()
+    assert not panel.isEnabled() and not panel.isVisible()
+    assert panel.pending is None
+    assert key in panel.store.read().rules
+
+
+def test_automation_empty_target_links_to_scales_inside_settings(page):
+    page.open_section("automation")
+    panel = page.automation
+    panel.buttons["Добавить"].click()
+    assert panel.setup.isVisible() and not page.dirty
+    panel.setup.click()
+    assert page._tabs.currentIndex() == page._scales_tab
+    assert not page.scales._scale_edit.isEnabled()
+    assert not page.scales._scale_remove.isEnabled()
+
+
+def test_review_targets_selected_scale_and_rejects_stale_confirmation(page):
+    panel = page.automation
+    for address in ("front", "back"):
+        panel.store.save(address, Device(hold="Нет результата"))
+    page.open_section("automation")
+    assert panel.held.isVisible()
+    panel.held.setCurrentIndex(panel.held.findData("back"))
+    panel.buttons["Сверка ПЛУ"].click()
+    assert "back" in panel.question.text()
+    panel.store.save("back", Device(hold="Новая запись"))
+    panel.confirm.click()
+    assert "изменилось" in panel.status.text()
+    assert panel.store.devices()["back"].hold == "Новая запись"
+    panel.buttons["Сверка ПЛУ"].click()
+    panel.confirm.click()
+    assert not panel.store.devices()["back"].hold
+    assert panel.store.devices()["front"].hold
+    assert not panel.held.isVisible()
+
+
+def test_automation_actions_follow_verified_plan(page):
+    panel = page.automation
+    spec = automation.Schedule("Утро", "changes", scales=("front",))
+    panel.store.request("test", spec, automation.fingerprint(page.storage.read()))
+    page.open_section("automation")
+    assert panel.buttons["Отключить"].text() == "Отменить проверку"
+    assert not panel.buttons["Проверить"].isVisible()
+    with panel.store.edit() as state:
+        state.rules["test"].phase = "ready"
+        state.rules["test"].preview = {"front": "plan"}
+    panel._refresh_test()
+    assert panel.buttons["Включить"].isVisible()
+    panel.buttons["Включить"].click()
+    assert panel.store.read().rules["test"].phase == "ready"
+    panel.confirm.click()
+    assert panel.store.read().rules["test"].phase == "on"
+    assert not panel.buttons["Включить"].isVisible()
+    panel.buttons["Пауза 30 мин"].click()
+    assert panel.buttons["Возобновить"].isVisible()
+    assert not panel.buttons["Пауза 30 мин"].isVisible()
+    panel.buttons["Возобновить"].click()
+    assert panel.buttons["Пауза 30 мин"].isVisible()
+    panel.buttons["Проверить"].click()
+    page.open_section("password")
+    assert panel.pending is None
+    assert panel.store.read().rules["test"].phase == "on"
+
+
+def test_settings_actions_fit_narrow_window(page):
+    page.resize(516, 440)
+    for section, action in (
+        ("scales", page.scales._label_check),
+        ("updates", page.maintenance._copy_update_diagnostics),
+    ):
+        page.open_section(section)
+        for _ in range(4):
+            QApplication.processEvents()
+        scroll = (
+            page._scales_scroll
+            if section == "scales"
+            else page._maintenance_tabs.currentWidget()
+        )
+        assert scroll.horizontalScrollBar().maximum() == 0
+        assert action.height() >= action.minimumSizeHint().height()
+        assert action.width() >= action.minimumSizeHint().width()
+
+
+def test_schedule_footer_stays_visible_and_draft_survives_lock(page, monkeypatch):
+    settings = Settings(
+        {}, {}, {"front": Scale("Весы", "localhost", 1111, 0, "unused", "fruit")}
     )
+    monkeypatch.setattr(automation, "parse_settings", lambda raw: settings)
+    page.resize(516, 530)
+    page.open_section("automation")
+    panel = page.automation
+    panel.buttons["Добавить"].click()
+    editor = panel.editor
+    editor.name.setText("Вечер")
+    QApplication.processEvents()
+    scroll = page._maintenance_tabs.currentWidget().findChild(QScrollArea)
+    assert scroll.horizontalScrollBar().maximum() == 0
+    scroll.verticalScrollBar().setValue(scroll.verticalScrollBar().maximum())
+    for button in (editor.save, editor.cancel):
+        assert button.isVisible() and button.window() is page
+        assert page.rect().contains(button.mapTo(page, button.rect().bottomRight()))
+    page.leave()
+    assert page.dirty and not editor.save.isVisible()
+    page.auth._auth_password.setText("test-password")
+    page.auth._auth_button.click()
+    assert editor.name.text() == "Вечер" and editor.save.isEnabled()
+    editor.cancel.click()
+    assert not page.dirty and not panel.navigation.isVisible()
+    assert scroll.verticalScrollBar().value() == 0
 
 
 def test_service_controls_follow_windows_state_and_require_confirmation(
     page, monkeypatch
 ):
-    dialog = AutomationDialog(page.storage, page)
-    panel = dialog.service
+    page.open_section("automation")
+    panel = page.automation.service
     requested = []
     monkeypatch.setattr(panel, "_run", requested.append)
     for status, expected in (
@@ -75,15 +196,12 @@ def test_service_controls_follow_windows_state_and_require_confirmation(
         panel.pending = "Status"
         panel._show_result(0, status)
         assert {k for k, b in panel.buttons.items() if not b.isHidden()} == expected
-    monkeypatch.setattr(
-        QMessageBox, "question", lambda *args: QMessageBox.StandardButton.No
-    )
     panel.buttons["Start"].click()
+    assert page.automation.prompt.isVisible()
+    page.automation.back.click()
     assert not requested
-    monkeypatch.setattr(
-        QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Yes
-    )
     panel.buttons["Start"].click()
+    page.automation.confirm.click()
     assert requested == ["Start"]
     panel._show_result(20, "")
     assert "Ошибка" in panel.text.text()

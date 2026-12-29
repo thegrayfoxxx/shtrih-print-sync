@@ -1,24 +1,21 @@
 """Администратор запрашивает план у службы и отдельно разрешает запись."""
 
 import sqlite3
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
-    QDialog,
     QFormLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
-    QMessageBox,
     QPlainTextEdit,
-    QPushButton,
-    QScrollArea,
     QSpinBox,
     QVBoxLayout,
     QWidget,
@@ -36,8 +33,10 @@ from ...infrastructure.storage.config import parse_settings
 from ...infrastructure.storage.files import operation_lock
 from ...infrastructure.storage.settings import SettingsStore
 from ...presentation.journal import local_time
+from ..widgets.icons import icon_button
 from ..widgets.operator import label
-from .service import ServicePanel
+from .forms import FormTools
+from .service import ACTIONS, ServicePanel
 
 PHASE = {
     "off": "Выключено",
@@ -67,7 +66,7 @@ def _summary(state: State) -> str:
     if not state.heartbeat or now - datetime.fromisoformat(state.heartbeat) > timedelta(
         minutes=2
     ):
-        return "Нет сигнала службы. Проверьте её установку и учётную запись."
+        return "Служба ещё не подтвердила связь с этим профилем. Проверьте её состояние и учётную запись."
     if state.paused(now):
         return f"Пауза до {local_time(state.pause)}."
     upcoming = [
@@ -83,35 +82,54 @@ def _summary(state: State) -> str:
     )
 
 
-class RuleEditor(QDialog):
+class RuleEditor(QWidget, FormTools):
+    submitted = Signal()
+    cancelled = Signal()
+
     def __init__(self, settings: Settings, spec: Schedule | None, parent: QWidget):
         super().__init__(parent)
-        self.setWindowTitle("Расписание автовыгрузки")
-        self.resize(620, 640)
         self.settings = settings
         layout = QVBoxLayout(self)
-        area = QScrollArea()
-        area.setWidgetResizable(True)
-        body = QWidget()
-        area.setWidget(body)
-        layout.addWidget(area)
-        form = QFormLayout(body)
-        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        layout.setContentsMargins(0, 0, 0, 0)
+        panel, content = self._panel(
+            "Изменить расписание" if spec else "Новое расписание"
+        )
+        layout.addWidget(panel)
+        form = self._form()
+        content.addLayout(form)
         self.name = QLineEdit(spec.name if spec else "")
+        self.name.setAccessibleName("Название расписания")
         form.addRow("Название", self.name)
         self._targets(form, spec)
-        self._timing(form, spec)
-        self._policy(form, spec)
-        self.error = label("")
-        layout.addWidget(self.error)
-        button = QPushButton("Сохранить и проверить без записи")
-        button.clicked.connect(self._submit)
-        layout.addWidget(button)
+        for caption, build in (
+            ("Когда выгружать", self._timing),
+            ("Защита от ошибок", self._policy),
+        ):
+            panel, content = self._panel(caption)
+            layout.addWidget(panel)
+            form = self._form()
+            content.addLayout(form)
+            build(form, spec)
+        self.navigation = QWidget(self)
+        footer = QVBoxLayout(self.navigation)
+        footer.setContentsMargins(10, 0, 10, 8)
+        self.error = self._error_label()
+        footer.addWidget(self.error)
+        row = QHBoxLayout()
+        self.cancel = icon_button("Отмена", "back")
+        self.cancel.clicked.connect(self.cancelled.emit)
+        row.addWidget(self.cancel)
+        row.addStretch()
+        self.save = icon_button("Сохранить и проверить", "save", "primaryButton")
+        self.save.setToolTip("Сохранить и проверить без записи на весы")
+        self.save.clicked.connect(self._submit)
+        row.addWidget(self.save)
+        footer.addLayout(row)
 
     def _targets(self, form: QFormLayout, spec: Schedule | None) -> None:
         self.targets = QListWidget()
         self.targets.setAccessibleName("Весы и группы")
-        self.targets.setMinimumHeight(110)
+        self.targets.setFixedHeight(110)
         for kind, choices in (
             ("groups", self.settings.scale_groups),
             ("scales", self.settings.scales),
@@ -129,6 +147,7 @@ class RuleEditor(QDialog):
 
     def _timing(self, form: QFormLayout, spec: Schedule | None) -> None:
         self.mode = QComboBox()
+        self.mode.setAccessibleName("Режим автовыгрузки")
         for text, value in (
             ("В заданное время", "fixed"),
             ("Каждые N минут", "interval"),
@@ -145,13 +164,17 @@ class RuleEditor(QDialog):
             self.days.append(day)
         form.addRow("Дни начала", days)
         self.zone = QLineEdit(spec.timezone if spec else "Europe/Moscow")
+        self.zone.setAccessibleName("Часовой пояс графика")
         form.addRow("Часовой пояс графика", self.zone)
         self.times = QLineEdit(
             ", ".join(map(_time, spec.times)) if spec else "07:30, 15:00"
         )
+        self.times.setAccessibleName("Время запуска через запятую")
         form.addRow("Время через запятую", self.times)
         self.start = QLineEdit(_time(spec.start) if spec else "00:00")
         self.end = QLineEdit(_time(spec.end) if spec else "00:00")
+        self.start.setAccessibleName("Начало окна выгрузки")
+        self.end.setAccessibleName("Конец окна выгрузки")
         form.addRow("Начало окна", self.start)
         form.addRow("Конец (равны — сутки)", self.end)
         self.minutes = QSpinBox()
@@ -170,6 +193,7 @@ class RuleEditor(QDialog):
                 if self.mode.currentData() == "changes"
                 else "Выгружать каждые, мин"
             )
+            self.minutes.setAccessibleName(interval.text())
 
         self.mode.currentIndexChanged.connect(mode_changed)
         self.mode.setCurrentIndex(self.mode.findData(spec.mode if spec else "fixed"))
@@ -186,23 +210,31 @@ class RuleEditor(QDialog):
             field.setValue(value)
         form.addRow("Изменение цены от, %", self.percent)
         form.addRow("Доля таких товаров от, %", self.share)
+        self.percent.setAccessibleName("Изменение цены в процентах")
+        self.share.setAccessibleName("Доля товаров в процентах")
         self.reaction = QComboBox()
+        self.reaction.setAccessibleName("Действие при массовой переоценке")
         for text, value in (
             ("Остановить", "stop"),
             ("Предупредить и продолжить", "warn"),
-            ("Продолжить с записью в журнал", "log"),
+            ("Только запись в журнал", "log"),
         ):
             self.reaction.addItem(text, value)
         self.reaction.setCurrentIndex(
             self.reaction.findData(spec.reaction if spec else "stop")
         )
         form.addRow("Массовая переоценка", self.reaction)
-        self.delete = QCheckBox("Удалять исчезнувшие ПЛУ после двух проверок")
+        self.delete = QCheckBox("Удалять исчезнувшие ПЛУ")
         self.delete.setChecked(bool(spec and spec.delete_missing))
         form.addRow(self.delete)
         form.addRow(
             label(
-                "Только созданные автоматикой ПЛУ. Массовое удаление блокируется. Изменение правила выключит его до нового подтверждения."
+                "Удаление возможно после двух проверок и только для ПЛУ, созданных автоматически. Массовое удаление блокируется."
+            )
+        )
+        form.addRow(
+            label(
+                "После сохранения служба проверит данные без записи на весы. Расписание останется выключенным до подтверждения."
             )
         )
 
@@ -236,77 +268,167 @@ class RuleEditor(QDialog):
             self.spec.targets(self.settings)
         except ValueError as error:
             self.error.setText(str(error))
+            self.error.show()
             return
-        self.accept()
+        self.submitted.emit()
 
 
-class AutomationDialog(QDialog):
-    def __init__(self, storage: SettingsStore, parent: QWidget):
-        super().__init__(parent)
+class AutomationPanel(QWidget, FormTools):
+    editing_changed = Signal()
+    open_scales = Signal()
+
+    def __init__(self, storage: SettingsStore):
+        super().__init__()
         self.storage = storage
         self.store = AutomationStore(storage.path.parent)
-        self.setWindowTitle("Автовыгрузка")
-        self.resize(730, 540)
-        layout = QVBoxLayout(self)
-        self.service = ServicePanel(self.store)
-        self.service.changed.connect(lambda: self._reload(self.rules.currentData()))
-        layout.addWidget(self.service)
-        self.status = label("")
-        layout.addWidget(self.status)
-        self.rules = QComboBox()
-        self.rules.setAccessibleName("Расписание")
-        self.rules.currentIndexChanged.connect(self._show_rule)
-        layout.addWidget(self.rules)
-        self.report = QPlainTextEdit()
-        self.report.setReadOnly(True)
-        self.report.setAccessibleName("Проверка расписания")
-        layout.addWidget(self.report)
+        self.state = State()
+        self.editor: RuleEditor | None = None
+        self.pending: Callable[[], None] | None = None
+        self.navigation = QWidget(self)
+        self.footer = QVBoxLayout(self.navigation)
+        self.footer.setContentsMargins(0, 0, 0, 0)
+        self.navigation.hide()
+        self.body = QVBoxLayout(self)
+        self.body.setContentsMargins(0, 0, 0, 0)
+        self.overview = QWidget()
+        self.body.addWidget(self.overview)
+        layout = QVBoxLayout(self.overview)
+        layout.setContentsMargins(0, 0, 0, 0)
         self.buttons = {}
-        for names in (
-            ("Добавить", "Изменить", "Проверить", "Включить", "Отключить", "Удалить"),
-            ("Обновить", "Пауза 30 мин", "Возобновить", "Сверка ПЛУ"),
-        ):
-            row = QHBoxLayout()
-            for name in names:
-                button = QPushButton(name)
-                button.clicked.connect(
-                    lambda checked=False, name=name: self._action(name)
-                )
-                self.buttons[name] = button
-                row.addWidget(button)
-            layout.addLayout(row)
-        self.cashier = QCheckBox("Разрешить кассиру приостанавливать обмен на 30 минут")
-        self.cashier.clicked.connect(lambda: self._action("Права"))
-        layout.addWidget(self.cashier)
+        self.status = label("")
+        self._schedules(layout)
+        self._service(layout)
+        self.events, content = self._panel("Последние события")
+        layout.addWidget(self.events)
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
+        self.log.setFixedHeight(145)
         self.log.setAccessibleName("События автовыгрузки")
-        layout.addWidget(self.log)
-        self.state = State()
-        self._action("Обновить")
+        content.addWidget(self.log)
+        self._confirmation()
         timer = QTimer(self)
         timer.timeout.connect(self._refresh_test)
         timer.start(3000)
 
-    def reject(self) -> None:
-        if not self.service.pending:
-            super().reject()
+    def _service(self, layout: QVBoxLayout):
+        panel, content = self._panel("Служба Windows")
+        layout.addWidget(panel)
+        self.service = ServicePanel(self.store)
+        self.service.changed.connect(self._refresh)
+        self.service.confirmation.connect(self._service_confirmation)
+        content.addWidget(self.service)
+        self.held = QComboBox()
+        self.held.setAccessibleName("Весы для сверки ПЛУ")
+        content.addWidget(self.held)
+        self._buttons(
+            content,
+            ("Обновить", "refresh"),
+            ("Пауза 30 мин", "later"),
+            ("Возобновить", "success"),
+            ("Сверка ПЛУ", "scale"),
+        )
+        self.cashier = QCheckBox("Разрешить кассиру паузу на 30 минут")
+        self.cashier.clicked.connect(lambda: self._action("Права"))
+        content.addWidget(self.cashier)
+
+    def _schedules(self, layout: QVBoxLayout):
+        panel, content = self._panel("Расписания")
+        layout.addWidget(panel)
+        content.addWidget(self.status)
+        self.rules = QComboBox()
+        self.rules.setAccessibleName("Расписание")
+        self.rules.currentIndexChanged.connect(self._show_rule)
+        content.addWidget(self.rules)
+        self.empty = label(
+            "Добавьте расписание, выберите весы и время. Сначала служба проверит данные без записи."
+        )
+        content.addWidget(self.empty)
+        self.setup = icon_button("Открыть весы", "scale", "secondaryButton")
+        self.setup.clicked.connect(self.open_scales.emit)
+        self.setup.hide()
+        content.addWidget(self.setup, 0, Qt.AlignmentFlag.AlignLeft)
+        self.report = label("")
+        self.report.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        self.report.setAccessibleName("Проверка расписания")
+        content.addWidget(self.report)
+        self._buttons(
+            content, ("Добавить", "add"), ("Изменить", "edit"), ("Удалить", "remove")
+        )
+        self._buttons(
+            content,
+            ("Проверить", "diagnostics"),
+            ("Включить", "success"),
+            ("Отключить", "close"),
+        )
+
+    def _confirmation(self):
+        self.prompt, content = self._panel("Подтверждение действия")
+        self.body.addWidget(self.prompt)
+        self.question = label("")
+        content.addWidget(self.question)
+        row = self._actions(content)
+        self.back = icon_button("Отмена", "back")
+        self.back.clicked.connect(self._dismiss)
+        row.addWidget(self.back)
+        row.addStretch()
+        self.confirm = icon_button("Подтвердить", "success", "primaryButton")
+        self.confirm.clicked.connect(self._confirmed)
+        row.addWidget(self.confirm)
+        self.prompt.hide()
+
+    def _buttons(self, layout: QVBoxLayout, *items: tuple[str, str]) -> None:
+        row = self._actions(layout)
+        for name, icon in items:
+            role = {
+                "Добавить": "primaryButton",
+                "Включить": "primaryButton",
+                "Удалить": "dangerButton",
+            }.get(name, "secondaryButton")
+            button = icon_button(name, icon, role)
+            button.clicked.connect(lambda checked=False, name=name: self._action(name))
+            self.buttons[name] = button
+            row.addWidget(button)
+        row.addStretch()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self.editor is None and self.isEnabled():
+            self._action("Обновить")
+
+    def hideEvent(self, event):
+        if self.pending:
+            self._dismiss()
+        super().hideEvent(event)
+
+    def _refresh(self):
+        if self.overview.isVisible() and self.isEnabled():
+            self._action("Состояние")
 
     def _refresh_test(self) -> None:
         if any(rule.phase == "test" for rule in self.state.rules.values()):
-            self._action("Обновить")
+            self._refresh()
 
     def _show_rule(self) -> None:
         rule = self.state.rules.get(self.rules.currentData())
-        self.report.setPlainText(
-            self._details(rule)
-            if rule
-            else "Добавьте расписание. Для проверки требуется служба Windows."
+        self.rules.setVisible(bool(rule))
+        self.report.setVisible(bool(rule))
+        self.empty.setVisible(not rule)
+        self.report.setText(self._details(rule) if rule else "")
+        phase = rule.phase if rule else ""
+        for name, visible in (
+            ("Изменить", bool(rule)),
+            ("Удалить", bool(rule)),
+            ("Проверить", bool(rule) and phase != "test"),
+            ("Включить", phase == "ready"),
+            ("Отключить", phase in ("on", "test")),
+        ):
+            self.buttons[name].setVisible(visible)
+            self.buttons[name].setEnabled(visible)
+        self.buttons["Отключить"].setText(
+            "Отменить проверку" if phase == "test" else "Отключить"
         )
-        for name in ("Изменить", "Проверить", "Включить", "Отключить", "Удалить"):
-            self.buttons[name].setEnabled(
-                bool(rule and (name != "Включить" or rule.phase == "ready"))
-            )
 
     def _details(self, rule: Rule) -> str:
         spec = rule.spec
@@ -315,111 +437,237 @@ class AutomationDialog(QDialog):
             "changes": "При изменениях 1С",
             "interval": "По интервалу",
         }[spec.mode]
-        timing = (
-            ", ".join(map(_time, spec.times))
-            if spec.mode == "fixed"
-            else f"{_time(spec.start)}–{_time(spec.end)} каждые {spec.minutes} мин"
-        )
-        days = " ".join("Пн Вт Ср Чт Пт Сб Вс".split()[i] for i in spec.days)
-        deletion = " · УДАЛЕНИЕ ВКЛЮЧЕНО" if spec.delete_missing else ""
-        return f"{mode}: {days}, {timing} ({spec.timezone}){deletion}\n{rule.report}"
-
-    def _request(self, name: str, key: str, rule: Rule | None) -> str:
-        raw = self.storage.read()
-        if name == "Проверить" and rule:
-            if rule.phase == "on" and not self._confirm(
-                "Проверка отключит расписание до нового подтверждения. Продолжить?"
-            ):
-                return key
-            spec = rule.spec
+        if spec.mode == "fixed":
+            timing = ", ".join(map(_time, spec.times))
         else:
-            editor = RuleEditor(
-                parse_settings(raw),
-                rule.spec if rule and name == "Изменить" else None,
-                self,
+            window = (
+                "круглосуточно"
+                if spec.start == spec.end == 0
+                else f"{_time(spec.start)}–{_time(spec.end)}"
             )
-            if not editor.exec():
-                return key
-            spec = editor.spec
-        if name == "Добавить":
-            key = uuid4().hex
-        self.store.request(key, spec, fingerprint(raw))
-        return key
+            timing = f"{window}, каждые {spec.minutes} мин"
+        days = (
+            "ежедневно"
+            if len(spec.days) == 7
+            else " ".join("Пн Вт Ср Чт Пт Сб Вс".split()[i] for i in spec.days)
+        )
+        deletion = " · УДАЛЕНИЕ ВКЛЮЧЕНО" if spec.delete_missing else ""
+        return f"{mode}: {days}, {timing} ({spec.timezone}){deletion}\n{rule.report}".strip()
 
-    def _action(self, name: str) -> None:
+    def _edit(self, key: str, rule: Rule | None) -> None:
+        raw = self.storage.read()
+        settings = parse_settings(raw)
+        if not settings.scales:
+            self.status.setText("Сначала добавьте весы и включите их в выгрузку.")
+            self.status.show()
+            self.setup.show()
+            self.empty.hide()
+            return
+        editor = RuleEditor(settings, rule.spec if rule else None, self)
+        self.editor = editor
+        self.overview.hide()
+        self.body.addWidget(editor)
+        self.footer.addWidget(editor.navigation)
+        self.navigation.show()
+        editor.cancelled.connect(self._close_editor)
+        editor.submitted.connect(lambda: self._save_editor(key, fingerprint(raw)))
+        self.editing_changed.emit()
+        editor.name.setFocus()
+
+    def _save_editor(self, key: str, config: str) -> None:
+        editor = self.editor
+        if not editor or not self.isEnabled():
+            return
         try:
-            if self.service.pending not in ("", "Status"):
+            if config != fingerprint(self.storage.read()):
+                raise ValueError("Настройки изменились. Откройте расписание заново.")
+            self.store.request(key, editor.spec, config)
+        except ERRORS as error:
+            editor.error.setText(
+                str(error)
+                if isinstance(error, ValueError)
+                else "Не удалось сохранить расписание."
+            )
+            editor.error.show()
+            return
+        self._close_editor()
+        self._action("Состояние", selected=key)
+
+    def _close_editor(self):
+        if self.editor:
+            self.navigation.hide()
+            self.footer.removeWidget(self.editor.navigation)
+            self.editor.navigation.hide()
+            self.editor.navigation.deleteLater()
+            self.editor.hide()
+            self.body.removeWidget(self.editor)
+            self.editor.deleteLater()
+            self.editor = None
+        self.overview.show()
+        self.editing_changed.emit()
+        self.buttons["Добавить"].setFocus()
+
+    def _action(self, name: str, *, selected: str | None = None) -> None:
+        try:
+            if (
+                not self.isEnabled()
+                or self.service.pending not in ("", "Status")
+                or self.pending
+                or self.editor
+            ):
                 return
             if name == "Обновить":
                 self.service.refresh()
-            key = self.rules.currentData()
+            key = selected or self.rules.currentData()
             rule = self.state.rules.get(key)
-            if name in ("Добавить", "Изменить", "Проверить"):
-                key = self._request(name, key, rule)
-            elif name == "Включить" and rule:
-                if self._confirm(
-                    "Разрешить автоматическую запись на указанные весы со следующего запуска?\n"
-                    + self._details(rule)
-                ):
-                    self.store.activate(
-                        key, rule.revision, fingerprint(self.storage.read())
-                    )
-            elif name in ("Отключить", "Удалить"):
-                if name == "Отключить" or self._confirm("Удалить расписание?"):
-                    self.store.disable(key, remove=name == "Удалить")
+            if name == "Добавить":
+                return self._edit(uuid4().hex, None)
+            if name == "Изменить" and rule:
+                return self._edit(key, rule)
+            if rule and name in ("Проверить", "Включить", "Удалить", "Отключить"):
+                self._rule_action(name, key, rule)
+                if self.pending:
+                    return
             elif name == "Права":
                 with self.store.edit() as state:
                     state.cashier = self.cashier.isChecked()
             elif name in ("Пауза 30 мин", "Возобновить"):
                 self.store.pause(0 if name == "Возобновить" else 30, admin=True)
             elif name == "Сверка ПЛУ":
-                self._resolve()
+                return self._resolve()
             self._reload(key)
         except ERRORS as error:
+            self.status.show()
             self.status.setText(
                 str(error)
                 if isinstance(error, ValueError)
                 else "Проверьте доступность настроек, журнала и занятость весов."
             )
 
-    def _confirm(self, text: str) -> bool:
-        return (
-            QMessageBox.question(
-                self,
-                "Автовыгрузка",
-                text,
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
+    def _rule_action(self, name: str, key: str, rule: Rule) -> None:
+        def check():
+            self.store.request(key, rule.spec, fingerprint(self.storage.read()))
+
+        if name == "Проверить":
+            if rule.phase == "on":
+                self._ask(
+                    "Проверить",
+                    f"Расписание «{rule.spec.name}» будет отключено до нового подтверждения.",
+                    check,
+                )
+            else:
+                check()
+        elif name == "Включить":
+            self._ask(
+                "Включить",
+                f"Разрешить запись по расписанию «{rule.spec.name}» со следующего запуска?\n"
+                + self._details(rule),
+                lambda: self.store.activate(
+                    key, rule.revision, fingerprint(self.storage.read())
+                ),
             )
-            == QMessageBox.StandardButton.Yes
-        )
+        elif name == "Удалить":
+            self._ask(
+                "Удалить расписание",
+                f"Удалить расписание «{rule.spec.name}»? Товары на весах сохранятся.",
+                lambda: self.store.disable(key, remove=True),
+            )
+        elif name == "Отключить":
+            self.store.disable(key)
+
+    def _service_confirmation(self, action: str, detail: str):
+        self._ask(ACTIONS[action], detail, lambda: self.service.confirmed(action))
+
+    def _ask(self, action: str, text: str, callback: Callable[[], None]) -> None:
+        self.pending = callback
+        self.question.setText(text)
+        self.confirm.setText(action)
+        self.overview.hide()
+        self.prompt.show()
+        self.back.setFocus()
+
+    def _dismiss(self):
+        self.pending = None
+        self.prompt.hide()
+        self.overview.show()
+
+    def _confirmed(self):
+        callback = self.pending
+        self._dismiss()
+        if not callback or not self.isEnabled():
+            return
+        try:
+            callback()
+            self._refresh()
+        except ERRORS as error:
+            self.status.show()
+            self.status.setText(
+                str(error)
+                if isinstance(error, ValueError)
+                else "Не удалось выполнить действие. Проверьте доступ к настройкам и занятость весов."
+            )
 
     def _resolve(self) -> None:
-        for address, device in self.store.devices().items():
-            if device.hold and self._confirm(
-                f"{address}: {device.hold}\nВы вручную сверили ПЛУ и план? Расписания с этими весами будут отключены до повторной проверки."
-            ):
-                with operation_lock("exchange"):
-                    self.store.resolve(address, parse_settings(self.storage.read()))
+        address = self.held.currentData()
+        device = self.store.devices().get(address)
+        if not device or not device.hold:
+            self._refresh()
+            return
+        unresolved = self.store.unresolved(address)
+
+        def review():
+            with operation_lock("exchange"):
+                if (
+                    self.store.devices().get(address) != device
+                    or self.store.unresolved(address) != unresolved
+                ):
+                    raise ValueError(
+                        "Состояние весов изменилось. Повторите сверку ПЛУ."
+                    )
+                self.store.resolve(address, parse_settings(self.storage.read()))
+
+        self._ask(
+            "Подтвердить сверку",
+            f"{address}: {device.hold}\nВы вручную сверили ПЛУ и план? Расписания с этими весами будут отключены до повторной проверки.",
+            review,
+        )
 
     def _reload(self, key: str | None) -> None:
         self.state = self.store.read()
-        self.status.setText(_summary(self.state))
+        self.setup.hide()
+        self.status.setText(
+            _summary(self.state) if self.state.rules or self.state.pause else ""
+        )
+        self.status.setVisible(bool(self.status.text()))
         self.cashier.setChecked(self.state.cashier)
+        paused = self.state.paused(datetime.now(UTC))
+        self.buttons["Пауза 30 мин"].setVisible(
+            not paused and any(r.phase == "on" for r in self.state.rules.values())
+        )
+        self.buttons["Возобновить"].setVisible(paused)
         self.rules.clear()
         for ident, rule in self.state.rules.items():
             self.rules.addItem(f"{rule.spec.name} · {PHASE[rule.phase]}", ident)
         self.rules.setCurrentIndex(max(0, self.rules.findData(key)))
         self._show_rule()
         details = []
-        for address, device in self.store.devices().items():
+        devices = self.store.devices()
+        previous = self.held.currentData()
+        self.held.clear()
+        for address, device in devices.items():
+            if device.hold:
+                self.held.addItem(address, address)
             checked = local_time(device.checked) if device.checked else "—"
             synced = local_time(device.synced) if device.synced else "—"
             details.append(
                 f"{address}: {device.hold or device.message}\nПроверка: {checked} · Выгрузка: {synced}"
                 f" · Проверок без изменений подряд: {device.unchanged}"
             )
+        self.held.setCurrentIndex(max(0, self.held.findData(previous)))
+        self.held.setVisible(self.held.count() > 1)
+        self.buttons["Сверка ПЛУ"].setVisible(self.held.count() > 0)
         self.log.setPlainText("\n".join(details + self.state.notices))
+        self.events.setVisible(bool(details or self.state.notices))
 
 
 class AutomationStatus(QWidget):
@@ -431,7 +679,7 @@ class AutomationStatus(QWidget):
         row.setContentsMargins(22, 4, 22, 4)
         self.text = label("")
         row.addWidget(self.text, 1)
-        self.pause = QPushButton("Пауза 30 мин")
+        self.pause = icon_button("Пауза 30 мин", "later")
         self.pause.clicked.connect(self._pause)
         row.addWidget(self.pause)
         timer = QTimer(self)

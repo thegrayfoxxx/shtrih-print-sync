@@ -282,10 +282,11 @@ def test_retry_selects_only_failed_scales(
         assert_visible_button(app.retry_button)
         app.scales.setCurrentCell(app.rows["back"], 3)
         QTest.keyClick(app.summary_button, Qt.Key.Key_Space)
-        assert app.details_dialog.isVisible()
-        assert "Тест" in app.details.toPlainText()
-        QTest.keyClick(app.details_dialog, Qt.Key.Key_Escape)
-        assert not app.details_dialog.isVisible()
+        assert app.reports.text.isVisible() and app.reports.text.window() is window
+        assert "Тест" in app.reports.text.toPlainText()
+        QTest.keyClick(app.reports.text, Qt.Key.Key_Escape)
+        assert not app.reports.report.isVisible()
+        assert app.scales.currentRow() == app.rows["back"]
         app.check_button.click()
         wait_for(lambda: app.job is None)
         assert app.retry_button.isEnabled()
@@ -432,11 +433,14 @@ def test_retry_selects_only_failed_scales(
             page._select_key(page.scales._scale_list, "back")
             assert page.scales._scale_plan.isEnabled()
             page.scales._scale_plan.click()
-            wait_for(lambda: page.scales._write_plan_dialog.isVisible())
-            text = page.scales._write_plan_output.toPlainText()
+            wait_for(lambda: page.scales.reports.text.isVisible())
+            assert page.scales.reports.text.window() is window
+            text = page.scales.reports.text.toPlainText()
             assert "back — план записи без изменения весов" in text
             assert "119,90 → 129,90 ₽/кг" in text
-            page.scales._write_plan_dialog.accept()
+            page.scales.reports.back.click()
+            assert page.scales._scale_plan.isVisible()
+            assert page._selected_key(page.scales._scale_list) == "back"
         page._tabs.setCurrentIndex(page._source_tab)
         page.sources._source_button.click()
         page.sources._source_url.setText("https://example.com/a/sbm/new")
@@ -2512,7 +2516,7 @@ def test_admin_label_confirmation_is_invalidated_by_scale_edit(
         wait_for(lambda: not window.settings_busy)
         assert "Весы: Проверено" in page._setup_route.text()
         assert page.scales._label_check.isEnabled()
-        assert page.scales._label_check.text() == "Подтвердить контрольную этикетку…"
+        assert page.scales._label_check.text() == "Подтвердить этикетку…"
         monkeypatch.setattr(
             QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Yes
         )

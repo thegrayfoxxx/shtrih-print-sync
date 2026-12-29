@@ -10,9 +10,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
-    QDialog,
     QFrame,
-    QHBoxLayout,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -42,6 +40,7 @@ from ...infrastructure.storage.decoding import load_scale
 from ...infrastructure.storage.files import operation_lock
 from ...presentation.formatting import format_write_plan
 from ..widgets.icons import icon_button
+from ..widgets.report import ReportStack
 from .forms import FormTools, PanelContext
 from .settings_map import (
     ScaleMapCheck,
@@ -98,13 +97,13 @@ class Scales(FormTools):
         actions.setContentsMargins(0, 0, 0, 0)
         actions.setSpacing(6)
 
-        management = QHBoxLayout()
+        management = self._actions(actions)
         self._scale_add = icon_button("Добавить весы…", "add", "primaryButton")
         self._scale_add.clicked.connect(lambda: self._open_scale_form(None))
         management.addWidget(self._scale_add)
-        edit = icon_button("Изменить…", "edit", "secondaryButton")
-        edit.clicked.connect(self._edit_scale)
-        management.addWidget(edit)
+        self._scale_edit = icon_button("Изменить…", "edit", "secondaryButton")
+        self._scale_edit.clicked.connect(self._edit_scale)
+        management.addWidget(self._scale_edit)
         self._scale_groups_button = icon_button(
             "Группы весов…", "select", "secondaryButton"
         )
@@ -115,9 +114,8 @@ class Scales(FormTools):
         self._scale_groups_button.clicked.connect(self.open_groups)
         management.addWidget(self._scale_groups_button)
         management.addStretch(1)
-        actions.addLayout(management)
 
-        checks = QHBoxLayout()
+        checks = self._actions(actions)
         self._scale_check = icon_button("Проверить связь", "diagnostics")
         self._scale_check.setToolTip("Проверить, отвечают ли весы. Данные не меняются.")
         self._scale_check.clicked.connect(self._check_selected_scale)
@@ -135,17 +133,17 @@ class Scales(FormTools):
         self._scale_diagnose.clicked.connect(self._open_scale_diagnostics)
         checks.addWidget(self._scale_diagnose)
         checks.addStretch(1)
-        actions.addLayout(checks)
 
-        confirmation = QHBoxLayout()
-        self._label_check = icon_button("Подтвердить контрольную этикетку…", "success")
+        confirmation = self._actions(actions)
+        self._label_check = icon_button("Подтвердить этикетку…", "success")
         self._label_check.clicked.connect(self._confirm_control_label)
         confirmation.addWidget(self._label_check)
         confirmation.addStretch(1)
-        remove = icon_button("Удалить из программы", "remove", "dangerButton")
-        remove.clicked.connect(self._remove_scale)
-        confirmation.addWidget(remove)
-        actions.addLayout(confirmation)
+        self._scale_remove = icon_button(
+            "Удалить из программы", "remove", "dangerButton"
+        )
+        self._scale_remove.clicked.connect(self._remove_scale)
+        confirmation.addWidget(self._scale_remove)
         layout.addLayout(actions)
 
         self._scale_list = QListWidget()
@@ -155,32 +153,15 @@ class Scales(FormTools):
             self.context.update_actions_enabled
         )
         layout.addWidget(self._scale_list, 1)
-        self._build_plan_dialog()
         self._build_scale_form(layout)
         self._build_diagnostics(layout)
         return panel
 
-    def _build_plan_dialog(self) -> None:
-        self._write_plan_dialog = QDialog(self.context.dialog_parent)
-        self._write_plan_dialog.setWindowTitle("План записи без изменений на весах")
-        self._write_plan_dialog.resize(480, 300)
-        plan_layout = QVBoxLayout(self._write_plan_dialog)
-        self._write_plan_output = QPlainTextEdit()
-        self._write_plan_output.setReadOnly(True)
-        plan_layout.addWidget(self._write_plan_output)
-        plan_buttons = QHBoxLayout()
-        copy_plan = icon_button("Скопировать план", "copy", "secondaryButton")
-        copy_plan.clicked.connect(
-            lambda: QApplication.clipboard().setText(
-                self._write_plan_output.toPlainText()
-            )
+    def with_plan(self, scroll: QScrollArea) -> ReportStack:
+        self.reports = ReportStack(
+            scroll, "План записи без изменений на весах", self._scale_plan
         )
-        plan_buttons.addWidget(copy_plan)
-        plan_buttons.addStretch()
-        close_plan = icon_button("Закрыть", "back")
-        close_plan.clicked.connect(self._write_plan_dialog.accept)
-        plan_buttons.addWidget(close_plan)
-        plan_layout.addLayout(plan_buttons)
+        return self.reports
 
     def _build_scale_form(self, layout: QVBoxLayout) -> None:
         self._scale_form = QWidget()
@@ -671,13 +652,12 @@ class Scales(FormTools):
 
         def show(results: list[ScalePlanOutcome]) -> None:
             (outcome,) = results
-            self._write_plan_output.setPlainText(format_write_plan(outcome))
             self.context.status.setText(
                 "План записи не построен."
                 if outcome.error
                 else "Данные на весах не изменились."
             )
-            self._write_plan_dialog.open()
+            self.reports.show_report(format_write_plan(outcome))
 
         self.context.start_read(
             f"{scale.name}: сверяем товары и цены без записи…",

@@ -5,10 +5,12 @@ import sys
 from pathlib import Path
 
 from PySide6.QtCore import QProcess, Signal
-from PySide6.QtWidgets import QHBoxLayout, QMessageBox, QPushButton, QWidget
+from PySide6.QtWidgets import QVBoxLayout, QWidget
 
 from ...infrastructure.storage.automation import AutomationStore
+from ..widgets.icons import icon_button
 from ..widgets.operator import label
+from .forms import FormTools
 
 ACTIONS = {
     "Install": "Установить и включить службу",
@@ -43,6 +45,8 @@ def command(action: str, manager: Path) -> str:
 
 class ServicePanel(QWidget):
     changed = Signal()
+    busy = Signal(bool)
+    confirmation = Signal(str, str)
 
     def __init__(self, store: AutomationStore):
         super().__init__()
@@ -54,18 +58,29 @@ class ServicePanel(QWidget):
         self.process.finished.connect(self._finished)
         self.process.errorOccurred.connect(self._failed)
         self.pending = ""
-        row = QHBoxLayout(self)
-        row.setContentsMargins(0, 0, 0, 0)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
         self.text = label("")
-        row.addWidget(self.text, 1)
+        layout.addWidget(self.text)
+        row = FormTools._actions(layout)
         self.buttons = {}
         for action, title in ACTIONS.items():
-            button = QPushButton(title)
+            glyph = {
+                "Install": "add",
+                "Start": "success",
+                "Stop": "later",
+                "Remove": "remove",
+            }[action]
+            button = icon_button(
+                title,
+                glyph,
+                "dangerButton" if action == "Remove" else "secondaryButton",
+            )
             button.clicked.connect(lambda checked=False, a=action: self._request(a))
             button.hide()
             row.addWidget(button)
             self.buttons[action] = button
-        self.refresh()
+        row.addStretch()
 
     def refresh(self):
         if self.pending:
@@ -90,16 +105,10 @@ class ServicePanel(QWidget):
             "Start": "Включённые расписания возобновят работу.",
             "Stop": "Служба дождётся текущей операции. После перезагрузки Windows она запустится снова.",
         }[action]
-        if (
-            QMessageBox.question(
-                self,
-                "Автовыгрузка",
-                f"{ACTIONS[action]}?\n{detail}",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
-            != QMessageBox.StandardButton.Yes
-        ):
+        self.confirmation.emit(action, detail)
+
+    def confirmed(self, action: str):
+        if self.pending or not self.isEnabled():
             return
         if action in ("Install", "Remove"):
             try:
@@ -116,6 +125,8 @@ class ServicePanel(QWidget):
 
     def _run(self, action: str):
         self.pending = action
+        if action != "Status":
+            self.busy.emit(True)
         self.setEnabled(False)
         self.text.setText(
             "Проверка службы…" if action == "Status" else "Ожидание Windows…"
@@ -135,6 +146,10 @@ class ServicePanel(QWidget):
         )
 
     def _failed(self):
+        for button in self.buttons.values():
+            button.hide()
+        if self.pending not in ("", "Status"):
+            self.busy.emit(False)
         self.pending = ""
         self.setEnabled(True)
         self.text.setText(
@@ -160,4 +175,5 @@ class ServicePanel(QWidget):
         for name, button in self.buttons.items():
             button.setVisible(name in allowed)
         if action != "Status":
+            self.busy.emit(False)
             self.changed.emit()

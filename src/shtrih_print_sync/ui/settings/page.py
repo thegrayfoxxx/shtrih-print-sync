@@ -35,7 +35,7 @@ from ...infrastructure.storage.local import LocalSettings
 from ...infrastructure.storage.migrations import normalize_mappings
 from ..widgets.icons import glyph_icon, icon_button
 from .auth import Access
-from .automation import AutomationDialog
+from .automation import AutomationPanel
 from .forms import FormTools, PanelContext
 from .maintenance import Maintenance
 from .profiles import Profiles
@@ -178,7 +178,11 @@ class SettingsPage(QWidget, FormTools):
     @property
     def dirty(self) -> bool:
         """Есть ли несохранённые изменения настроек (пароль сюда не входит)."""
-        return bool(self._edited_forms) or not self.profiles._wizard.isHidden()
+        return (
+            bool(self._edited_forms)
+            or not self.profiles._wizard.isHidden()
+            or self.automation.editor is not None
+        )
 
     def open_section(self, section: str) -> None:
         if section in ("source", "profiles", "scales"):
@@ -191,6 +195,7 @@ class SettingsPage(QWidget, FormTools):
             )
             return
         maintenance_sections = {
+            "automation": self._automation_tab,
             "password": self._password_tab,
             "diagnostics": self._diagnostics_tab,
             "updates": self._updates_tab,
@@ -218,15 +223,18 @@ class SettingsPage(QWidget, FormTools):
 
         title = QLabel("Настройки выгрузки")
         title.setObjectName("pageTitle")
+        title.setWordWrap(True)
         subtitle = QLabel("Подключение к 1С, ассортимент, весы и обслуживание.")
         subtitle.setObjectName("subtitle")
         subtitle.setWordWrap(True)
-        layout.addWidget(title)
-        layout.addWidget(subtitle)
+        heading = QHBoxLayout()
+        heading.addWidget(title, 1)
+        layout.addLayout(heading)
 
         auth = QWidget()
         auth_layout = QVBoxLayout(auth)
         auth_layout.setContentsMargins(0, 0, 0, 0)
+        auth_layout.addWidget(subtitle)
         auth_layout.addWidget(self.auth._build_auth())
         auth_layout.addStretch()
         self._auth_panel = auth
@@ -239,20 +247,14 @@ class SettingsPage(QWidget, FormTools):
         self._setup_route = QLabel()
         self._setup_route.setObjectName("subtitle")
         self._setup_route.setWordWrap(True)
-        route_row = QHBoxLayout()
-        route_row.addWidget(self._setup_route, 1)
         self._map_button = icon_button("Карта выгрузки", "view", "secondaryButton")
         self._map_button.setObjectName("scaleMapButton")
         self._map_button.setToolTip(
             "Открыть карту сохранённых весов и проверок без обращения к 1С и весам."
         )
         self._map_button.clicked.connect(self.scales._open_scale_map)
-        route_row.addWidget(self._map_button)
-        self._automation_button = icon_button(
-            "Автовыгрузка", "settings", "secondaryButton"
-        )
-        self._automation_button.clicked.connect(self._open_automation)
-        editor.addLayout(route_row)
+        heading.addWidget(self._map_button)
+        editor.addWidget(self._setup_route)
         self._tabs = QTabWidget()
         self._source_tab, _ = self._add_scrollable_tab(
             "1С", "source", self.sources._build_source_panel()
@@ -261,15 +263,16 @@ class SettingsPage(QWidget, FormTools):
         self._profiles_tab, self._profiles_scroll = self._add_scrollable_tab(
             "Ассортимент", "catalog", self.profiles._build_profiles_panel()
         )
-        self._scales_tab, self._scales_scroll = self._add_scrollable_tab(
-            "Весы", "scale", self.scales._build_scales_panel()
+        self._scales_scroll = self._scrollable_tab(self.scales._build_scales_panel())
+        self._scales_tab = self._tabs.addTab(
+            self.scales.with_plan(self._scales_scroll), glyph_icon("scale"), "Весы"
         )
         self._maintenance_tab = self._tabs.addTab(
             self._build_maintenance_panel(), glyph_icon("settings"), "Обслуживание"
         )
         self._tabs.setTabToolTip(
             self._maintenance_tab,
-            "Пароль настроек, технические журналы, обновления и перенос.",
+            "Пароль, автовыгрузка, технические журналы, обновления и перенос.",
         )
         editor.addWidget(self._tabs, 1)
         self._operation_error.setAlignment(
@@ -318,10 +321,14 @@ class SettingsPage(QWidget, FormTools):
         container = QWidget()
         layout = QVBoxLayout(container)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(self._automation_button)
         self._maintenance_tabs = QTabWidget()
+        self.automation = AutomationPanel(self.storage)
+        self.automation.editing_changed.connect(self._update_actions_enabled)
+        self.automation.service.busy.connect(self._set_running)
+        self.automation.open_scales.connect(lambda: self.open_section("scales"))
         for caption, tooltip, panel in (
             ("Пароль", "Пароль настроек", self.auth._build_password_panel()),
+            ("Автовыгрузка", "Расписания и служба Windows", self.automation),
             (
                 "Журналы",
                 "Технические журналы",
@@ -334,10 +341,24 @@ class SettingsPage(QWidget, FormTools):
             ),
             ("Перенос", "Перенос настроек", self.transfer._build_transfer_panel()),
         ):
-            index = self._maintenance_tabs.addTab(self._scrollable_tab(panel), caption)
+            scroll = self._scrollable_tab(panel)
+            if panel is self.automation:
+                tab = QWidget()
+                content = QVBoxLayout(tab)
+                content.setContentsMargins(0, 0, 0, 0)
+                content.addWidget(scroll, 1)
+                content.addWidget(self.automation.navigation)
+                self.automation.editing_changed.connect(
+                    lambda scroll=scroll: scroll.verticalScrollBar().setValue(0)
+                )
+            else:
+                tab = scroll
+            index = self._maintenance_tabs.addTab(tab, caption)
             self._maintenance_tabs.setTabToolTip(index, tooltip)
             if caption == "Пароль":
                 self._password_tab = index
+            elif caption == "Автовыгрузка":
+                self._automation_tab = index
             elif caption == "Журналы":
                 self._diagnostics_tab = index
             elif caption == "Обновления":
@@ -427,15 +448,10 @@ class SettingsPage(QWidget, FormTools):
             and self.sources._mapping_dialog is None
         )
 
-    def _open_automation(self) -> None:
-        if self.auth._unlocked and self._automation_button.isEnabled():
-            dialog = AutomationDialog(self.storage, self)
-            dialog.exec()
-            dialog.deleteLater()
-
     def _update_actions_enabled(self) -> None:
         form_open = self._form_open()
-        enabled = self.auth._unlocked and not self._running and not form_open
+        available = self.auth._unlocked and not self._running and not form_open
+        enabled = available and self.automation.editor is None
         has_source = bool(self.service.sources)
         selected_source = self.sources._selected_source_id() is not None
         selected_mapping = self.sources._selected_mapping_id() is not None
@@ -445,7 +461,8 @@ class SettingsPage(QWidget, FormTools):
         self.transfer._export_button.setEnabled(enabled and has_source)
         self.transfer._import_button.setEnabled(enabled and not self.dirty)
         self._map_button.setEnabled(enabled and not self.dirty)
-        self._automation_button.setEnabled(enabled and not self.dirty)
+        self.automation.setEnabled(available and not self._edited_forms)
+        self.automation.navigation.setEnabled(self.automation.isEnabled())
         self.sources._source_button.setVisible(self.sources._source_form.isHidden())
         self.sources._source_button.setEnabled(
             enabled and (selected_source or not self.service.sources)
@@ -473,11 +490,19 @@ class SettingsPage(QWidget, FormTools):
         self.sources._mapping_delete.setEnabled(
             enabled and selected_mapping and self.sources._source_form.isHidden()
         )
+        self._update_scale_actions(enabled, has_source)
+        self._update_other_actions(selected_source)
+        self._sync_wizard_controls()
+        self._update_setup_route()
+
+    def _update_scale_actions(self, enabled: bool, has_source: bool) -> None:
         self.scales._scale_add.setVisible(self.scales._scale_form.isHidden())
         self.scales._scale_add.setEnabled(enabled and bool(self.service.profiles))
         self.scales._scale_groups_button.setEnabled(enabled)
         scale_key = self._selected_key(self.scales._scale_list)
         can_check = enabled and scale_key is not None
+        self.scales._scale_edit.setEnabled(can_check)
+        self.scales._scale_remove.setEnabled(can_check)
         self.scales._scale_check.setEnabled(can_check)
         self.scales._scale_plan.setEnabled(can_check and has_source)
         self.scales._scale_diagnose.setEnabled(can_check)
@@ -494,6 +519,8 @@ class SettingsPage(QWidget, FormTools):
             if self.scales._label_check.isEnabled()
             else "Сначала выберите включённые весы и проверьте связь."
         )
+
+    def _update_other_actions(self, selected_source: bool) -> None:
         self.sources._source_check.setEnabled(
             self.auth._unlocked
             and not self._running
@@ -510,8 +537,6 @@ class SettingsPage(QWidget, FormTools):
             and self.auth._unlocked
             and not self._running
         )
-        self._sync_wizard_controls()
-        self._update_setup_route()
 
     def _update_setup_route(self) -> None:
         enabled_scales = {
@@ -824,8 +849,15 @@ class SettingsPage(QWidget, FormTools):
             self._set_error(self._operation_error, "")
             self.scale_groups._scale_groups_dialog.hide()
             self._status.setText("Есть несохранённые изменения." if self.dirty else "")
+        if unlocked:
+            self._update_actions_enabled()
         self._editor.setVisible(unlocked)
+        self._map_button.setVisible(unlocked)
         self._auth_panel.setVisible(not unlocked)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._setup_route.setVisible(self.height() >= 540)
 
     def _secret_dialog(
         self,

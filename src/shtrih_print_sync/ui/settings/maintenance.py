@@ -94,7 +94,7 @@ class Maintenance(QObject, FormTools):
         self._background_updates.toggled.connect(self._background_updates_toggled)
         layout.addWidget(self._background_updates)
 
-        self._auto_install = QCheckBox("Устанавливать обновления автоматически")
+        self._auto_install = QCheckBox("Автоустановка обновлений")
         self._auto_install.setToolTip(
             "Доступно только для установленной версии программы и при включённой "
             "фоновой проверке обновлений."
@@ -112,7 +112,7 @@ class Maintenance(QObject, FormTools):
         preferences_row.addWidget(self._updates_save)
         layout.addLayout(preferences_row)
 
-        row = QHBoxLayout()
+        row = self._actions(layout)
         self._check_update = icon_button("Проверить обновления", "refresh")
         self._check_update.clicked.connect(self.update_requested.emit)
         row.addWidget(self._check_update)
@@ -121,9 +121,8 @@ class Maintenance(QObject, FormTools):
         self._install_update.hide()
         row.addWidget(self._install_update)
         row.addStretch()
-        layout.addLayout(row)
 
-        row = QHBoxLayout()
+        row = self._actions(layout)
         self._open_release = icon_button("Открыть страницу релизов", "external")
         self._open_release.clicked.connect(self.release_requested.emit)
         row.addWidget(self._open_release)
@@ -135,7 +134,6 @@ class Maintenance(QObject, FormTools):
         )
         row.addWidget(self._copy_update_diagnostics)
         row.addStretch()
-        layout.addLayout(row)
         self._release_notes = icon_button("Что нового…", "view")
         self._release_notes.clicked.connect(self.release_notes_requested.emit)
         self._release_notes.hide()

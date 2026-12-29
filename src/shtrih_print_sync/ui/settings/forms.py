@@ -4,7 +4,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, Qt
 from PySide6.QtWidgets import (
     QComboBox,
     QFormLayout,
@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QListWidget,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -19,6 +20,7 @@ from PySide6.QtWidgets import (
 from ...application.settings_service import SettingsService
 from ...infrastructure.jobs import SecretReader
 from ..widgets.icons import icon_button
+from ..widgets.operator import ActionRow
 from .settings_map import ScaleMapCheckStatus
 
 
@@ -44,8 +46,30 @@ class PanelContext:
     dialog_parent: QWidget
 
 
+class SettingsActions(ActionRow):
+    """Ряд внутри прокручиваемой вкладки сохраняет высоту всех кнопок."""
+
+    def reflow(self):
+        super().reflow()
+        self.setMinimumHeight(self.controls.minimumSize().height())
+
+    def event(self, event):
+        result = super().event(event)
+        if event.type() == QEvent.Type.LayoutRequest and self.isVisible():
+            self.reflow()
+        return result
+
+
 class FormTools:
     """Общие элементы форм и операции со списками без состояния страницы."""
+
+    @staticmethod
+    def _actions(layout: QVBoxLayout) -> QHBoxLayout:
+        row = SettingsActions()
+        # Ширину определяет область прокрутки, кнопки переносятся при сужении.
+        row.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        layout.addWidget(row)
+        return row.controls
 
     @staticmethod
     def _describe_combo(combo: QComboBox, caption: str) -> None:

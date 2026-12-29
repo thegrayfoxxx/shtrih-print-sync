@@ -16,10 +16,8 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QComboBox,
-    QDialog,
     QHBoxLayout,
     QMessageBox,
-    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QTableWidgetItem,
@@ -70,6 +68,7 @@ from .widgets.operator import (
     page_layout,
     table,
 )
+from .widgets.report import ReportStack
 
 
 def journal_target(key: str, scale: Scale) -> str:
@@ -104,27 +103,23 @@ class ExchangePage(QWidget):
         self.updating = False
         self.setup_section: str | None = None
 
-        layout = page_layout(self, "Выгрузка", "")
+        page = page_layout(self, "Выгрузка", "")
+        overview = QWidget()
+        self.summary_button = icon_button("Подробности…", "view", "secondaryButton")
+        self.reports = ReportStack(
+            overview, "Подробности выгрузки", self.summary_button
+        )
+        page.addWidget(self.reports, 1)
+        layout = QVBoxLayout(overview)
+        layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(8)
         self.write_summary = ""
         summary_row = QHBoxLayout()
         self.summary_label = label("", "subtitle")
         summary_row.addWidget(self.summary_label, 1)
-        self.summary_button = icon_button("Подробности…", "view", "secondaryButton")
         self.summary_button.clicked.connect(self.show_write_summary)
         summary_row.addWidget(self.summary_button)
         layout.addLayout(summary_row)
-        self.details_dialog = QDialog(self)
-        self.details_dialog.setWindowTitle("Подробности выгрузки")
-        self.details_dialog.resize(460, 260)
-        details_layout = QVBoxLayout(self.details_dialog)
-        self.details = QPlainTextEdit()
-        self.details.setAccessibleName("Подробности выгрузки")
-        self.details.setReadOnly(True)
-        details_layout.addWidget(self.details)
-        close_details = icon_button("Закрыть", "back")
-        close_details.clicked.connect(self.details_dialog.accept)
-        details_layout.addWidget(close_details)
         self.upload_actions = ActionRow()
         controls = self.upload_actions.controls
         self.upload_button = icon_button(
@@ -165,8 +160,8 @@ class ExchangePage(QWidget):
             self.retry_button,
         ):
             controls.addWidget(control)
-        controls.addStretch()
         controls.addWidget(self.settings_button)
+        controls.addStretch()
         self.settings_button.hide()
         layout.addWidget(self.upload_actions)
 
@@ -239,6 +234,8 @@ class ExchangePage(QWidget):
         self.progress.setFixedHeight(5)
         self.progress.hide()
         layout.addWidget(self.progress)
+        self.empty_space = QWidget()
+        layout.addWidget(self.empty_space, 1)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.collect_results)
         self.reload_settings()
@@ -478,6 +475,7 @@ class ExchangePage(QWidget):
         self.retry_button.setText(f"Повторить выгрузку ({len(retry_keys)})")
         self.check_button.setVisible(bool(self.rows) and not ready)
         self.scales.setVisible(bool(self.rows))
+        self.empty_space.setVisible(not self.rows)
         self.selection_bar.setVisible(bool(self.rows) and not confirm)
         groups_available = self.scale_group.count() > 1
         self.selection_label.setVisible(not groups_available)
@@ -544,10 +542,9 @@ class ExchangePage(QWidget):
         detail = self._selected_detail()
         if not (self.write_summary or detail):
             return
-        self.details.setPlainText(
+        self.reports.show_report(
             "\n\n".join(section for section in (self.write_summary, detail) if section)
         )
-        self.details_dialog.open()
 
     def _write_summary_text(
         self, ready_keys: list[str], retry_keys: list[str], selected: list[str]
@@ -1270,7 +1267,7 @@ class ExchangePage(QWidget):
 
     def show_details(self) -> None:
         self.summary_button.setVisible(
-            bool(self.write_summary or self._selected_detail())
+            self.job is None and bool(self.write_summary or self._selected_detail())
         )
 
     def open_settings(self) -> None:
