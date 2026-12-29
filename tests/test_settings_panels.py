@@ -1,7 +1,8 @@
 import os
 
 import pytest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtGui import QAccessible
+from PySide6.QtWidgets import QApplication, QComboBox
 
 from shtrih_print_sync.admin import SettingsPage
 from shtrih_print_sync.local import LocalSettings
@@ -23,6 +24,34 @@ def page(tmp_path):
     page.close()
     page.deleteLater()
     app.processEvents()
+
+
+def test_settings_accessible_names_identify_controls_even_without_selection(page):
+    fields = [
+        (page.sources._source_list, "Подключения к 1С"),
+        (page.sources._mapping_list, "Сопоставления полей выбранной базы 1С"),
+        (page.profiles._profile_list, "Профили ассортимента"),
+        (page.profiles._profile_id, "Идентификатор профиля"),
+        (page.profiles._profile_source, "Источник 1С"),
+        (page.profiles._profile_mapping, "Сопоставление полей 1С"),
+        (page.scales._scale_list, "Весы"),
+        (page.scales._scale_transport, "Способ связи"),
+        (page.scales._scale_profile, "Ассортимент"),
+        (page.scales._scale_enabled, "Включить в выгрузку"),
+        (page.scales._scale_udp_read_retries, "Повторы чтения при таймауте UDP"),
+        (page.scale_groups._scale_group_list, "Группы весов"),
+        (page.maintenance._log_level, "Уровень технических журналов"),
+    ]
+    for widget, expected in fields:
+        interface = QAccessible.queryAccessibleInterface(widget)
+        assert interface is not None
+        if isinstance(widget, QComboBox):
+            assert interface.text(QAccessible.Text.Description).startswith(
+                expected + "."
+            )
+            assert interface.text(QAccessible.Text.Value) == widget.currentText()
+        else:
+            assert interface.text(QAccessible.Text.Name) == expected
 
 
 def test_leave_clears_password_and_preserves_diagnostics_draft(page):

@@ -233,6 +233,7 @@ class Maintenance(QObject, FormTools):
             "DEBUG — самые подробные технические записи, INFO — основные "
             "события, WARNING — предупреждения и ошибки, ERROR — только ошибки."
         )
+        self._describe_combo(self._log_level, "Уровень технических журналов")
         self._log_level.currentIndexChanged.connect(
             lambda _index: self.mark_form_edited("diagnostics")
         )

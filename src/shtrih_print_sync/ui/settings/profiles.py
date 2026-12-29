@@ -135,6 +135,7 @@ class Profiles(FormTools):
         self._wizard.hide()
         row = QHBoxLayout()
         self._profile_list = QListWidget()
+        self._profile_list.setAccessibleName("Профили ассортимента")
         self._profile_list.setMinimumHeight(110)
         row.addWidget(self._profile_list, 1)
         side = QVBoxLayout()
@@ -195,6 +196,7 @@ class Profiles(FormTools):
         form = self._form(self._profile_form)
         self._profile_id_label = QLabel("Идентификатор профиля")
         self._profile_id = QLineEdit()
+        self._profile_id.setAccessibleName(self._profile_id_label.text())
         form.addRow(self._profile_id_label, self._profile_id)
         self._profile_source = QComboBox()
         self._profile_source.setObjectName("profileSource")
@@ -202,6 +204,7 @@ class Profiles(FormTools):
             lambda _index: self._profile_source_changed()
         )
         self._profile_source_label = QLabel("Источник 1С")
+        self._describe_combo(self._profile_source, self._profile_source_label.text())
         form.addRow(self._profile_source_label, self._profile_source)
         self._profile_mapping_label = QLabel("Сопоставление полей 1С")
         self._profile_mapping = QComboBox()
@@ -210,6 +213,7 @@ class Profiles(FormTools):
             lambda _index: self._profile_mapping_changed()
         )
         form.addRow(self._profile_mapping_label, self._profile_mapping)
+        self._describe_combo(self._profile_mapping, self._profile_mapping_label.text())
         self._profile_source_hint = QLabel(
             "Источник сохранённого ассортимента меняется отдельной командой "
             "«Сменить источник или сопоставление…», чтобы не переносить "
@@ -665,6 +669,7 @@ class Profiles(FormTools):
         layout.addWidget(hint)
         form = self._form()
         combo = QComboBox()
+        self._describe_combo(combo, "Источник 1С")
         combo.setObjectName("sourceChoice")
         combo.addItem("Выберите источник 1С", "")
         for source_id in self.service.sources:

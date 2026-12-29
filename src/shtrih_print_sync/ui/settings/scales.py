@@ -181,6 +181,7 @@ class Scales(FormTools):
         layout.addLayout(actions)
 
         self._scale_list = QListWidget()
+        self._scale_list.setAccessibleName("Весы")
         self._scale_list.setMinimumHeight(110)
         self._scale_list.itemSelectionChanged.connect(self.update_actions_enabled)
         layout.addWidget(self._scale_list, 1)
@@ -214,12 +215,15 @@ class Scales(FormTools):
             form.addRow(label, edit_field)
             self._scale_edits[key] = edit_field
         self._scale_transport = QComboBox()
+        self._describe_combo(self._scale_transport, "Способ связи")
         for transport, name in SCALE_TRANSPORT_NAMES.items():
             self._scale_transport.addItem(name, transport)
         form.addRow("Способ связи", self._scale_transport)
         self._scale_profile = QComboBox()
+        self._describe_combo(self._scale_profile, "Ассортимент")
         form.addRow("Ассортимент", self._scale_profile)
         self._scale_enabled = QComboBox()
+        self._describe_combo(self._scale_enabled, "Включить в выгрузку")
         self._scale_enabled.addItems(["Да", "Нет"])
         form.addRow("Включить в выгрузку", self._scale_enabled)
         self._scale_password = QLineEdit()
@@ -257,6 +261,9 @@ class Scales(FormTools):
         self._scale_udp_read_retries.setToolTip(
             "Число дополнительных попыток для каждого запроса предварительной "
             "проверки. 0 — без повторов. Команды записи не повторяются."
+        )
+        self._describe_combo(
+            self._scale_udp_read_retries, "Повторы чтения при таймауте UDP"
         )
         self._scale_udp_read_retries.currentIndexChanged.connect(
             lambda _index: self.mark_form_edited("scale")

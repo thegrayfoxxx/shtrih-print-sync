@@ -5,6 +5,7 @@ from typing import Any
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
+    QComboBox,
     QFormLayout,
     QFrame,
     QHBoxLayout,
@@ -22,6 +23,12 @@ from ...settings_map import (
 
 class FormTools:
     """Общие элементы форм и операции со списками без состояния страницы."""
+
+    @staticmethod
+    def _describe_combo(combo: QComboBox, caption: str) -> None:
+        # Qt может отдавать текущее значение вместо имени списка.
+        combo.setAccessibleName(caption)
+        combo.setAccessibleDescription(f"{caption}. {combo.toolTip()}".strip())
 
     @staticmethod
     def _panel(title: str) -> tuple[QFrame, QVBoxLayout]:

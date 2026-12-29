@@ -72,6 +72,7 @@ jobs:
             $env:QT_SCALE_FACTOR = $scale
             Write-Host "Running UI checks at QT_SCALE_FACTOR=$scale."
             uv run --locked pytest tests/test_settings_map.py tests/test_mapping_editor.py `
+              tests/test_settings_panels.py::test_settings_accessible_names_identify_controls_even_without_selection `
               tests/test_gui.py::test_offline_help_keyboard_navigation_and_version `
               tests/test_gui.py::test_retry_selects_only_failed_scales `
               tests/test_gui.py::test_unf_wizard_previews_selected_price_before_saving `
@@ -131,6 +132,20 @@ jobs:
               taskkill.exe /PID $process.Id /T /F | Out-Null
             }
           }
+
+      - name: Inventory the bundled DLLs and Python extensions
+        shell: pwsh
+        run: |
+          uv run --locked --group build python packaging/windows/audit_bundle.py dist/windows/ShtrihPrintSync.exe > build/native-components.json
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect native components.' }
+
+      - name: Save native component inventory for review
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-native-components
+          path: build/native-components.json
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Build per-user installer
         shell: pwsh

@@ -1,7 +1,7 @@
 """Collect redistribution notices in the isolated Windows build environment."""
 
 import sys
-from importlib.metadata import distributions
+from importlib.metadata import distributions, version
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -29,11 +29,19 @@ def collect(packages, python_license: Path) -> str:
         f"qt-everywhere-src-{QT_VERSION}.zip\n"
         "PySide6 и Shiboken: https://download.qt.io/official_releases/QtForPython/"
         f"pyside6/PySide6-{QT_VERSION}-src/pyside-setup-everywhere-src-{QT_VERSION}.zip\n"
-        "Исходники приложения и инструкция сборки: "
-        "https://github.com/thegrayfoxxx/shtrih-print-sync",
+        "Исходники приложения и инструкция пересборки с заменой библиотеки: "
+        "https://github.com/thegrayfoxxx/shtrih-print-sync/tree/"
+        f"v{version('shtrih-print-sync')}/packaging/windows",
         read_notice(HERE / "LGPL-3"),
         read_notice(HERE / "GPL-3"),
         f"Python {sys.version.split()[0]}\n{read_notice(python_license)}",
+        "OpenSSL — Copyright The OpenSSL Project Authors. "
+        "https://www.openssl.org/\n" + read_notice(HERE / "OpenSSL-LICENSE.txt"),
+        "libffi — https://github.com/libffi/libffi\n"
+        + read_notice(HERE / "libffi-LICENSE.txt"),
+        "SQLite — https://sqlite.org/copyright.html",
+        "Уведомления для компонентов Qt 6.12. Состав зависит от сборки и платформы.\n"
+        + read_notice(HERE / "qt-6.12-notices.txt"),
         "Пакеты из окружения сборки, включая инструменты упаковки. "
         "Часть инструментов используется только при сборке.",
     ]

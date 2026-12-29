@@ -87,7 +87,12 @@ GitHub-hosted Windows-раннере с одним и тем же установ
 
    ```powershell
    uv run --locked --group build pyi-archive_viewer -l dist/windows/ShtrihPrintSync.exe > archive.txt
+   uv run --locked --group build python packaging/windows/audit_bundle.py dist/windows/ShtrihPrintSync.exe > native-components.json
    ```
+
+   В Release файл JSON также сохраняется в `windows-native-components`
+   на семь дней. Сверьте `exe_sha256` с контрольной суммой именно этой
+   сборки и проверьте все экземпляры одноимённых библиотек.
 
 2. Сопоставьте список с пакетами, плагинами и библиотеками, в том числе
    Python, Qt, PySide6, Shiboken, OpenSSL и средой выполнения Microsoft.
@@ -104,7 +109,7 @@ GitHub-hosted Windows-раннере с одним и тем же установ
    проекта относится к коду приложения. Для Qt сверьте выбранные условия
    с [рекомендациями поставщика](https://www.qt.io/development/open-source-lgpl-obligations).
    При использовании LGPL отдельно проверьте доступность соответствующих
-   исходников и возможность запуска с заменённой библиотекой.
+   исходников и [запуск с заменённой библиотекой](../packaging/windows/README.md).
 4. Если подтверждений нет, отложите отправку тега. Повторите проверку
    после изменений состава поставки.
 

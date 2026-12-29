@@ -62,6 +62,7 @@ class ScaleGroups(FormTools):
 
         row = QHBoxLayout()
         self._scale_group_list = QListWidget()
+        self._scale_group_list.setAccessibleName("Группы весов")
         self._scale_group_list.setObjectName("scaleGroupList")
         self._scale_group_list.setMinimumWidth(190)
         self._scale_group_list.setMinimumHeight(110)

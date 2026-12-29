@@ -121,6 +121,7 @@ class Sources(FormTools):
 
         source_row = QHBoxLayout()
         self._source_list = QListWidget()
+        self._source_list.setAccessibleName("Подключения к 1С")
         self._source_list.setObjectName("sourceList")
         self._source_list.setMinimumHeight(96)
         self._source_list.itemSelectionChanged.connect(self._source_selected)
@@ -152,6 +153,7 @@ class Sources(FormTools):
         layout.addWidget(self._mapping_hint)
         mapping_row = QHBoxLayout()
         self._mapping_list = QListWidget()
+        self._mapping_list.setAccessibleName("Сопоставления полей выбранной базы 1С")
         self._mapping_list.setObjectName("mappingList")
         self._mapping_list.setMinimumHeight(90)
         self._mapping_list.itemSelectionChanged.connect(self._mapping_selected)

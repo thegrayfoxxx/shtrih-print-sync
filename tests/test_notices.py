@@ -19,6 +19,13 @@ def test_notices_include_both_qt_licenses_and_wheel_text(tmp_path):
     assert "Python notice" in text and "filelock" in text
     assert "qt-everywhere-src-6.12.1.zip" in text
     assert "pyside-setup-everywhere-src-6.12.1.zip" in text
+    assert "libffi - Copyright" in text
+    assert "OpenSSL Project Authors" in text
+    assert "Mesa llvmpipe" in text
+    assert "qtimageformats-attribution-libwebp.html" in text
+    assert "qtcore-attribution-pcre2.html" in text
+    assert "qtgui-attribution-libjpeg.html" in text
+    assert "qtnetwork-attribution-psl-data.html" in text
     with pytest.raises(ValueError, match="Missing Qt"):
         collect(packages[:1], license_path)
     missing = SimpleNamespace(name="vendor", version="1", files=[])

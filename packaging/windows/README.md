@@ -103,3 +103,76 @@ uploaded unchanged as `ShtrihPrintSync.exe`.
 
 See the [Windows upgrade acceptance checklist](../../docs/windows-upgrade-check.md)
 for the manual candidate workflow and the checks on installed builds.
+
+# Пересборка с изменённой библиотекой Qt
+
+Исходный код приложения доступен по тегу версии в этом репозитории.
+Для локальной сборки портативной версии нужны Windows x64, PowerShell,
+Python 3.12 x64 и uv. Ключ подписи, установщик и DrvLP не требуются.
+Работайте в отдельной копии исходников в каталоге без рабочих данных.
+
+1. Выберите тег приложения. Сверьте версии PySide6-Essentials и Shiboken
+   с `uv.lock`. Исходные архивы для текущей сборки:
+   [Qt 6.12.1](https://download.qt.io/archive/qt/6.12/6.12.1/single/qt-everywhere-src-6.12.1.zip),
+   [PySide6 и Shiboken](https://download.qt.io/official_releases/QtForPython/pyside6/PySide6-6.12.1-src/pyside-setup-everywhere-src-6.12.1.zip).
+2. Из корня проекта создайте новое окружение с отдельными копиями файлов.
+   Остановитесь при ошибке любой команды.
+
+   ```powershell
+   $env:UV_PROJECT_ENVIRONMENT = 'build/qt-local'
+   uv sync --locked --no-dev --group build --python 3.12 --link-mode copy
+   $python = 'build/qt-local/Scripts/python.exe'
+   $qt = 'build/qt-local/Lib/site-packages/PySide6'
+   ```
+
+3. Поместите свою совместимую сборку в `$qt` с сохранением имён DLL и
+   структуры `plugins`. Например, для изменения только Qt SVG выполните
+   `Copy-Item C:\custom-qt\bin\Qt6Svg.dll $qt -Force`. Используйте совместимые
+   архитектуру, ABI, режим Release и набор экспортируемых функций. При смене
+   версии обновите согласованно Qt, плагины, PySide6 и Shiboken, метаданные,
+   ссылки и уведомления. Отдельная DLL из более старой версии может не
+   загрузиться даже при успешной упаковке. Далее вызывайте Python напрямую:
+   повторная синхронизация окружения может восстановить исходные пакеты.
+
+4. Проверьте загрузку SVG и соберите EXE в отдельный каталог:
+
+   ```powershell
+   & $python -c "from PySide6.QtSvg import QSvgRenderer; assert QSvgRenderer('src/shtrih_print_sync/assets/icon.svg').isValid()"
+   & $python packaging/windows/notices.py
+   $notices = (Resolve-Path build/THIRD-PARTY.txt).Path
+   $icon = (Resolve-Path src/shtrih_print_sync/assets/icon.ico).Path
+   & $python -m PyInstaller --clean --onefile --windowed --name ShtrihPrintSyncLocal `
+     --icon $icon --copy-metadata shtrih-print-sync `
+     --add-data "${notices}:shtrih_print_sync" --collect-data shtrih_print_sync `
+     --collect-data shtrih_print_sdk --collect-all tzdata --specpath build/qt-spec `
+     --workpath build/qt-work --distpath dist/qt-local src/shtrih_print_sync/__main__.py
+   & $python packaging/windows/audit_bundle.py dist/qt-local/ShtrihPrintSyncLocal.exe > build/qt-local.json
+   Get-FileHash "$qt/Qt6Svg.dll"
+   ```
+
+5. Сравните SHA-256 изменённой библиотеки с записью `PySide6/Qt6Svg.dll`
+   в JSON. В отдельной тестовой учётной записи проверьте запуск, значки и
+   справку F1. Для возврата к официальной версии закройте тестовое окно и
+   используйте исходный EXE. Не изменяйте установленный файл и временные
+   каталоги распаковки.
+
+## Уведомления и инвентаризация
+
+`notices.py` собирает тексты для F1 без сетевых запросов. Источники
+дополнительных файлов:
+
+- `qt-6.12-notices.txt` — заголовки, ссылки и блоки уведомлений из
+  [перечня Qt 6.12](https://doc.qt.io/qt-6.12/licenses-used-in-qt.html)
+  для Qt Core, GUI, Network, Image Formats, Mesa и LLVM. Это перечень
+  возможных компонентов. Наличие текста не доказывает включение в EXE.
+- `OpenSSL-LICENSE.txt` — одинаковый текст для
+  [3.0.16](https://github.com/openssl/openssl/blob/openssl-3.0.16/LICENSE.txt)
+  и [3.5.9](https://github.com/openssl/openssl/blob/openssl-3.5.9/LICENSE.txt).
+- `libffi-LICENSE.txt` — [libffi 3.4.4](https://github.com/libffi/libffi/blob/v3.4.4/LICENSE),
+  версия из [сценария сборки CPython 3.12.10](https://github.com/python/cpython/blob/v3.12.10/PCbuild/get_externals.bat).
+
+Перед выпуском сопоставьте фактическую версию Python и файлы из
+`windows-native-components` с исходниками и уведомлениями. Для файлов без
+версии используйте SHA-256 и сведения поставщика. Отдельно проверяйте
+статически включённые компоненты, среду выполнения Microsoft и установщик:
+перечень вложенных DLL, PYD и EXE их полностью не описывает.
