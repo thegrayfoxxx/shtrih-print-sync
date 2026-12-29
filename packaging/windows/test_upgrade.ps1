@@ -33,7 +33,7 @@ $settingsHash = (Get-FileHash -LiteralPath $settings).Hash
 
 # Synthetic local settings: no real credentials or secrets are written to disk.
 $fixtureSettings = Join-Path $data 'settings.json'
-$fixtureShape = if ($BaselineVersion -in '0.6.0', '0.7.0', '0.8.0') { '0.5.0' } else { $BaselineVersion }
+$fixtureShape = if ($BaselineVersion -in '0.6.0', '0.7.0', '0.8.0', '0.9.0') { '0.5.0' } else { $BaselineVersion }
 switch ($fixtureShape) {
     '0.4.1' {
         # 0.4.1-era local settings: one legacy source, no credentials in the file.
@@ -193,18 +193,18 @@ switch ($fixtureShape) {
         throw "No synthetic settings fixture is defined for baseline version '$BaselineVersion'."
     }
 }
-if ($BaselineVersion -in '0.6.0', '0.7.0', '0.8.0') {
+if ($BaselineVersion -in '0.6.0', '0.7.0', '0.8.0', '0.9.0') {
     $fixture = $fixtureSettingsJson | ConvertFrom-Json -AsHashtable
     $fixture.mappings.north_catalog.entity = 'Catalog_Номенклатура'
     $fixture.profiles.north_shop.excluded_products = @('00000000-0000-0000-0000-000000000001')
     $fixture.profiles.south_shop.allow_zero_price = $true
-    if ($BaselineVersion -in '0.7.0', '0.8.0') {
+    if ($BaselineVersion -in '0.7.0', '0.8.0', '0.9.0') {
         $fixture.mappings.north_catalog.description_field = 'LabelText'
         $fixture.mappings.north_catalog.shelf_life_field = 'ShelfDays'
         $fixture.mappings.north_catalog.shelf_life_unit = 'days'
         $fixture.scales.north_scale.upload_shelf_life = $false
     }
-    if ($BaselineVersion -eq '0.8.0') {
+    if ($BaselineVersion -in '0.8.0', '0.9.0') {
         $fixture.sources.north.Remove('timezone')
     }
     $fixtureSettingsJson = $fixture | ConvertTo-Json -Depth 10
@@ -322,7 +322,7 @@ with closing(sqlite3.connect(os.environ["SHTRIH_TEST_JOURNAL"])) as database, da
         throw 'Launching the baseline modified the settings fixture.'
     }
 
-    if ($BaselineVersion -eq '0.8.0') {
+    if ($BaselineVersion -in '0.8.0', '0.9.0') {
         # Interrupt only this test's installer, while it waits for the old app.
         $interrupted = Start-Setup $Candidate (
             $handoffArgs + "/UPDATEPID=$($child.ProcessId)" + "/UPDATEPARENTPID=$($app.Id)"
@@ -435,8 +435,8 @@ if fixture == "0.4.1":
     assert settings.scales["synthetic_scale"].password_env == "upgrade_test_scale_password"
     assert settings.scales["synthetic_scale"].host == "127.0.0.1"
 
-elif fixture in {"0.5.0", "0.6.0", "0.7.0", "0.8.0"}:
-    if fixture == "0.8.0":
+elif fixture in {"0.5.0", "0.6.0", "0.7.0", "0.8.0", "0.9.0"}:
+    if fixture in {"0.8.0", "0.9.0"}:
         assert "timezone" not in raw["sources"]["north"]
     settings = parse_settings(raw)
     assert set(settings.sources) == {"north", "south"}
@@ -456,11 +456,11 @@ elif fixture in {"0.5.0", "0.6.0", "0.7.0", "0.8.0"}:
     north_profile = settings.profiles["north_shop"]
     assert north_profile.source_id == "north"
     assert north_profile.mapping_id == "north_catalog"
-    if fixture in {"0.6.0", "0.7.0", "0.8.0"}:
+    if fixture in {"0.6.0", "0.7.0", "0.8.0", "0.9.0"}:
         assert north_profile.entity == UNF_CATALOG_ENTITY
         assert north_profile.excluded_products == ("00000000-0000-0000-0000-000000000001",)
         assert north_profile.missing_sku is MissingSku.STOP
-        if fixture in {"0.7.0", "0.8.0"}:
+        if fixture in {"0.7.0", "0.8.0", "0.9.0"}:
             assert north_profile.description_field == "LabelText"
             assert north_profile.shelf_life_field == "ShelfDays"
             assert north_profile.shelf_life_unit == "days"
@@ -488,7 +488,7 @@ elif fixture in {"0.5.0", "0.6.0", "0.7.0", "0.8.0"}:
     assert south_profile.product_key == "Ref_Key"
     assert south_profile.price is None
     assert south_profile.missing_price == MissingPrice.SKIP
-    assert south_profile.allow_zero_price is (fixture in {"0.6.0", "0.7.0", "0.8.0"})
+    assert south_profile.allow_zero_price is (fixture in {"0.6.0", "0.7.0", "0.8.0", "0.9.0"})
     assert south_profile.prices is not None
     assert (
         south_profile.prices.entity,
@@ -513,7 +513,7 @@ elif fixture in {"0.5.0", "0.6.0", "0.7.0", "0.8.0"}:
         north_scale.port,
     ) == ("north_shop", "127.0.0.1", 1111)
     assert north_scale.password_env == "upgrade_test_north_scale_password"
-    assert north_scale.upload_shelf_life is (fixture not in {"0.7.0", "0.8.0"})
+    assert north_scale.upload_shelf_life is (fixture not in {"0.7.0", "0.8.0", "0.9.0"})
     south_scale = settings.scales["south_scale"]
     assert (
         south_scale.profile,
@@ -547,7 +547,7 @@ with closing(sqlite3.connect(Path(os.environ["SHTRIH_TEST_JOURNAL"]).as_uri() + 
         throw 'The restarted candidate application exited during the settings checks.'
     }
     Write-Host "Installed upgrade $BaselineVersion -> $ExpectedVersion passed."
-    if ($BaselineVersion -eq '0.8.0') {
+    if ($BaselineVersion -in '0.8.0', '0.9.0') {
         $parent = Get-TestAppProcess | Where-Object { $_.ProcessId -eq $restarted.ParentProcessId }
         if (!$parent) { throw 'Missing test candidate parent.' }
         taskkill.exe /PID $parent.ProcessId /T /F | Out-Null
