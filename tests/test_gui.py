@@ -1394,11 +1394,16 @@ def test_admin_manages_scale_groups_without_removing_member_scales(
         page._tabs.setCurrentIndex(page._scales_tab)
         assert page.scales._scale_groups_button.isEnabled()
         page.scales._scale_groups_button.click()
-        assert page.scale_groups._scale_groups_dialog.isVisible()
+        assert (
+            page._groups_scroll.isVisible() and page._groups_scroll.window() is window
+        )
+        assert qt.activeModalWidget() is None
         page.scale_groups._scale_group_name.setText("Прилавок")
         for key in ("front", "off"):
             page.scale_groups._scale_group_member_boxes[key].setChecked(True)
+        assert page.dirty and page.scale_groups.back.text() == "Отмена"
         page.scale_groups._scale_group_save.click()
+        assert not page.dirty and page.scale_groups.back.text() == "Назад"
         (group_id,) = parse_settings(storage.read()).scale_groups
         assert window.exchange.scale_group.findData(group_id) > 0
 
@@ -1416,7 +1421,8 @@ def test_admin_manages_scale_groups_without_removing_member_scales(
         )
         assert list(parse_settings(storage.read()).scale_groups) == [group_id]
 
-        page.scale_groups._scale_groups_dialog.accept()
+        page.scale_groups.back.click()
+        assert page._scales_scroll.isVisible()
         monkeypatch.setattr(page, "_confirm_removal", lambda _message: True)
         page._select_key(page.scales._scale_list, "off")
         page.scales._remove_scale()
@@ -1433,6 +1439,7 @@ def test_admin_manages_scale_groups_without_removing_member_scales(
         assert window.exchange.scale_group.findData(group_id) == -1
     finally:
         window.discard_and_close()
+    assert qt.activeModalWidget() is None
 
 
 def _canonical_two_source_config() -> dict[str, object]:

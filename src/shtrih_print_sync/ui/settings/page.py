@@ -86,7 +86,6 @@ class SettingsPage(QWidget, FormTools):
             saved=self._saved,
             confirm_removal=lambda message: self._confirm_removal(message),
             set_error=self._set_error,
-            dialog_parent=self,
         )
         self.maintenance = Maintenance(
             set_error=self._set_error,
@@ -143,7 +142,7 @@ class SettingsPage(QWidget, FormTools):
         self.scales = Scales(
             context=context,
             directory=storage.path.parent,
-            open_groups=self.scale_groups._open_scale_groups,
+            open_groups=self._open_groups,
             last_report=lambda: self.maintenance._last_report,
             scroll=lambda: self._scales_scroll,
             map_enabled=lambda: self._map_button.isEnabled(),
@@ -171,7 +170,6 @@ class SettingsPage(QWidget, FormTools):
             open_section=self.open_section,
             sources=self.sources,
         )
-        self.scale_groups._build_scale_groups_dialog()
         self._build()
         self.auth._lock()
 
@@ -182,6 +180,7 @@ class SettingsPage(QWidget, FormTools):
             bool(self._edited_forms)
             or not self.profiles._wizard.isHidden()
             or self.automation.editor is not None
+            or self.scale_groups.dirty
         )
 
     def open_section(self, section: str) -> None:
@@ -267,6 +266,9 @@ class SettingsPage(QWidget, FormTools):
         self._scales_tab = self._tabs.addTab(
             self.scales.with_plan(self._scales_scroll), glyph_icon("scale"), "Весы"
         )
+        self._groups_scroll = self._scrollable_tab(self.scale_groups.build_panel())
+        self.scales.reports.addWidget(self._groups_scroll)
+        self.scale_groups.back.clicked.connect(self._close_groups)
         self._maintenance_tab = self._tabs.addTab(
             self._build_maintenance_panel(), glyph_icon("settings"), "Обслуживание"
         )
@@ -416,7 +418,7 @@ class SettingsPage(QWidget, FormTools):
         self.scales._editing_scale = None
         self.scales._scale_password.clear()
         self._set_error(self.scales._scale_error, "")
-        self.scale_groups._scale_groups_dialog.hide()
+        self._close_groups()
         self.scale_groups._editing_scale_group = None
         self._set_error(self.scale_groups._scale_group_error, "")
         self.auth._password_new.clear()
@@ -428,6 +430,18 @@ class SettingsPage(QWidget, FormTools):
         self._edited_forms.clear()
         self._set_error(self._operation_error, "")
         self._update_actions_enabled()
+
+    def _open_groups(self):
+        self.scales.reports.setCurrentWidget(self._groups_scroll)
+        self.scale_groups._open_scale_groups()
+        self._update_actions_enabled()
+
+    def _close_groups(self):
+        if self.scales.reports.currentWidget() is self._groups_scroll:
+            self.scale_groups.dirty = False
+            self.scales.reports.setCurrentWidget(self._scales_scroll)
+            self._update_actions_enabled()
+            self.scales._scale_groups_button.setFocus()
 
     def _confirm_removal(self, text: str) -> bool:
         yes, no = QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No
@@ -446,6 +460,7 @@ class SettingsPage(QWidget, FormTools):
             and self.scales._scale_form.isHidden()
             and self.profiles._wizard.isHidden()
             and self.sources._mapping_dialog is None
+            and self.scales.reports.currentWidget() is not self._groups_scroll
         )
 
     def _update_actions_enabled(self) -> None:
@@ -670,7 +685,7 @@ class SettingsPage(QWidget, FormTools):
         if scale_key is not None:
             self._select_key(self.scales._scale_list, scale_key)
         self._update_actions_enabled()
-        if not self.scale_groups._scale_groups_dialog.isHidden():
+        if self.scales.reports.currentWidget() is self._groups_scroll:
             self.scale_groups._refresh_scale_groups(
                 self.scale_groups._editing_scale_group
             )
@@ -847,7 +862,6 @@ class SettingsPage(QWidget, FormTools):
     def _access_changed(self, unlocked: bool) -> None:
         if not unlocked:
             self._set_error(self._operation_error, "")
-            self.scale_groups._scale_groups_dialog.hide()
             self._status.setText("Есть несохранённые изменения." if self.dirty else "")
         if unlocked:
             self._update_actions_enabled()

@@ -6,7 +6,6 @@ from uuid import uuid4
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox,
-    QDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -33,7 +32,6 @@ class ScaleGroups(FormTools):
         saved: Callable[[str], None],
         confirm_removal: Callable[[str], bool],
         set_error: Callable[[QLabel, str], None],
-        dialog_parent: QWidget,
     ) -> None:
         self._editing_scale_group: str | None = None
         self.service = service
@@ -41,14 +39,10 @@ class ScaleGroups(FormTools):
         self.saved = saved
         self.confirm_removal = confirm_removal
         self.set_error = set_error
-        self.dialog_parent = dialog_parent
+        self.dirty = False
 
-    def _build_scale_groups_dialog(self) -> None:
-        dialog = QDialog(self.dialog_parent)
-        dialog.setObjectName("scaleGroupsDialog")
-        dialog.setWindowTitle("Группы весов")
-        dialog.resize(520, 430)
-        layout = QVBoxLayout(dialog)
+    def build_panel(self) -> QWidget:
+        panel, layout = self._panel("Группы весов")
 
         hint = QLabel(
             "Именованные группы помогают выбрать несколько весов. Отключённые "
@@ -88,6 +82,7 @@ class ScaleGroups(FormTools):
         self._scale_group_name = QLineEdit()
         self._scale_group_name.setObjectName("scaleGroupName")
         self._scale_group_name.setPlaceholderText("Например, «Прилавок»")
+        self._scale_group_name.textEdited.connect(self._edited)
         self._scale_group_name.textChanged.connect(
             lambda _text: self.set_error(self._scale_group_error, "")
         )
@@ -111,7 +106,7 @@ class ScaleGroups(FormTools):
         self._scale_group_error = self._error_label()
         layout.addWidget(self._scale_group_error)
 
-        buttons = QHBoxLayout()
+        buttons = self._actions(layout)
         self._scale_group_save = icon_button(
             "Сохранить группу", "save", "primaryButton"
         )
@@ -119,19 +114,16 @@ class ScaleGroups(FormTools):
         self._scale_group_save.clicked.connect(self._save_scale_group)
         buttons.addWidget(self._scale_group_save)
         buttons.addStretch(1)
-        close = icon_button("Закрыть", "back")
-        close.setObjectName("scaleGroupsCloseButton")
-        close.clicked.connect(dialog.accept)
-        buttons.addWidget(close)
-        layout.addLayout(buttons)
+        self.back = icon_button("Назад", "back", "secondaryButton")
+        self.back.setObjectName("scaleGroupsCloseButton")
+        buttons.addWidget(self.back)
+        return panel
 
-        self._scale_groups_dialog = dialog
+    def _edited(self):
+        self.dirty = True
+        self.back.setText("Отмена")
 
     def _open_scale_groups(self) -> None:
-        if not self._scale_groups_dialog.isHidden():
-            self._scale_groups_dialog.raise_()
-            self._scale_group_name.setFocus()
-            return
         self.set_error(self._scale_group_error, "")
         selected = self._selected_key(self._scale_group_list)
         self._refresh_scale_groups(selected)
@@ -142,7 +134,7 @@ class ScaleGroups(FormTools):
                 )
         else:
             self._new_scale_group()
-        self._scale_groups_dialog.open()
+        self._scale_group_name.setFocus()
 
     def _refresh_scale_groups(self, preferred: str | None = None) -> None:
         current = (
@@ -175,6 +167,8 @@ class ScaleGroups(FormTools):
             else set()
         )
         self._editing_scale_group = key
+        self.dirty = False
+        self.back.setText("Назад")
         self._scale_group_name.setText(str(group.get("name", "")))
         self._refresh_scale_group_members(selected)
         self.set_error(self._scale_group_error, "")
@@ -183,6 +177,8 @@ class ScaleGroups(FormTools):
         self._scale_group_list.setCurrentRow(-1)
         self._scale_group_list.clearSelection()
         self._editing_scale_group = None
+        self.dirty = False
+        self.back.setText("Назад")
         name = "Новая группа"
         suffix = 2
         used = {
@@ -217,6 +213,7 @@ class ScaleGroups(FormTools):
             box = QCheckBox(f"{name}{state}")
             box.setObjectName(f"scaleGroupMember_{key}")
             box.setChecked(key in selected)
+            box.toggled.connect(self._edited)
             box.toggled.connect(
                 lambda _checked: self.set_error(self._scale_group_error, "")
             )
