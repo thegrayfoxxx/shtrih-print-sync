@@ -575,7 +575,13 @@ from keyring.backends.Windows import WinVaultKeyring
 with closing(sqlite3.connect(os.environ["SHTRIH_TEST_JOURNAL"])) as db:
     assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
     assert db.execute("SELECT COUNT(*) FROM results WHERE message='upgrade-sentinel'").fetchone() == (1,)
-    assert "sync_marker" not in {row[1] for row in db.execute("PRAGMA table_info(results)")}
+    columns = {row[1] for row in db.execute("PRAGMA table_info(results)")}
+    if os.environ["SHTRIH_TEST_FIXTURE"] == "0.8.0":
+        assert "sync_marker" not in columns
+    else:
+        assert os.environ["SHTRIH_TEST_FIXTURE"] == "0.9.0"
+        assert "sync_marker" in columns
+        assert db.execute("SELECT sync_marker FROM results WHERE message='upgrade-sentinel'").fetchone() == (0,)
 vault = WinVaultKeyring()
 for ref, value in json.loads(os.environ["SHTRIH_TEST_SECRETS"]).items():
     assert vault.get_password(f"shtrih-print-sync:{ref}", "local") == value
