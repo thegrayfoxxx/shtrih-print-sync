@@ -23,52 +23,34 @@ from PySide6.QtWidgets import (
 )
 
 from ...application.drafts import UNSET, SourceDraft
-from ...application.settings_service import SettingsService
-from ...config import (
+from ...domain.schema import PublishedSchema
+from ...domain.settings import (
     DEFAULT_SOURCE_ID,
-    load_source,
-    section,
+    DEFAULT_SOURCE_TIMEZONE,
+    source_timezone,
 )
-from ...domain.settings import DEFAULT_SOURCE_TIMEZONE, source_timezone
-from ...icons import icon_button
-from ...jobs import (
-    SecretReader,
-    describe_error,
-)
-from ...mapping_editor import MappingEditorDialog
-from ...odata import entity_metadata
-from ...profile_discovery import PublishedSchema, discover_schema
-from ...settings_map import (
-    ScaleMapCheckStatus,
-)
-from . import operations
-from .forms import FormTools
+from ...domain.validation import section
+from ...infrastructure.jobs import describe_error
+from ...infrastructure.mapping_sample import sample_mapping
+from ...infrastructure.odata.client import entity_metadata, open_source
+from ...infrastructure.odata.discovery import discover_schema
+from ...infrastructure.storage.decoding import load_source
+from ..editors.mapping_editor import MappingEditorDialog
+from ..widgets.icons import icon_button
+from .forms import FormTools, PanelContext
+from .settings_map import ScaleMapCheckStatus
 
 
 class Sources(FormTools):
     def __init__(
         self,
         *,
-        service: SettingsService,
-        persist: Callable[..., None],
-        saved: Callable[[str], None],
-        confirm_removal: Callable[[str], bool],
-        set_error: Callable[[QLabel, str], None],
-        update_actions_enabled: Callable[[], None],
-        mark_form_edited: Callable[[str], None],
-        form_open: Callable[[], bool],
-        snapshot_secrets: Callable[[], SecretReader],
-        start_read: Callable[..., None],
-        record_check: Callable[..., None],
-        update_setup_route: Callable[[], None],
-        profile_title: Callable[[str], str],
-        edited_forms: set[str],
-        status: QLabel,
+        context: PanelContext,
         operation_error: QLabel,
-        dialog_parent: QWidget,
         is_running: Callable[[], bool],
         open_section: Callable[[str], None],
     ) -> None:
+        self.context = context
         self._source_form_checked = False
         self._editing_source: str | None = None
         self._source_form_pending: dict[str, str] | None = None
@@ -77,23 +59,7 @@ class Sources(FormTools):
         self._mapping_source: str | None = None
         self._mapping_draft_proposal: dict[str, object] | None = None
         self._mapping_draft_check: tuple[ScaleMapCheckStatus, str, str] | None = None
-        self.service = service
-        self.persist = persist
-        self.saved = saved
-        self.confirm_removal = confirm_removal
-        self.set_error = set_error
-        self.update_actions_enabled = update_actions_enabled
-        self.mark_form_edited = mark_form_edited
-        self.form_open = form_open
-        self.snapshot_secrets = snapshot_secrets
-        self.start_read = start_read
-        self.record_check = record_check
-        self.update_setup_route = update_setup_route
-        self.profile_title = profile_title
-        self.edited_forms = edited_forms
-        self.status = status
         self.operation_error = operation_error
-        self.dialog_parent = dialog_parent
         self.is_running = is_running
         self.open_section = open_section
 
@@ -292,17 +258,17 @@ class Sources(FormTools):
         return key
 
     def _source_title(self, key: str) -> str:
-        return self._source_entry_title(key, self.service.sources.get(key))
+        return self._source_entry_title(key, self.context.service.sources.get(key))
 
     def _source_summary(self, key: str) -> str:
-        entry = self.service.sources.get(key)
+        entry = self.context.service.sources.get(key)
         if not isinstance(entry, dict):
             return key
         url = str(entry.get("url", "")).strip()
         return f"{self._source_title(key)} — {url or 'адрес не указан'}"
 
     def _profile_source_key(self, key: str) -> str:
-        profile = self.service.profiles.get(key)
+        profile = self.context.service.profiles.get(key)
         value = profile.get("source") if isinstance(profile, dict) else None
         return (
             value.strip()
@@ -311,7 +277,7 @@ class Sources(FormTools):
         )
 
     def _profile_mapping_key(self, key: str) -> str:
-        profile = self.service.profiles.get(key)
+        profile = self.context.service.profiles.get(key)
         value = profile.get("mapping") if isinstance(profile, dict) else None
         return value.strip() if isinstance(value, str) and value.strip() else ""
 
@@ -324,17 +290,17 @@ class Sources(FormTools):
         return key
 
     def _mapping_title(self, key: str) -> str:
-        return self._mapping_entry_title(key, self.service.mappings.get(key))
+        return self._mapping_entry_title(key, self.context.service.mappings.get(key))
 
     def _mapping_source_key(self, key: str) -> str:
-        entry = self.service.mappings.get(key)
+        entry = self.context.service.mappings.get(key)
         value = entry.get("source") if isinstance(entry, Mapping) else None
         return value.strip() if isinstance(value, str) else ""
 
     def _mapping_ids_for_source(self, source_id: str) -> list[str]:
         return [
             key
-            for key, entry in self.service.mappings.items()
+            for key, entry in self.context.service.mappings.items()
             if isinstance(entry, Mapping) and entry.get("source") == source_id
         ]
 
@@ -355,17 +321,17 @@ class Sources(FormTools):
 
     def _profile_source_available(self, key: str) -> bool:
         source_id = self._profile_source_key(key)
-        entry = self.service.sources.get(source_id)
+        entry = self.context.service.sources.get(source_id)
         if not (isinstance(entry, dict) and str(entry.get("url", "")).strip()):
             return False
         mapping_id = self._profile_mapping_key(key)
-        mapping = self.service.mappings.get(mapping_id)
+        mapping = self.context.service.mappings.get(mapping_id)
         return isinstance(mapping, Mapping) and mapping.get("source") == source_id
 
     def _source_usage(self, source_id: str) -> list[str]:
         return [
-            self.profile_title(key)
-            for key in self.service.profiles
+            self.context.profile_title(key)
+            for key in self.context.service.profiles
             if self._profile_source_key(key) == source_id
         ]
 
@@ -377,17 +343,18 @@ class Sources(FormTools):
     def _mapping_usage(self, mapping_id: str) -> tuple[list[str], list[str]]:
         profile_keys = [
             key
-            for key in self.service.profiles
+            for key in self.context.service.profiles
             if self._profile_mapping_key(key) == mapping_id
         ]
-        profile_titles = [self.profile_title(key) for key in profile_keys]
+        profile_titles = [self.context.profile_title(key) for key in profile_keys]
         scale_keys = [
             key
-            for key, entry in self.service.scales.items()
+            for key, entry in self.context.service.scales.items()
             if isinstance(entry, dict) and entry.get("profile") in profile_keys
         ]
         scale_titles = [
-            str(section(self.service.scales[key], key).get("name", key)).strip() or key
+            str(section(self.context.service.scales[key], key).get("name", key)).strip()
+            or key
             for key in scale_keys
         ]
         return profile_titles, scale_titles
@@ -403,20 +370,20 @@ class Sources(FormTools):
 
     def _refresh_sources(self, preferred: str | None = None) -> None:
         current = preferred if preferred is not None else self._selected_source_id()
-        if current not in self.service.sources:
+        if current not in self.context.service.sources:
             current = None
-        if current is None and len(self.service.sources) == 1:
-            current = next(iter(self.service.sources))
+        if current is None and len(self.context.service.sources) == 1:
+            current = next(iter(self.context.service.sources))
         blocked = self._source_list.blockSignals(True)
         try:
             self._source_list.clear()
-            for key in self.service.sources:
+            for key in self.context.service.sources:
                 item = QListWidgetItem(self._source_summary(key))
                 item.setData(Qt.ItemDataRole.UserRole, key)
                 item.setToolTip(
                     f"{self._source_title(key)}\n"
-                    f"{self.service.sources[key].get('url', 'адрес не указан')}"
-                    if isinstance(self.service.sources.get(key), dict)
+                    f"{self.context.service.sources[key].get('url', 'адрес не указан')}"
+                    if isinstance(self.context.service.sources.get(key), dict)
                     else key
                 )
                 self._source_list.addItem(item)
@@ -431,28 +398,28 @@ class Sources(FormTools):
         if source_id is None:
             self._source_label.setText(
                 "Источник не выбран."
-                if self.service.sources
+                if self.context.service.sources
                 else "Подключение не настроено."
             )
             self._connection_result.setText(
                 "Выберите источник 1С или добавьте новый."
-                if self.service.sources
+                if self.context.service.sources
                 else "Подключение ещё не проверялось."
             )
         else:
             self._source_label.setText(f"Выбран: {self._source_summary(source_id)}")
             self._connection_result.setText(
-                self.service.source_results.get(
+                self.context.service.source_results.get(
                     source_id,
                     "Проверить сохранённое подключение можно на этой странице.",
                 )
             )
         self._refresh_mappings()
-        self.update_actions_enabled()
+        self.context.update_actions_enabled()
 
     def _selected_mapping_id(self) -> str | None:
         key = self._selected_key(self._mapping_list)
-        if key is None or key not in self.service.mappings:
+        if key is None or key not in self.context.service.mappings:
             return None
         source_id = self._selected_source_id()
         if source_id is None or self._mapping_source_key(key) != source_id:
@@ -465,7 +432,7 @@ class Sources(FormTools):
         if source_id is None:
             hint = (
                 "Выберите источник 1С, чтобы увидеть его сопоставления полей."
-                if self.service.sources
+                if self.context.service.sources
                 else "Сначала добавьте и сохраните источник 1С."
             )
         elif mapping_id is not None:
@@ -488,7 +455,7 @@ class Sources(FormTools):
                 "его в ассортименте."
             )
         self._mapping_hint.setText(hint)
-        self.update_actions_enabled()
+        self.context.update_actions_enabled()
 
     def _refresh_mappings(self, preferred: str | None = None) -> None:
         source_id = self._selected_source_id()
@@ -504,7 +471,7 @@ class Sources(FormTools):
         try:
             self._mapping_list.clear()
             for key in ids:
-                entry = self.service.mappings.get(key)
+                entry = self.context.service.mappings.get(key)
                 item = QListWidgetItem(self._mapping_title(key))
                 item.setData(Qt.ItemDataRole.UserRole, key)
                 tooltip = (
@@ -530,16 +497,16 @@ class Sources(FormTools):
             self._mapping_dialog.raise_()
             self._mapping_dialog.activateWindow()
             return
-        if self.form_open():
-            self.set_error(
+        if self.context.form_open():
+            self.context.set_error(
                 self._mapping_error, "Сначала сохраните или закройте открытую форму."
             )
             return
         existing: dict[str, object] | None = None
         if key is not None:
-            entry = self.service.mappings.get(key)
+            entry = self.context.service.mappings.get(key)
             if not isinstance(entry, Mapping):
-                self.set_error(
+                self.context.set_error(
                     self._mapping_error, "Выберите сохранённое сопоставление полей 1С."
                 )
                 return
@@ -547,22 +514,22 @@ class Sources(FormTools):
             source_id = self._mapping_source_key(key)
         else:
             source_id = source_id or self._selected_source_id()
-        if source_id is None or source_id not in self.service.sources:
-            self.set_error(self._mapping_error, "Выберите источник 1С.")
+        if source_id is None or source_id not in self.context.service.sources:
+            self.context.set_error(self._mapping_error, "Выберите источник 1С.")
             return
         try:
-            source = load_source(self.service.sources[source_id])
+            source = load_source(self.context.service.sources[source_id])
         except ValueError as error:
-            self.set_error(self._mapping_error, str(error))
+            self.context.set_error(self._mapping_error, str(error))
             return
         source_title = self._source_title(source_id)
-        get_secret = self.snapshot_secrets()
+        get_secret = self.context.snapshot_secrets()
 
         async def read() -> PublishedSchema:
-            async with operations.open_source(source, get_secret) as infobase:
+            async with open_source(source, get_secret) as infobase:
                 return await discover_schema(infobase)
 
-        self.start_read(
+        self.context.start_read(
             f"Чтение полей источника «{source_title}»…",
             lambda _trace: asyncio.run(read()),
             lambda schema: self._show_mapping_form(schema, key, source_id, existing),
@@ -583,7 +550,7 @@ class Sources(FormTools):
             source_id,
             self._source_title(source_id),
             existing,
-            self.dialog_parent,
+            self.context.dialog_parent,
         )
         self._mapping_dialog = dialog
         self._editing_mapping = key
@@ -598,7 +565,7 @@ class Sources(FormTools):
         dialog.show()
         dialog.raise_()
         dialog.activateWindow()
-        self.update_actions_enabled()
+        self.context.update_actions_enabled()
 
     def _close_mapping_form(self, dialog: MappingEditorDialog) -> None:
         if self._mapping_dialog is not dialog:
@@ -609,7 +576,7 @@ class Sources(FormTools):
         self._mapping_draft_proposal = None
         self._mapping_draft_check = None
         dialog.deleteLater()
-        self.update_actions_enabled()
+        self.context.update_actions_enabled()
 
     def _check_mapping_sample(
         self, dialog: MappingEditorDialog, source_id: str
@@ -622,22 +589,22 @@ class Sources(FormTools):
         self._mapping_draft_check = None
         try:
             proposal = dialog.proposal()
-            source = load_source(self.service.sources[source_id])
-            get_secret = self.snapshot_secrets()
+            source = load_source(self.context.service.sources[source_id])
+            get_secret = self.context.snapshot_secrets()
         except (KeyError, ValueError) as error:
             dialog.show_sample_error(error)
             return
 
         async def read() -> Any:
-            async with operations.open_source(source, get_secret) as infobase:
-                return await operations.sample_mapping(infobase, proposal)
+            async with open_source(source, get_secret) as infobase:
+                return await sample_mapping(infobase, proposal)
 
         def still_current() -> bool:
             if self._mapping_dialog is not dialog or dialog.discard_stale_sample(
                 proposal
             ):
-                self.status.clear()
-                self.set_error(self._mapping_error, "")
+                self.context.status.clear()
+                self.context.set_error(self._mapping_error, "")
                 return False
             return True
 
@@ -648,9 +615,9 @@ class Sources(FormTools):
             self._mapping_draft_check = (status, timestamp, state)
             if (
                 mapping_id is not None
-                and self.service.mappings.get(mapping_id) == proposal
+                and self.context.service.mappings.get(mapping_id) == proposal
             ):
-                self.record_check(
+                self.context.record_check(
                     "mapping_sample",
                     mapping_id,
                     status,
@@ -661,7 +628,7 @@ class Sources(FormTools):
         def show(result: Any) -> None:
             if not still_current():
                 return
-            self.status.clear()
+            self.context.status.clear()
             dialog.show_sample_result(result)
             complete(ScaleMapCheckStatus.PASSED)
 
@@ -672,7 +639,7 @@ class Sources(FormTools):
             dialog.show_sample_error(message)
             complete(ScaleMapCheckStatus.FAILED, message)
 
-        self.start_read(
+        self.context.start_read(
             f"Проверка полей источника «{self._source_title(source_id)}»…",
             lambda _trace: asyncio.run(read()),
             show,
@@ -685,11 +652,11 @@ class Sources(FormTools):
         try:
             mapping = dialog.proposal()
         except ValueError as error:
-            self.set_error(dialog.error, str(error))
+            self.context.set_error(dialog.error, str(error))
             dialog.show()
             return
         if key is not None and isinstance(
-            old := self.service.mappings.get(key), Mapping
+            old := self.context.service.mappings.get(key), Mapping
         ):
             usage = self._mapping_usage_text(key)
             old_prices = old.get("prices")
@@ -705,7 +672,7 @@ class Sources(FormTools):
             if usage and (
                 old_entity != new_entity or old_price_entity != new_price_entity
             ):
-                self.set_error(
+                self.context.set_error(
                     dialog.error,
                     "Нельзя сменить справочник товаров или регистр цен у "
                     f"используемого сопоставления «{self._mapping_title(key)}»: "
@@ -718,7 +685,7 @@ class Sources(FormTools):
                 yes, no = QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No
                 if (
                     QMessageBox.question(
-                        self.dialog_parent,
+                        self.context.dialog_parent,
                         "Изменить общее сопоставление",
                         f"Сопоставление «{self._mapping_title(key)}» используется "
                         f"({usage}). Изменение технических полей сразу затронет "
@@ -734,14 +701,16 @@ class Sources(FormTools):
         draft_proposal = self._mapping_draft_proposal
         draft_check = self._mapping_draft_check
         try:
-            self.persist(mappings={**self.service.mappings, mapping_id: mapping})
+            self.context.persist(
+                mappings={**self.context.service.mappings, mapping_id: mapping}
+            )
         except (OSError, ValueError) as error:
-            self.set_error(dialog.error, describe_error(error))
+            self.context.set_error(dialog.error, describe_error(error))
             dialog.show()
             return
         if draft_check is not None and draft_proposal == mapping:
             status, timestamp, state = draft_check
-            self.record_check(
+            self.context.record_check(
                 "mapping_sample",
                 mapping_id,
                 status,
@@ -754,8 +723,8 @@ class Sources(FormTools):
         self._mapping_draft_proposal = None
         self._mapping_draft_check = None
         dialog.deleteLater()
-        self.set_error(self._mapping_error, "")
-        self.saved("Сопоставление полей сохранено.")
+        self.context.set_error(self._mapping_error, "")
+        self.context.saved("Сопоставление полей сохранено.")
         self._select_key(self._mapping_list, mapping_id)
         self._mapping_selected()
 
@@ -765,8 +734,8 @@ class Sources(FormTools):
             self._open_mapping_form(key)
 
     def _remove_mapping(self) -> None:
-        if self.form_open():
-            self.set_error(
+        if self.context.form_open():
+            self.context.set_error(
                 self._mapping_error, "Сначала сохраните или закройте открытую форму."
             )
             return
@@ -775,36 +744,38 @@ class Sources(FormTools):
             return
         usage = self._mapping_usage_text(key)
         if usage:
-            self.set_error(
+            self.context.set_error(
                 self._mapping_error,
                 f"Сопоставление «{self._mapping_title(key)}» используется ({usage}). "
                 "Сначала перепривяжите зависимый ассортимент, затем удалите "
                 "сопоставление.",
             )
             return
-        if not self.confirm_removal(
+        if not self.context.confirm_removal(
             f"Удалить сопоставление «{self._mapping_title(key)}» из программы?"
         ):
             return
         try:
-            self.persist(
+            self.context.persist(
                 mappings={
                     name: entry
-                    for name, entry in self.service.mappings.items()
+                    for name, entry in self.context.service.mappings.items()
                     if name != key
                 }
             )
         except (OSError, ValueError) as error:
-            self.set_error(self._mapping_error, describe_error(error))
+            self.context.set_error(self._mapping_error, describe_error(error))
             return
-        self.set_error(self._mapping_error, "")
-        self.saved("Сопоставление полей удалено.")
+        self.context.set_error(self._mapping_error, "")
+        self.context.saved("Сопоставление полей удалено.")
 
     def _edit_source(self) -> None:
         key = self._selected_source_id()
         if key is None:
-            if self.service.sources:
-                self.set_error(self._source_error, "Выберите источник 1С в списке.")
+            if self.context.service.sources:
+                self.context.set_error(
+                    self._source_error, "Выберите источник 1С в списке."
+                )
                 return
             self._open_source_form(None, new=True)
         else:
@@ -814,28 +785,32 @@ class Sources(FormTools):
         if not self._source_form.isHidden():
             self._source_title_edit.setFocus()
             return
-        if self.form_open():
-            self.set_error(
+        if self.context.form_open():
+            self.context.set_error(
                 self._source_error, "Сначала сохраните или закройте открытую форму."
             )
             return
         target = (
             None
-            if new or (key is None and not self.service.sources)
+            if new or (key is None and not self.context.service.sources)
             else (key if key is not None else self._selected_source_id())
         )
-        if target is not None and target not in self.service.sources:
-            self.set_error(self._source_error, "Выберите сохранённый источник 1С.")
+        if target is not None and target not in self.context.service.sources:
+            self.context.set_error(
+                self._source_error, "Выберите сохранённый источник 1С."
+            )
             return
-        values = self.service.sources.get(target, {}) if target is not None else {}
+        values = (
+            self.context.service.sources.get(target, {}) if target is not None else {}
+        )
         if not isinstance(values, dict):
-            self.set_error(self._source_error, "Источник 1С повреждён.")
+            self.context.set_error(self._source_error, "Источник 1С повреждён.")
             return
         timezone = values.get("timezone")
         if timezone is not None and not isinstance(timezone, str):
             timezone = "Укажите часовой пояс 1С"
         self._editing_source = target
-        self._source_form_pending = self.service.pending.copy()
+        self._source_form_pending = self.context.service.pending.copy()
         for field, value in (
             (self._source_title_edit, str(values.get("title", ""))),
             (self._source_url, str(values.get("url", ""))),
@@ -850,11 +825,11 @@ class Sources(FormTools):
             target if target is not None else "Будет назначен автоматически"
         )
         self._source_form_checked = False
-        self.edited_forms.discard("source")
-        self.set_error(self._source_error, "")
+        self.context.edited_forms.discard("source")
+        self.context.set_error(self._source_error, "")
         self._source_form.show()
         self._source_list.setEnabled(False)
-        self.update_actions_enabled()
+        self.context.update_actions_enabled()
         self._source_url.setFocus()
 
     def _cancel_source(self) -> None:
@@ -862,33 +837,35 @@ class Sources(FormTools):
         self._source_form.hide()
         self._editing_source = None
         if self._source_form_pending is not None:
-            self.service.pending = self._source_form_pending
+            self.context.service.pending = self._source_form_pending
             self._source_form_pending = None
         self._source_form_checked = False
         self._source_list.setEnabled(True)
-        self.edited_forms.discard("source")
-        self.set_error(self._source_error, "")
+        self.context.edited_forms.discard("source")
+        self.context.set_error(self._source_error, "")
         self._source_selected()
-        self.update_actions_enabled()
+        self.context.update_actions_enabled()
 
     def _source_edited(self) -> None:
-        self.mark_form_edited("source")
+        self.context.mark_form_edited("source")
         self._source_form_checked = False
         self._connection_result.setText("Введённые данные ещё не проверены.")
-        self.update_setup_route()
+        self.context.update_setup_route()
 
     def _source_candidate(self, target: str | None) -> dict[str, Any]:
-        previous = self.service.sources.get(target, {}) if target is not None else {}
+        previous = (
+            self.context.service.sources.get(target, {}) if target is not None else {}
+        )
         if not isinstance(previous, dict):
             previous = {}
         draft = SourceDraft.from_table(previous)
         draft.url = self._source_url.text().strip()
         draft.title = self._source_title_edit.text().strip() or UNSET
         draft.timezone = source_timezone(self._source_timezone.text())
-        draft.username_env = self.service.secret_ref(
+        draft.username_env = self.context.service.secret_ref(
             self._source_user.text().strip(), previous.get("username_env")
         )
-        draft.password_env = self.service.secret_ref(
+        draft.password_env = self.context.service.secret_ref(
             self._source_password.text(), previous.get("password_env")
         )
         return draft.to_table()
@@ -898,7 +875,7 @@ class Sources(FormTools):
     ) -> bool:
         if target is None:
             return False
-        old = self.service.sources.get(target)
+        old = self.context.service.sources.get(target)
         if not isinstance(old, dict):
             return False
         old_url = str(old.get("url", "")).strip()
@@ -916,35 +893,35 @@ class Sources(FormTools):
         )
 
     def _check_source(self) -> None:
-        before = self.service.pending.copy()
+        before = self.context.service.pending.copy()
         editing = not self._source_form.isHidden()
         target = self._editing_source if editing else self._selected_source_id()
         try:
             if editing:
                 source = load_source(self._source_candidate(target))
             elif target is not None and isinstance(
-                self.service.sources.get(target), dict
+                self.context.service.sources.get(target), dict
             ):
-                source = load_source(self.service.sources[target])
+                source = load_source(self.context.service.sources[target])
             else:
                 raise ValueError("Выберите источник 1С.")
-            get_secret = self.snapshot_secrets()
+            get_secret = self.context.snapshot_secrets()
         except ValueError as error:
-            self.service.pending = before
-            self.set_error(self._source_error, str(error))
+            self.context.service.pending = before
+            self.context.set_error(self._source_error, str(error))
             return
         finally:
-            self.service.pending = before
+            self.context.service.pending = before
         self._source_form_checked = False
         if not editing and target is not None:
-            self.service.source_checked.discard(target)
-            self.service.source_results[target] = "Проверяем доступ к 1С…"
-            self.record_check("source", target, ScaleMapCheckStatus.PENDING)
+            self.context.service.source_checked.discard(target)
+            self.context.service.source_results[target] = "Проверяем доступ к 1С…"
+            self.context.record_check("source", target, ScaleMapCheckStatus.PENDING)
         self._connection_result.setText("Проверяем доступ к 1С…")
-        self.update_setup_route()
+        self.context.update_setup_route()
 
         async def read() -> None:
-            async with operations.open_source(source, get_secret) as client:
+            async with open_source(source, get_secret) as client:
                 await client.entity_sets()
 
         def checked(_: None) -> None:
@@ -954,12 +931,14 @@ class Sources(FormTools):
             else:
                 message = "1С отвечает. OData доступен."
                 if target is not None:
-                    self.service.source_checked.add(target)
-                    self.service.source_results[target] = message
-                    self.record_check("source", target, ScaleMapCheckStatus.PASSED)
+                    self.context.service.source_checked.add(target)
+                    self.context.service.source_results[target] = message
+                    self.context.record_check(
+                        "source", target, ScaleMapCheckStatus.PASSED
+                    )
             self._connection_result.setText(message)
-            self.update_setup_route()
-            self.status.clear()
+            self.context.update_setup_route()
+            self.context.status.clear()
 
         def failed() -> None:
             if editing:
@@ -968,18 +947,18 @@ class Sources(FormTools):
             else:
                 message = "Проверка подключения не пройдена."
                 if target is not None:
-                    self.service.source_checked.discard(target)
-                    self.service.source_results[target] = message
-                    self.record_check(
+                    self.context.service.source_checked.discard(target)
+                    self.context.service.source_results[target] = message
+                    self.context.record_check(
                         "source",
                         target,
                         ScaleMapCheckStatus.FAILED,
                         message,
                     )
             self._connection_result.setText(message)
-            self.update_setup_route()
+            self.context.update_setup_route()
 
-        self.start_read(
+        self.context.start_read(
             "Проверка подключения…",
             lambda _trace: asyncio.run(read()),
             checked,
@@ -988,7 +967,7 @@ class Sources(FormTools):
         )
 
     def _save_source(self) -> None:
-        before = self.service.pending.copy()
+        before = self.context.service.pending.copy()
         checked = self._source_form_checked
         target = self._editing_source
         try:
@@ -1013,10 +992,12 @@ class Sources(FormTools):
                         "ассортимент."
                     )
             key = target or f"source_{uuid4().hex}"
-            self.persist(sources={**self.service.sources, key: candidate})
+            self.context.persist(
+                sources={**self.context.service.sources, key: candidate}
+            )
         except (OSError, ValueError) as error:
-            self.service.pending = before
-            self.set_error(self._source_error, describe_error(error))
+            self.context.service.pending = before
+            self.context.set_error(self._source_error, describe_error(error))
             return
         self._source_form_pending = None
         self._source_password.clear()
@@ -1024,22 +1005,22 @@ class Sources(FormTools):
         self._editing_source = None
         self._source_list.setEnabled(True)
         if checked:
-            self.service.source_checked.add(key)
-            self.service.source_results[key] = "1С отвечает. OData доступен."
-            self.record_check("source", key, ScaleMapCheckStatus.PASSED)
-        elif key not in self.service.source_checked:
-            self.service.source_results[key] = (
+            self.context.service.source_checked.add(key)
+            self.context.service.source_results[key] = "1С отвечает. OData доступен."
+            self.context.record_check("source", key, ScaleMapCheckStatus.PASSED)
+        elif key not in self.context.service.source_checked:
+            self.context.service.source_results[key] = (
                 "Сохранённое подключение ещё не проверено."
             )
-        self.edited_forms.discard("source")
-        self.set_error(self._source_error, "")
-        self.saved("Подключение сохранено.")
+        self.context.edited_forms.discard("source")
+        self.context.set_error(self._source_error, "")
+        self.context.saved("Подключение сохранено.")
         self._select_key(self._source_list, key)
         self._source_selected()
 
     def _remove_source(self) -> None:
-        if self.form_open():
-            self.set_error(
+        if self.context.form_open():
+            self.context.set_error(
                 self._source_error, "Сначала сохраните или закройте открытую форму."
             )
             return
@@ -1054,52 +1035,52 @@ class Sources(FormTools):
                 parts.append(f"ассортиментом: {', '.join(used)}")
             if mappings_used:
                 parts.append(f"сопоставлениями полей: {', '.join(mappings_used)}")
-            self.set_error(
+            self.context.set_error(
                 self._source_error,
                 f"Источник «{self._source_title(key)}» используется "
                 f"{'; '.join(parts)}. Сначала перенесите их на другой "
                 "источник, затем удалите источник.",
             )
             return
-        if not self.confirm_removal(
+        if not self.context.confirm_removal(
             f"Удалить источник «{self._source_title(key)}» из программы?"
         ):
             return
         try:
-            self.persist(
+            self.context.persist(
                 sources={
                     name: entry
-                    for name, entry in self.service.sources.items()
+                    for name, entry in self.context.service.sources.items()
                     if name != key
                 }
             )
         except (OSError, ValueError) as error:
-            self.set_error(self._source_error, describe_error(error))
+            self.context.set_error(self._source_error, describe_error(error))
             return
-        self.service.source_checked.discard(key)
-        self.service.source_results.pop(key, None)
-        self.set_error(self._source_error, "")
-        remaining = next(iter(self.service.sources), None)
+        self.context.service.source_checked.discard(key)
+        self.context.service.source_results.pop(key, None)
+        self.context.set_error(self._source_error, "")
+        remaining = next(iter(self.context.service.sources), None)
         self._refresh_sources(remaining)
-        self.saved("Источник 1С удалён.")
+        self.context.saved("Источник 1С удалён.")
 
     def _read_metadata(self) -> None:
-        self.set_error(self.operation_error, "")
+        self.context.set_error(self.operation_error, "")
         source_id = self._selected_source_id()
         try:
-            if source_id is None or source_id not in self.service.sources:
+            if source_id is None or source_id not in self.context.service.sources:
                 raise ValueError("Выберите источник 1С.")
-            source = load_source(self.service.sources[source_id])
+            source = load_source(self.context.service.sources[source_id])
         except ValueError as error:
-            self.set_error(self.operation_error, str(error))
+            self.context.set_error(self.operation_error, str(error))
             return
         entity = self._metadata_entity.text()
         source_title = self._source_title(source_id)
-        get_secret = self.snapshot_secrets()
+        get_secret = self.context.snapshot_secrets()
 
         async def read() -> str:
             try:
-                async with operations.open_source(source, get_secret) as infobase:
+                async with open_source(source, get_secret) as infobase:
                     if not entity.strip():
                         return "\n".join(sorted(await infobase.entity_sets()))
                     info = await entity_metadata(infobase, entity.strip())
@@ -1109,14 +1090,14 @@ class Sources(FormTools):
             except AssertionError:
                 raise ValueError("1С не вернула корректные метаданные OData.") from None
 
-        self.start_read(
+        self.context.start_read(
             f"Чтение метаданных «{source_title}»…",
             lambda _trace: asyncio.run(read()),
             lambda text: self._show_metadata(text, source_title),
         )
 
     def _show_metadata(self, text: str, source_title: str = "") -> None:
-        self.status.setText(
+        self.context.status.setText(
             f"Метаданные прочитаны: {source_title}."
             if source_title
             else "Метаданные прочитаны."
@@ -1134,27 +1115,30 @@ class Sources(FormTools):
         error_label = error_label if error_label is not None else self.operation_error
         if self.is_running():
             return False
-        if not isinstance(source_id, str) or source_id not in self.service.sources:
-            self.set_error(
+        if (
+            not isinstance(source_id, str)
+            or source_id not in self.context.service.sources
+        ):
+            self.context.set_error(
                 error_label,
                 "Источник 1С выбранного ассортимента не найден. "
                 "Проверьте настройки источника на вкладке «1С».",
             )
             return False
         if self._mapping_dialog is not None:
-            self.set_error(
+            self.context.set_error(
                 self._mapping_error,
                 "Сначала сохраните или закройте открытое сопоставление полей.",
             )
             return False
         if not self._source_form.isHidden():
-            self.set_error(
+            self.context.set_error(
                 self._source_error,
                 "Сначала сохраните или закройте форму подключения 1С.",
             )
             return False
-        self.set_error(error_label, "")
-        self.set_error(self._mapping_error, "")
+        self.context.set_error(error_label, "")
+        self.context.set_error(self._mapping_error, "")
         self.open_section("source")
         self._select_key(self._source_list, source_id)
         if self._selected_source_id() != source_id:
@@ -1163,11 +1147,11 @@ class Sources(FormTools):
         mapping_exists = (
             bool(wanted)
             and wanted in self._mapping_ids_for_source(source_id)
-            and isinstance(self.service.mappings.get(wanted), Mapping)
+            and isinstance(self.context.service.mappings.get(wanted), Mapping)
         )
         self._refresh_mappings(wanted if mapping_exists else "")
         if wanted and not mapping_exists:
-            self.set_error(
+            self.context.set_error(
                 self._mapping_error,
                 f"Сопоставление полей «{wanted}» не найдено у источника "
                 f"«{self._source_title(source_id)}». Выберите или создайте "
@@ -1178,5 +1162,5 @@ class Sources(FormTools):
             if item is not None:
                 self._mapping_list.scrollToItem(item)
             self._mapping_list.setFocus()
-        self.update_actions_enabled()
+        self.context.update_actions_enabled()
         return mapping_exists if wanted else True

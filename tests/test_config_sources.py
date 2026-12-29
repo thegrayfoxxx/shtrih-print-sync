@@ -2,14 +2,11 @@ from copy import deepcopy
 
 import pytest
 
-from shtrih_print_sync.config import (
-    DEFAULT_SOURCE_ID,
-    Source,
-    load_source,
-    normalize_sources,
-    parse_settings,
-    section,
-)
+from shtrih_print_sync.domain.settings import DEFAULT_SOURCE_ID, Source
+from shtrih_print_sync.domain.validation import section
+from shtrih_print_sync.infrastructure.storage.config import parse_settings
+from shtrih_print_sync.infrastructure.storage.decoding import load_source
+from shtrih_print_sync.infrastructure.storage.migrations import normalize_sources
 
 
 def source_table(name: str) -> dict[str, object]:

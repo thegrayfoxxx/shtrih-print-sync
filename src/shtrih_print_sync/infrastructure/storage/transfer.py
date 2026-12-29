@@ -32,17 +32,10 @@ import math
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
-from .config import (  # noqa: F401 - DEFAULT_SOURCE_ID реэкспортируется
-    DEFAULT_SOURCE_ID,
-    normalize_mappings,
-    parse_settings,
-    publication_address,
-    write_json,
-)
-from .config import (
-    normalize_sources as normalize_sources,
-)
-from .domain.validation import is_flag
+from ...domain.validation import is_flag, publication_address
+from .config import parse_settings
+from .files import write_json
+from .migrations import normalize_mappings
 
 EXPORT_VERSION = 5
 MAPPING_EXPORT_VERSION = 3
@@ -354,6 +347,12 @@ def _validate_canonical_shape(data: Mapping[str, object]) -> None:
     if not isinstance(profiles, Mapping):
         raise ValueError("Файл настроек: раздел «profiles» должен быть объектом.")
 
+    mapping_sources = _mapping_sources(mappings, raw_sources)
+    for key, value in profiles.items():
+        _validate_profile_link(key, value, raw_sources, mapping_sources)
+
+
+def _mapping_sources(mappings: Mapping, raw_sources: Mapping) -> dict[str, str]:
     mapping_sources: dict[str, str] = {}
     for key, value in mappings.items():
         if not isinstance(key, str) or not key.strip():
@@ -385,51 +384,53 @@ def _validate_canonical_shape(data: Mapping[str, object]) -> None:
                 "найдены поля ассортимента."
             )
         mapping_sources[key] = source
+    return mapping_sources
 
-    for key, value in profiles.items():
-        if not isinstance(value, Mapping):
-            raise ValueError(f"Файл настроек: раздел «{key}» должен быть объектом.")
-        if "source" not in value:
-            raise ValueError(f"Файл настроек: для профиля «{key}» не указан источник.")
-        if "mapping" not in value:
-            raise ValueError(
-                f"Файл настроек: для профиля «{key}» не указано соответствие."
-            )
-        source = _non_blank(
-            value.get("source"), f"в профиле «{key}» указан неверный источник"
+
+def _validate_profile_link(
+    key: str, value: object, raw_sources: Mapping, mapping_sources: Mapping[str, str]
+) -> None:
+    if not isinstance(value, Mapping):
+        raise ValueError(f"Файл настроек: раздел «{key}» должен быть объектом.")
+    if "source" not in value:
+        raise ValueError(f"Файл настроек: для профиля «{key}» не указан источник.")
+    if "mapping" not in value:
+        raise ValueError(f"Файл настроек: для профиля «{key}» не указано соответствие.")
+    source = _non_blank(
+        value.get("source"), f"в профиле «{key}» указан неверный источник"
+    )
+    mapping_id = _non_blank(
+        value.get("mapping"), f"в профиле «{key}» указано неверное соответствие"
+    )
+    if any(field in value for field in MAPPING_TECHNICAL_PROFILE_FIELDS):
+        raise ValueError(
+            f"Файл настроек: профиль «{key}» смешивает бизнес-поля и "
+            "технические поля соответствия."
         )
-        mapping_id = _non_blank(
-            value.get("mapping"), f"в профиле «{key}» указано неверное соответствие"
+    prices = value.get("prices")
+    if isinstance(prices, Mapping) and any(
+        field in prices for field in MAPPING_TECHNICAL_PRICE_FIELDS
+    ):
+        raise ValueError(
+            f"Файл настроек: в ценах профиля «{key}» найдены технические "
+            "поля соответствия."
         )
-        if any(field in value for field in MAPPING_TECHNICAL_PROFILE_FIELDS):
-            raise ValueError(
-                f"Файл настроек: профиль «{key}» смешивает бизнес-поля и "
-                "технические поля соответствия."
-            )
-        prices = value.get("prices")
-        if isinstance(prices, Mapping) and any(
-            field in prices for field in MAPPING_TECHNICAL_PRICE_FIELDS
-        ):
-            raise ValueError(
-                f"Файл настроек: в ценах профиля «{key}» найдены технические "
-                "поля соответствия."
-            )
-        if source not in raw_sources:
-            raise ValueError(
-                f"Файл настроек: профиль «{key}» ссылается на неизвестный "
-                f"источник «{source}»."
-            )
-        if mapping_id not in mapping_sources:
-            raise ValueError(
-                f"Файл настроек: профиль «{key}» ссылается на неизвестное "
-                f"соответствие «{mapping_id}»."
-            )
-        if mapping_sources[mapping_id] != source:
-            raise ValueError(
-                f"Файл настроек: профиль «{key}» относится к источнику "
-                f"«{source}», а соответствие «{mapping_id}» — к источнику "
-                f"«{mapping_sources[mapping_id]}»."
-            )
+    if source not in raw_sources:
+        raise ValueError(
+            f"Файл настроек: профиль «{key}» ссылается на неизвестный "
+            f"источник «{source}»."
+        )
+    if mapping_id not in mapping_sources:
+        raise ValueError(
+            f"Файл настроек: профиль «{key}» ссылается на неизвестное "
+            f"соответствие «{mapping_id}»."
+        )
+    if mapping_sources[mapping_id] != source:
+        raise ValueError(
+            f"Файл настроек: профиль «{key}» относится к источнику "
+            f"«{source}», а соответствие «{mapping_id}» — к источнику "
+            f"«{mapping_sources[mapping_id]}»."
+        )
 
 
 def _without_legacy_mapping_fields(

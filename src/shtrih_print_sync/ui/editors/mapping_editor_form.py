@@ -15,8 +15,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .application.mapping import _text
-from .icons import icon_button
+from ...application.mapping import _text
+from ..widgets.icons import icon_button
 from .mapping_options import SHELF_LIFE_UNITS
 
 HINT = (

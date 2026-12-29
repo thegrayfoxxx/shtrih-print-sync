@@ -12,8 +12,8 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from .domain.assortment import group_selection, product_keys
-from .icons import icon_button
+from ...domain.assortment import group_selection, product_keys
+from ..widgets.icons import icon_button
 
 
 class ProductGroupFields(QGroupBox):

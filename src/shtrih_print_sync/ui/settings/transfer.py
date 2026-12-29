@@ -12,14 +12,10 @@ from PySide6.QtWidgets import (
 
 from ...application.settings_service import SettingsService
 from ...application.transfer import ImportReview
-from ...config import (
-    DEFAULT_SOURCE_ID,
-)
-from ...icons import icon_button
-from ...jobs import (
-    describe_error,
-)
-from ...settings_transfer import export_settings, read_versioned_export
+from ...domain.settings import DEFAULT_SOURCE_ID
+from ...infrastructure.jobs import describe_error
+from ...infrastructure.storage.transfer import export_settings, read_versioned_export
+from ..widgets.icons import icon_button
 from .forms import FormTools
 from .sources import Sources
 

@@ -5,16 +5,16 @@ from typing import Any
 
 import pytest
 
-from shtrih_print_sync.config import (
+from shtrih_print_sync.application.drafts import (
     UNSET,
     MappingDraft,
     ProfileDraft,
     ScaleDraft,
     SourceDraft,
-    normalize_mappings,
-    parse_settings,
 )
-from shtrih_print_sync.settings_transfer import export_settings
+from shtrih_print_sync.infrastructure.storage.config import parse_settings
+from shtrih_print_sync.infrastructure.storage.migrations import normalize_mappings
+from shtrih_print_sync.infrastructure.storage.transfer import export_settings
 
 
 def document() -> dict[str, Any]:

@@ -10,9 +10,8 @@ from uuid import UUID
 from aiohttp import ClientError
 from python_1c_odata import Infobase, ODataError
 
-from .application import exchange, preparation
-from .application.exchange import UNPROCESSED_MESSAGE as UNPROCESSED_MESSAGE
-from .application.results import (
+from ..application import exchange, preparation
+from ..application.results import (
     Action,
     Outcome,
     OutcomeStatus,
@@ -23,23 +22,12 @@ from .application.results import (
     UploadResult,
     catalog_status,
 )
-from .application.write_plan import ComparisonError, plan_device
-from .catalog import CatalogResult, CatalogSummary
-from .config import DEFAULT_SOURCE_ID, Profile, Scale, Settings, Source
-from .diagnostics import Trace, error_summary, step
-from .infrastructure.odata.client import open_source
-from .infrastructure.storage.files import data_dir
-from .infrastructure.storage.files import operation_lock as operation_lock
-from .odata import (
-    product_group_paths,
-    product_key,
-    products_in_groups,
-    read_catalog,
-    read_product_groups,
-    read_rows,
-    resolve_groups,
-)
-from .presentation.formatting import (
+from ..application.write_plan import ComparisonError, plan_device
+from ..domain.catalog import CatalogResult, CatalogSummary
+from ..domain.groups import product_group_paths, products_in_groups, resolve_groups
+from ..domain.settings import DEFAULT_SOURCE_ID, Profile, Scale, Settings, Source
+from ..domain.values import product_key
+from ..presentation.formatting import (
     catalog_notes,
     format_upload,
     profile_price_kind_title,
@@ -50,13 +38,13 @@ from .presentation.formatting import (
     warning_lines,
     warning_overview,
 )
-from .scale import (
-    ScaleError,
-    check_scale,
-    plan_scale,
-    upload_scale,
-    upload_scale_batch,
-)
+from .diagnostics.trace import Trace, error_summary, step
+from .odata.client import open_source, read_rows
+from .odata.source import read_catalog, read_product_groups
+from .scales.client import ScaleError, check_scale
+from .scales.preflight import plan_scale
+from .scales.upload import upload_scale, upload_scale_batch
+from .storage.files import data_dir, operation_lock
 
 type SecretReader = Callable[[str], str]
 SOURCE_ERRORS = (ClientError, ODataError, OSError, ValueError)
@@ -332,6 +320,8 @@ def run_scales(
     on_warning: Callable[[str, str], None] | None = None,
     before_upload: Callable[[str], None] | None = None,
 ) -> None:
+    if action not in ("check", "sync"):
+        raise ValueError("Неизвестная операция с весами.")
     directory = (
         diagnostics_directory if diagnostics_directory is not None else data_dir()
     )

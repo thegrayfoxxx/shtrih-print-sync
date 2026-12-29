@@ -4,14 +4,15 @@ from pathlib import Path
 
 import pytest
 
+from shtrih_print_sync.application.history import (
+    JournalEntry,
+    JournalRun,
+)
 from shtrih_print_sync.application.results import Outcome, OutcomeStatus
-from shtrih_print_sync.local import (
+from shtrih_print_sync.infrastructure.storage.history import (
     HISTORY_RESULTS,
     HISTORY_RUNS,
     History,
-    HistoryStatus,
-    JournalEntry,
-    JournalRun,
 )
 
 OLD_SCHEMA = """
@@ -143,7 +144,7 @@ def test_old_database_is_migrated_without_guessing_run_grouping(
             "2026-01-01T04:00:00+00:00",
             "Ассортимент",
             "prepare",
-            HistoryStatus.PARTIAL,
+            OutcomeStatus.PARTIAL,
             "Подготовлено товаров: 3.\n\nПропущено товаров: 2.",
             "",
         ),
@@ -151,7 +152,7 @@ def test_old_database_is_migrated_without_guessing_run_grouping(
             "2026-01-01T03:00:00+00:00",
             "Весы В",
             "sync",
-            HistoryStatus.ERROR,
+            OutcomeStatus.ERROR,
             "Ошибка связи.",
             "",
         ),
@@ -159,7 +160,7 @@ def test_old_database_is_migrated_without_guessing_run_grouping(
             "2026-01-01T02:00:00+00:00",
             "Весы Б",
             "sync",
-            HistoryStatus.SUCCESS,
+            OutcomeStatus.SUCCESS,
             "Подтверждено 2, записано 2 (пакетный режим).",
             "",
         ),
@@ -167,7 +168,7 @@ def test_old_database_is_migrated_without_guessing_run_grouping(
             "2026-01-01T01:00:00+00:00",
             "Весы А",
             "sync",
-            HistoryStatus.PARTIAL,
+            OutcomeStatus.PARTIAL,
             "Подтверждено 1, записано 1 (пакетный режим). Пропущено товаров: 1.",
             "",
         ),
@@ -234,7 +235,7 @@ def test_run_id_and_attempt_survive_interleaved_writes(tmp_path: Path) -> None:
         "А записано повторно",
     ]
     assert [entry.target for entry in newest.entries] == ["scale-a"] * 3
-    assert [entry.status for entry in newest.entries] == [HistoryStatus.SUCCESS] * 3
+    assert [entry.status for entry in newest.entries] == [OutcomeStatus.SUCCESS] * 3
 
     assert [entry.action for entry in older.entries] == ["prepare", "sync"]
     assert [entry.attempt for entry in older.entries] == [0, 0]
@@ -310,9 +311,8 @@ def test_disk_retention_bounds_ungrouped_results(tmp_path: Path) -> None:
     assert history.recent_detailed()[0][4] == f"Запись {HISTORY_RESULTS + 24}"
 
 
-def test_disk_retention_preserves_interleaved_run(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setattr("shtrih_print_sync.local.HISTORY_RESULTS", 4)
-    history = History(tmp_path / "history.sqlite3")
+def test_disk_retention_preserves_interleaved_run(tmp_path: Path) -> None:
+    history = History(tmp_path / "history.sqlite3", results_limit=4)
     history.record("prepare", outcome("Весы", "Подготовка"), "scale", run_id="first")
     history.record("check", outcome("Весы", "Старая проверка"), "scale")
     history.record("sync", outcome("Весы", "Запись"), "scale", run_id="first")

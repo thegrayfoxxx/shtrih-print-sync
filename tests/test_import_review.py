@@ -2,7 +2,7 @@ import pytest
 
 from shtrih_print_sync.application.settings_service import SettingsService
 from shtrih_print_sync.application.transfer import ImportReview
-from shtrih_print_sync.local import LocalSettings
+from shtrih_print_sync.infrastructure.storage.local import LocalSettings
 
 
 @pytest.mark.parametrize("password", ["", "１２", "12345", "1234"])

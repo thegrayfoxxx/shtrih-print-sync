@@ -10,18 +10,20 @@ from uuid import UUID
 
 from python_1c_odata import Infobase
 
-from shtrih_print_sync import odata
-from shtrih_print_sync.catalog import Product
-from shtrih_print_sync.config import Prices, Profile
+from shtrih_print_sync.domain.catalog import Product
+from shtrih_print_sync.domain.settings import Prices, Profile
+from shtrih_print_sync.domain.values import EMPTY_GUID
+from shtrih_print_sync.infrastructure.odata.prices import UNF_PRICES, UNIT_CATALOG
+from shtrih_print_sync.infrastructure.odata.source import read_catalog
 
 GOODS = "Catalog_Goods"
 KG = str(UUID(int=166))
 FIELDS = {
     GOODS: "Ref_Key,PLU,Code,Name,Note",
-    odata.UNF_PRICES: (
+    UNF_PRICES: (
         "Seq,Item,Price,Period,Характеристика_Key,ЕдиницаИзмерения,ЕдиницаИзмерения_Type"
     ),
-    odata.UNIT_CATALOG: "Ref_Key,Code",
+    UNIT_CATALOG: "Ref_Key,Code",
 }
 
 
@@ -85,7 +87,7 @@ def test_catalog_http_batches_and_projection():
                     dict(Ref_Key=key, PLU=n, Code=n, Name="Груши", Note="Текст")
                     for n, key in enumerate(keys, 1)
                 ]
-            if entity == odata.UNIT_CATALOG:
+            if entity == UNIT_CATALOG:
                 return [{"Ref_Key": KG, "Code": "166"}]
             return [
                 {
@@ -93,9 +95,9 @@ def test_catalog_http_batches_and_projection():
                     "Item": key,
                     "Price": n,
                     "Period": "2025-01-01T00:00:00Z",
-                    "Характеристика_Key": odata.EMPTY_GUID,
+                    "Характеристика_Key": EMPTY_GUID,
                     "ЕдиницаИзмерения": KG,
-                    "ЕдиницаИзмерения_Type": f"StandardODATA.{odata.UNIT_CATALOG}",
+                    "ЕдиницаИзмерения_Type": f"StandardODATA.{UNIT_CATALOG}",
                 }
                 for n, key in enumerate(keys, 1)
                 if key in condition
@@ -110,13 +112,13 @@ def test_catalog_http_batches_and_projection():
             "Name",
             None,
             "Ref_Key",
-            Prices(odata.UNF_PRICES, "Item", "Price", "Kind eq 1", "Period"),
+            Prices(UNF_PRICES, "Item", "Price", "Kind eq 1", "Period"),
             description_field="Note",
             shelf_life_field="ShelfLife",
             shelf_life_unit_field="Unit",
         )
         async with Infobase(url, "test", "u", "p") as db:
-            return await odata.read_catalog(
+            return await read_catalog(
                 db, profile, cutoff=datetime(2025, 1, 1, tzinfo=UTC)
             )
 
@@ -132,8 +134,8 @@ def test_catalog_http_batches_and_projection():
     requests = [(GOODS, "true")]
     for batch in (keys[:15], keys[15:]):
         matches = " or ".join(f"Item eq guid'{key}'" for key in batch)
-        requests.append((odata.UNF_PRICES, f"(Kind eq 1) and ({matches})"))
-    requests.append((odata.UNIT_CATALOG, "Code eq '166'"))
+        requests.append((UNF_PRICES, f"(Kind eq 1) and ({matches})"))
+    requests.append((UNIT_CATALOG, "Code eq '166'"))
     assert calls == [
         (entity, condition, selection)
         for entity, condition in requests

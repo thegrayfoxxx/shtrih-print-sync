@@ -294,8 +294,8 @@ jobs:
           import asyncio
           import os
           from pathlib import Path
-          from shtrih_print_sync.update_package import download_update
-          from shtrih_print_sync.updates import Update
+          from shtrih_print_sync.infrastructure.updates.package import download_update
+          from shtrih_print_sync.infrastructure.updates.releases import Update
 
           version = os.environ["BASELINE_VERSION"]
           release = Update(

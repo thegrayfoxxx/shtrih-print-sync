@@ -4,7 +4,7 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
-from .config import write_json
+from ..storage.files import write_json
 
 SETTINGS_FILE = "update-settings.json"
 

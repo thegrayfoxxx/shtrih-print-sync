@@ -9,8 +9,7 @@ from python_1c_odata import Infobase
 from ...domain.settings import Source
 from ...domain.values import Row
 
-DEFAULT_PAGE_SIZE = 200
-PAGE_SIZE = DEFAULT_PAGE_SIZE
+PAGE_SIZE = 200
 
 
 def open_source(source: Source, get_secret: Callable[[str], str]) -> Infobase:
@@ -52,7 +51,6 @@ async def read_rows(
     odata_filter: str | None,
     *,
     optional_fields: Sequence[tuple[str, ...]] = (),
-    page_size: int | None = None,
 ) -> list[Row]:
     metadata = await entity_metadata(infobase, entity)
     available = {field.name for field in metadata.properties}
@@ -89,7 +87,7 @@ async def read_rows(
                 odata_filter=odata_filter,
                 orderby=order,
                 skip=offset,
-                top=PAGE_SIZE if page_size is None else page_size,
+                top=PAGE_SIZE,
             )
         )
         if not isinstance(page, dict) or not isinstance(

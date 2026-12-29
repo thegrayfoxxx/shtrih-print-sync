@@ -6,8 +6,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Self
 
-from ...application.history import HistoryStatus, JournalEntry, JournalRun, journal_time
-from ...application.results import HistoryAction, Outcome
+from ...application.history import JournalEntry, JournalRun, journal_time
+from ...application.results import HistoryAction, Outcome, OutcomeStatus
 
 HISTORY_RESULTS = 1000
 HISTORY_RUNS = 100
@@ -86,7 +86,7 @@ class History:
                         AND instr(message, char(10) || char(10) || 'Пропущено товаров: ') > 0)
                 )
                 """,
-                (HistoryStatus.PARTIAL, HistoryStatus.SUCCESS),
+                (OutcomeStatus.PARTIAL, OutcomeStatus.SUCCESS),
             )
 
     def begin_sync(self, target: str, name: str, run_id: str, attempt: int) -> None:
@@ -98,7 +98,7 @@ class History:
                     datetime.now(UTC).isoformat(timespec="seconds"),
                     target,
                     name,
-                    HistoryStatus.ERROR,
+                    OutcomeStatus.ERROR,
                     "Итог выгрузки не сохранён. Перед повтором сверьте план и ПЛУ на весах.",
                     run_id,
                     attempt,

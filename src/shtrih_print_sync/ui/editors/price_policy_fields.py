@@ -9,13 +9,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .application.profile_draft import PricePolicies
-from .config import (
-    MissingPrice,
-    MissingSku,
-    MultipleSku,
-    load_price_policies,
-)
+from ...application.profile_draft import PricePolicies
+from ...domain.settings import MissingPrice, MissingSku, MultipleSku
+from ...domain.validation import load_price_policies
 
 ZERO_PRICE_HELP = (
     "Прежний режим: разрешает явную нулевую цену и подставляет 0,00 ₽/кг, "

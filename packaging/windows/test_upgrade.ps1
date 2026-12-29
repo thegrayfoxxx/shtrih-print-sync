@@ -405,11 +405,12 @@ with closing(sqlite3.connect(Path(os.environ["SHTRIH_TEST_JOURNAL"]).as_uri() + 
 import json
 import os
 from pathlib import Path
-from shtrih_print_sync.config import (
+from shtrih_print_sync.domain.settings import (
     UNF_CATALOG_ENTITY, UNF_DESCRIPTION_FIELD, UNF_SHELF_LIFE_FIELD,
-    MissingPrice, MissingSku, parse_settings,
+    MissingPrice, MissingSku,
 )
-from shtrih_print_sync.local import LocalSettings
+from shtrih_print_sync.infrastructure.storage.config import parse_settings
+from shtrih_print_sync.infrastructure.storage.local import LocalSettings
 
 storage = LocalSettings(Path(os.environ["SHTRIH_TEST_DATA"]))
 raw = storage.read()

@@ -19,10 +19,8 @@ from PySide6.QtWidgets import (
 )
 
 from ...application.settings_service import SettingsService
-from ...icons import icon_button
-from ...jobs import (
-    describe_error,
-)
+from ...infrastructure.jobs import describe_error
+from ..widgets.icons import icon_button
 from .forms import FormTools
 
 

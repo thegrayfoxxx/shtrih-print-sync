@@ -4,7 +4,7 @@ import pytest
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtWidgets import QApplication, QDialog
 
-from shtrih_print_sync.settings_map import (
+from shtrih_print_sync.ui.settings.settings_map import (
     ScaleMapAction,
     ScaleMapCheck,
     ScaleMapCheckStatus,

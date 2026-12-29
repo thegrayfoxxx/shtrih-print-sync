@@ -34,3 +34,21 @@ assert "PySide6" not in sys.modules
 assert "shtrih_print_sync.ui" not in sys.modules
 """
     subprocess.run([sys.executable, "-c", program], check=True, cwd=tmp_path)
+
+
+def test_windows_entry_script_loads_outside_package(tmp_path: Path):
+    entry = Path(__file__).resolve().parents[1] / "src/shtrih_print_sync/__main__.py"
+    program = """
+import runpy
+import sys
+from shtrih_print_sync.gui import main
+from shtrih_print_sync.ui.widgets.icons import ASSETS
+from shtrih_print_sync.ui.help_page import NOTICES
+assert runpy.run_path(sys.argv[1])["main"] is main
+assert (ASSETS / "icon.svg").is_file()
+assert NOTICES.parent == ASSETS.parent
+assert (ASSETS.parent / "theme.qss").is_file()
+"""
+    subprocess.run(
+        [sys.executable, "-c", program, str(entry)], check=True, cwd=tmp_path
+    )

@@ -14,10 +14,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .catalog import LABEL_NAME_LENGTH
+from ...domain.labels import LABEL_NAME_LENGTH
+from ..widgets.icons import icon_button
+from ..widgets.operator import ActionRow
 from .catalog_preview import CatalogPreview
-from .icons import icon_button
-from .operator_widgets import ActionRow
 from .price_policy_fields import PricePolicyFields
 from .product_groups import ProductGroupFields
 

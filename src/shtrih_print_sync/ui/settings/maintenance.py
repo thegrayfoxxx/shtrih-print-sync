@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
     QSpinBox,
 )
 
-from ...diagnostic_settings import (
+from ...infrastructure.diagnostics.settings import (
     LOG_LEVELS,
     MAX_LOG_MIB,
     MIN_LOG_MIB,
@@ -23,15 +23,13 @@ from ...diagnostic_settings import (
     load_log_settings,
     save_log_settings,
 )
-from ...icons import icon_button
-from ...jobs import (
-    describe_error,
-)
-from ...update_preferences import (
+from ...infrastructure.jobs import describe_error
+from ...infrastructure.updates.preferences import (
     UpdatePreferences,
     load_update_preferences,
     save_update_preferences,
 )
+from ..widgets.icons import icon_button
 from .forms import FormTools
 
 

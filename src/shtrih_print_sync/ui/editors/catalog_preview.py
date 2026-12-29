@@ -12,9 +12,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .catalog import CatalogResult, Product
-from .icons import glyph_icon
-from .presentation.formatting import warning_overview
+from ...domain.catalog import CatalogResult, Product
+from ...presentation.formatting import warning_overview
+from ..widgets.icons import glyph_icon
 
 
 def product_table() -> QTableWidget:

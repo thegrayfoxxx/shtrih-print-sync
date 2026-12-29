@@ -12,11 +12,16 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
-from shtrih_print_sync import diagnostics, jobs
 from shtrih_print_sync.application.results import PreparationError
-from shtrih_print_sync.config import Profile, Settings, load_source
-from shtrih_print_sync.diagnostic_settings import LOG_LEVELS, LogSettings
-from shtrih_print_sync.diagnostics import Trace, resolve_report
+from shtrih_print_sync.domain.settings import Profile, Settings
+from shtrih_print_sync.infrastructure import jobs
+from shtrih_print_sync.infrastructure.diagnostics import trace as diagnostics
+from shtrih_print_sync.infrastructure.diagnostics.settings import (
+    LOG_LEVELS,
+    LogSettings,
+)
+from shtrih_print_sync.infrastructure.diagnostics.trace import Trace, resolve_report
+from shtrih_print_sync.infrastructure.storage.decoding import load_source
 
 
 def _settings(port):

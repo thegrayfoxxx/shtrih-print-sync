@@ -12,9 +12,14 @@ import pytest
 from shtrih_print_sync.application.results import Outcome, OutcomeStatus
 from shtrih_print_sync.application.settings_service import SettingsService
 from shtrih_print_sync.application.transfer import ImportReview
-from shtrih_print_sync.config import parse_settings
-from shtrih_print_sync.local import History, LocalSettings, credential_refs
-from shtrih_print_sync.settings_transfer import export_settings, read_versioned_export
+from shtrih_print_sync.infrastructure.storage.config import parse_settings
+from shtrih_print_sync.infrastructure.storage.history import History
+from shtrih_print_sync.infrastructure.storage.local import LocalSettings
+from shtrih_print_sync.infrastructure.storage.settings import credential_refs
+from shtrih_print_sync.infrastructure.storage.transfer import (
+    export_settings,
+    read_versioned_export,
+)
 
 INTERRUPTED = 73
 
@@ -97,7 +102,10 @@ def _verify(store, expected):
 
 def _worker(directory, stage, expected):
     vault = _Vault(directory / "vault.json", stage)
-    with patch("shtrih_print_sync.local.WinVaultKeyring", return_value=vault):
+    with patch(
+        "shtrih_print_sync.infrastructure.storage.local.WinVaultKeyring",
+        return_value=vault,
+    ):
         store = LocalSettings(directory)
         if stage == "seed":
             store.save(_config("old"), _values("old"))
@@ -174,7 +182,10 @@ def test_restore_closed_files_and_transfer_without_sharing_credentials(
         )
 
     original = vault()
-    monkeypatch.setattr("shtrih_print_sync.local.WinVaultKeyring", lambda: original)
+    monkeypatch.setattr(
+        "shtrih_print_sync.infrastructure.storage.local.WinVaultKeyring",
+        lambda: original,
+    )
     root = tmp_path / "cashier"
     store = LocalSettings(root)
     data = _config("old")
@@ -230,7 +241,9 @@ def test_restore_closed_files_and_transfer_without_sharing_credentials(
     assert [row[-1] for row in History(root / "history.sqlite3").recent()] == ["До"]
 
     other = vault()
-    monkeypatch.setattr("shtrih_print_sync.local.WinVaultKeyring", lambda: other)
+    monkeypatch.setattr(
+        "shtrih_print_sync.infrastructure.storage.local.WinVaultKeyring", lambda: other
+    )
     target = LocalSettings(tmp_path / "other")
     target.set_admin_password("different-admin")
     _import_backup(target, export)

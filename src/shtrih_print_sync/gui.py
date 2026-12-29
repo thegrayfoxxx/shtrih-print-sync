@@ -1,4 +1,4 @@
-"""Запуск GUI и совместимые импорты классов окна и страниц."""
+"""Запуск окна оператора и настройка приложения Qt."""
 
 import os
 import sqlite3
@@ -21,25 +21,16 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .icons import app_icon
-from .jobs import (
-    data_dir,
-    operation_lock,
-)
-from .journal import JournalPage as JournalPage
-from .local import History, LocalSettings
-from .operator_widgets import (
-    page_layout,
-)
-from .ui.exchange import ExchangePage as ExchangePage
-from .ui.exchange import journal_target as journal_target
-from .ui.window import TITLE
-from .ui.window import OperatorWindow as OperatorWindow
+from .infrastructure.storage.files import data_dir, operation_lock
+from .infrastructure.storage.history import History
+from .infrastructure.storage.local import LocalSettings
+from .ui.widgets.icons import app_icon
+from .ui.widgets.operator import page_layout
+from .ui.window import TITLE, OperatorWindow
 
 # Цветовая палитра по кругу Иттен: основной — приглушённая сосна-бирюза,
 # дополняющий — глина/терракота, ошибка — тёплая глина.
 PRIMARY_COLOR = QColor("#457B6D")
-PRIMARY_DARK = QColor("#2E534B")
 WHITE = QColor("#FFFFFF")
 
 

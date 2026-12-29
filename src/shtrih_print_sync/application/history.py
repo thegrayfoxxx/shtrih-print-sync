@@ -17,10 +17,6 @@ def journal_time(value: str) -> datetime | None:
         return None
 
 
-# Совместимость с прежним именем статуса в журнале.
-HistoryStatus = OutcomeStatus
-
-
 @dataclass(frozen=True)
 class JournalEntry:
     completed_at: str
@@ -48,7 +44,7 @@ OPERATION_ACTIONS = ("sync", "check")
 class RunSummary:
     effective: tuple[JournalEntry, ...]
     counts: dict[int, int]
-    status: HistoryStatus | None
+    status: OutcomeStatus | None
     prepared_only: bool
 
 
@@ -88,10 +84,10 @@ def run_summary(run: JournalRun) -> RunSummary:
         (
             candidate
             for candidate in (
-                HistoryStatus.ERROR,
-                HistoryStatus.UNPROCESSED,
-                HistoryStatus.PARTIAL,
-                HistoryStatus.SUCCESS,
+                OutcomeStatus.ERROR,
+                OutcomeStatus.UNPROCESSED,
+                OutcomeStatus.PARTIAL,
+                OutcomeStatus.SUCCESS,
             )
             if counts[int(candidate)]
         ),

@@ -23,9 +23,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ...application.check_status import ScaleMapCheckStatus as ScaleMapCheckStatus
-from ...icons import icon_button
-from ...operator_widgets import label, table
+from ...application.check_status import ScaleMapCheckStatus
+from ..widgets.icons import icon_button
+from ..widgets.operator import label, table
 
 TITLE = "Карта выгрузки"
 HINT = (

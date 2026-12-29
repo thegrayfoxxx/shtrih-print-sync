@@ -17,20 +17,17 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..admin import SettingsPage
 from ..application.updates import InstallConditions
-from ..help_page import HelpPage
-from ..icons import app_icon, icon_button
-from ..journal import JournalPage
-from ..local import History, LocalSettings
-from ..operator_widgets import (
-    label,
-)
-from ..updates import (
-    installed_version,
-)
+from ..infrastructure.storage.history import History
+from ..infrastructure.storage.local import LocalSettings
+from ..infrastructure.updates.releases import installed_version
 from .exchange import ExchangePage
+from .help_page import HelpPage
+from .journal import JournalPage
+from .settings.page import SettingsPage
 from .update_controller import UpdateController
+from .widgets.icons import app_icon, icon_button
+from .widgets.operator import label
 
 TITLE = "Выгрузка в весы ШТРИХ-ПРИНТ"
 

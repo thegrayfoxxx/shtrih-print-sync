@@ -1,7 +1,6 @@
 """Группированный журнал выгрузок и проверок связи."""
 
 import sqlite3
-from collections import Counter
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -21,19 +20,26 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .application.history import (
-    OPERATION_ACTIONS,
-    HistoryStatus,
+from ..application.history import (
     JournalEntry,
     JournalRun,
     RunSummary,
-    device_identity,
     run_summary,
 )
-from .diagnostics import MIB, resolve_reports
-from .icons import glyph_icon, icon_button
-from .local import History
-from .operator_widgets import first_line, label, local_time, page_layout, table
+from ..application.results import OutcomeStatus
+from ..infrastructure.diagnostics.trace import MIB, resolve_reports
+from ..infrastructure.storage.history import History
+from ..presentation.journal import (
+    action_label,
+    device_labels,
+    first_line,
+    local_time,
+    run_text,
+    status_short,
+    status_text,
+)
+from .widgets.icons import glyph_icon, icon_button
+from .widgets.operator import label, page_layout, table
 
 CLIPBOARD_LIMIT = 5 * MIB
 OK_COLOR = QColor("#457B6D")
@@ -41,30 +47,11 @@ ERROR_COLOR = QColor("#A84E44")
 PARTIAL_COLOR = QColor("#825C23")
 STOPPED_COLOR = QColor("#6E6053")
 
-ACTION_LABELS = {
-    "prepare": "Подготовка",
-    "sync": "Выгрузка",
-    "check": "Проверка",
-}
-ACTION_ORDER = ("prepare", "sync", "check")
-
-STATUS_LABELS = {
-    HistoryStatus.SUCCESS: "Успешно",
-    HistoryStatus.PARTIAL: "Частично",
-    HistoryStatus.UNPROCESSED: "Остановлено",
-    HistoryStatus.ERROR: "Ошибка",
-}
-ENTRY_STATUS_LABELS = {
-    HistoryStatus.SUCCESS: "Успешно",
-    HistoryStatus.PARTIAL: "Частично",
-    HistoryStatus.UNPROCESSED: "Не обработано",
-    HistoryStatus.ERROR: "Ошибка",
-}
 STATUS_COLORS = {
-    HistoryStatus.SUCCESS: OK_COLOR,
-    HistoryStatus.PARTIAL: PARTIAL_COLOR,
-    HistoryStatus.UNPROCESSED: STOPPED_COLOR,
-    HistoryStatus.ERROR: ERROR_COLOR,
+    OutcomeStatus.SUCCESS: OK_COLOR,
+    OutcomeStatus.PARTIAL: PARTIAL_COLOR,
+    OutcomeStatus.UNPROCESSED: STOPPED_COLOR,
+    OutcomeStatus.ERROR: ERROR_COLOR,
 }
 STATUS_FILTERS = (
     ("", "Все итоги"),
@@ -74,10 +61,10 @@ STATUS_FILTERS = (
     ("success", "Успешно"),
 )
 STATUS_CODES = {
-    "success": HistoryStatus.SUCCESS,
-    "partial": HistoryStatus.PARTIAL,
-    "stopped": HistoryStatus.UNPROCESSED,
-    "error": HistoryStatus.ERROR,
+    "success": OutcomeStatus.SUCCESS,
+    "partial": OutcomeStatus.PARTIAL,
+    "stopped": OutcomeStatus.UNPROCESSED,
+    "error": OutcomeStatus.ERROR,
 }
 OPERATION_FILTERS = (
     ("", "Все операции"),
@@ -87,163 +74,11 @@ OPERATION_FILTERS = (
 )
 
 
-def _status_label(status: int) -> str:
-    try:
-        return ENTRY_STATUS_LABELS[HistoryStatus(status)]
-    except ValueError:
-        return f"Неизвестно ({status})"
-
-
 def _status_color(status: int) -> QColor:
     try:
-        return STATUS_COLORS[HistoryStatus(status)]
+        return STATUS_COLORS[OutcomeStatus(status)]
     except (KeyError, ValueError):
         return STOPPED_COLOR
-
-
-def _action_label(action: str) -> str:
-    return ACTION_LABELS.get(action, action)
-
-
-def _status_text(summary: RunSummary) -> str:
-    if summary.status is None:
-        return "Нет данных"
-    total = len(summary.effective)
-    counts = summary.counts
-    if summary.status == HistoryStatus.ERROR:
-        text = f"Ошибка · {counts.get(int(HistoryStatus.ERROR), 0)} из {total}"
-        extra = []
-        for status in (HistoryStatus.UNPROCESSED, HistoryStatus.PARTIAL):
-            count = counts.get(int(status), 0)
-            if count:
-                extra.append(f"{STATUS_LABELS[status].lower()} {count}")
-        if extra:
-            text += f" ({', '.join(extra)})"
-        return text
-    count = counts.get(int(summary.status), 0)
-    if summary.status == HistoryStatus.SUCCESS:
-        if summary.prepared_only:
-            return f"Подготовлено · {total}"
-        return f"Успешно · {total}"
-    return f"{STATUS_LABELS[summary.status]} · {count} из {total}"
-
-
-def _status_short(summary: RunSummary) -> str:
-    if summary.status is None:
-        return "Нет данных"
-    total = len(summary.effective)
-    if summary.status == HistoryStatus.SUCCESS:
-        if summary.prepared_only:
-            return f"Подготовлено · {total}"
-        return f"Успешно · {total}"
-    count = summary.counts.get(int(summary.status), 0)
-    return f"{STATUS_LABELS[summary.status]} · {count}/{total}"
-
-
-def _run_actions(run: JournalRun) -> list[str]:
-    present = {entry.action for entry in run.entries}
-    ordered = [action for action in ACTION_ORDER if action in present]
-    ordered.extend(sorted(present.difference(ACTION_ORDER)))
-    return ordered
-
-
-def _run_action_text(run: JournalRun) -> str:
-    actions = _run_actions(run)
-    return " · ".join(_action_label(action) for action in actions) or "—"
-
-
-def _device_labels(run: JournalRun) -> dict[str, str]:
-    """Device identity to a readable name, adding target for duplicate names."""
-    devices: dict[str, JournalEntry] = {}
-    for entry in run.entries:
-        devices.setdefault(device_identity(entry), entry)
-    names = Counter(entry.name for entry in devices.values())
-    labels = {}
-    for identity, entry in devices.items():
-        if names[entry.name] > 1 and entry.target:
-            labels[identity] = f"{entry.name} ({entry.target})"
-        else:
-            labels[identity] = entry.name
-    return labels
-
-
-def _entry_title(
-    entry: JournalEntry, labels: dict[str, str], *, include_attempt: bool = False
-) -> str:
-    title = (
-        f"{local_time(entry.completed_at)} · "
-        f"{labels.get(device_identity(entry), entry.name)} — "
-        f"{_status_label(entry.status)}"
-    )
-    if include_attempt and entry.attempt > 0:
-        title += f" · повтор {entry.attempt}"
-    return title
-
-
-def _entry_snapshot(entry: JournalEntry) -> str:
-    parts = []
-    if source_title := entry.source_title.strip():
-        parts.append(f"Источник 1С: {source_title}")
-    if assortment_title := entry.assortment_title.strip():
-        parts.append(f"Ассортимент: {assortment_title}")
-    return " · ".join(parts)
-
-
-def _append_entry(
-    lines: list[str],
-    entry: JournalEntry,
-    labels: dict[str, str],
-    *,
-    include_attempt: bool = False,
-) -> None:
-    lines.append("• " + _entry_title(entry, labels, include_attempt=include_attempt))
-    snapshot = _entry_snapshot(entry)
-    if snapshot:
-        lines.append(f"  {snapshot}")
-    message = entry.message.strip()
-    if message:
-        lines.append(f"  {message}")
-
-
-def _run_text(run: JournalRun) -> str:
-    summary = run_summary(run)
-    labels = _device_labels(run)
-    lines = [
-        f"Запуск: {local_time(run.started_at)}",
-        f"Операции: {_run_action_text(run)}",
-        f"Устройства: {len(labels)}",
-        f"Итог: {_status_text(summary)}",
-    ]
-    if summary.effective:
-        lines.extend(("", "Сводка по устройствам"))
-        for entry in summary.effective:
-            _append_entry(lines, entry, labels, include_attempt=True)
-
-    preparation = [entry for entry in run.entries if entry.action == "prepare"]
-    if preparation:
-        lines.extend(("", "Подготовка"))
-        for entry in preparation:
-            _append_entry(lines, entry, labels)
-
-    for action in OPERATION_ACTIONS:
-        action_entries = [entry for entry in run.entries if entry.action == action]
-        if not action_entries:
-            continue
-        action_label = _action_label(action)
-        initial = [entry for entry in action_entries if entry.attempt <= 0]
-        retries = [entry for entry in action_entries if entry.attempt > 0]
-        if initial:
-            lines.extend(("", f"{action_label} · основная попытка"))
-            for entry in initial:
-                _append_entry(lines, entry, labels)
-        if retries:
-            lines.extend(("", f"{action_label} · повторы"))
-            for attempt in sorted({entry.attempt for entry in retries}):
-                lines.append(f"Повтор {attempt}")
-                for entry in retries:
-                    if entry.attempt == attempt:
-                        _append_entry(lines, entry, labels)
-    return "\n".join(lines)
 
 
 def _diagnostic_references(run: JournalRun) -> list[str]:
@@ -255,7 +90,7 @@ def _diagnostic_references(run: JournalRun) -> list[str]:
 
 
 def _build_report(directory: Path, run: JournalRun) -> bytes:
-    summary = _run_text(run)
+    summary = run_text(run)
     references = _diagnostic_references(run)
     reports = []
     if references:
@@ -429,7 +264,7 @@ class JournalPage(QWidget):
                 entry.assortment_title,
                 entry.message,
                 entry.action,
-                _action_label(entry.action),
+                action_label(entry.action),
             )
         ).casefold()
 
@@ -440,7 +275,7 @@ class JournalPage(QWidget):
             row = self.entries.rowCount()
             self.entries.insertRow(row)
             summary = run_summary(run)
-            labels = _device_labels(run)
+            labels = device_labels(run)
             names = list(labels.values())
             if not names:
                 device_text = "—"
@@ -457,7 +292,7 @@ class JournalPage(QWidget):
                 "\n".join((local_time(run.started_at), *labels.values()))
             )
             self.entries.setItem(row, 0, date_device)
-            result = QTableWidgetItem(_status_short(summary))
+            result = QTableWidgetItem(status_short(summary))
             color = (
                 _status_color(summary.status)
                 if summary.status is not None
@@ -465,20 +300,20 @@ class JournalPage(QWidget):
             )
             result.setForeground(color)
             result.setToolTip(self._run_tooltip(summary))
-            if summary.status == HistoryStatus.SUCCESS:
+            if summary.status == OutcomeStatus.SUCCESS:
                 result.setIcon(glyph_icon("success"))
-            elif summary.status == HistoryStatus.ERROR:
+            elif summary.status == OutcomeStatus.ERROR:
                 result.setIcon(glyph_icon("error", ERROR_COLOR.name()))
-            elif summary.status == HistoryStatus.UNPROCESSED:
+            elif summary.status == OutcomeStatus.UNPROCESSED:
                 result.setIcon(glyph_icon("close", STOPPED_COLOR.name()))
-            elif summary.status == HistoryStatus.PARTIAL:
+            elif summary.status == OutcomeStatus.PARTIAL:
                 result.setIcon(glyph_icon("later", PARTIAL_COLOR.name()))
             self.entries.setItem(row, 1, result)
         self.entries.blockSignals(False)
 
     @staticmethod
     def _run_tooltip(summary: RunSummary) -> str:
-        lines = [_status_text(summary)]
+        lines = [status_text(summary)]
         for entry in summary.effective:
             message = first_line(entry.message)
             if message:
@@ -500,7 +335,7 @@ class JournalPage(QWidget):
         if run is None:
             self.copy_report.setEnabled(False)
             return
-        text = _run_text(run)
+        text = run_text(run)
         if _diagnostic_references(run):
             text += (
                 "\n\nДиагностика: технические отчёты будут добавлены при копировании."

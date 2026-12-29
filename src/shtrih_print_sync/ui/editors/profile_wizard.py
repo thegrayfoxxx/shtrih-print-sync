@@ -10,22 +10,13 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
 )
 
-from .application.mapping import OPTIONAL_MAPPING_FIELDS, validate_mapping
-from .application.profile_draft import DraftProfile as DraftProfile
-from .application.profile_draft import profile_draft, split_price_filter
-from .catalog import CatalogResult
-from .catalog_preview import CatalogPreview as CatalogPreview
-from .catalog_preview import fill_product_table as fill_product_table
-from .catalog_preview import product_table as product_table
-from .config import (
-    MissingPrice,
-    MissingSku,
-    MultipleSku,
-)
-from .domain.assortment import assortment_fields, filtered_products, product_choices
-from .domain.assortment import product_key as _product_key
-from .domain.assortment import product_keys as _product_keys
-from .domain.schema import (
+from ...application.mapping import OPTIONAL_MAPPING_FIELDS, validate_mapping
+from ...application.profile_draft import DraftProfile, profile_draft, split_price_filter
+from ...domain.assortment import assortment_fields, filtered_products, product_choices
+from ...domain.assortment import product_key as _product_key
+from ...domain.assortment import product_keys as _product_keys
+from ...domain.catalog import CatalogResult
+from ...domain.schema import (
     BOOLEAN,
     CATALOG_NAMES,
     LINK,
@@ -44,11 +35,7 @@ from .domain.schema import (
     unambiguous,
     weight_filter,
 )
-from .price_policy_fields import ALLOW_ZERO_PRICE_HELP as ALLOW_ZERO_PRICE_HELP
-from .price_policy_fields import LEGACY_ZERO_LABEL as LEGACY_ZERO_LABEL
-from .price_policy_fields import MISSING_SKU_HELP as MISSING_SKU_HELP
-from .price_policy_fields import ZERO_PRICE_HELP as ZERO_PRICE_HELP
-from .price_policy_fields import PricePolicyFields as PricePolicyFields
+from ...domain.settings import MissingPrice, MissingSku, MultipleSku
 from .profile_wizard_form import ProfileWizardForm
 
 
@@ -226,6 +213,15 @@ class ProfileWizard(ProfileWizardForm):
         self._schema = schema
         self._existing = deepcopy(existing) if existing else {}
         self.fixed_mapping = fixed_mapping is True
+        self._configure_source(source_id, source_title, can_change_source)
+        self._configure_mapping_mode()
+        self._reset_assortment(name)
+        self._load_entities(schema)
+        self._restore_inputs()
+
+    def _configure_source(
+        self, source_id: str, source_title: str, can_change_source: bool
+    ) -> None:
         existing_source = self._text(self._existing.get("source"))
         source_arg = source_id if isinstance(source_id, str) else ""
         self._fixed_source_conflict = bool(
@@ -240,6 +236,9 @@ class ProfileWizard(ProfileWizardForm):
         self.source_title = (
             source_title.strip() if isinstance(source_title, str) else ""
         )
+        self._refresh_source_panel(can_change_source)
+
+    def _refresh_source_panel(self, can_change_source: bool) -> None:
         fixed_error = self._fixed_problem() if self.fixed_mapping else ""
         label = self.source_title or self.source_id
         self.source_label.setText(
@@ -248,8 +247,9 @@ class ProfileWizard(ProfileWizardForm):
         self.source_change.setVisible(
             can_change_source and bool(self.source_id) and not self.fixed_mapping
         )
-        self.open_source.setVisible(self.fixed_mapping and bool(self.source_id))
-        self.open_source.setEnabled(self.fixed_mapping and bool(self.source_id))
+        show_source = self.fixed_mapping and bool(self.source_id)
+        self.open_source.setVisible(show_source)
+        self.open_source.setEnabled(show_source)
         self.source_panel.show()
         self.mapping_context.setVisible(self.fixed_mapping)
         self.mapping_context.setText(
@@ -257,6 +257,8 @@ class ProfileWizard(ProfileWizardForm):
         )
         self.fixed_warning.setText(fixed_error)
         self.fixed_warning.setVisible(self.fixed_mapping and bool(fixed_error))
+
+    def _configure_mapping_mode(self) -> None:
         if self.fixed_mapping:
             self.fixed_filters_layout.addWidget(self.weight_panel)
             self.fixed_filters.show()
@@ -283,6 +285,8 @@ class ProfileWizard(ProfileWizardForm):
         self.advanced_form.setRowVisible(self.exchange_rule, show_legacy)
         self.exchange_rule.setVisible(show_legacy)
         self.exchange_rule_label.setVisible(show_legacy)
+
+    def _reset_assortment(self, name: str) -> None:
         self._products = []
         self._selected_products = set()
         self._excluded_products = set()
@@ -302,6 +306,8 @@ class ProfileWizard(ProfileWizardForm):
         self.product_count.clear()
         self.assortment_mode.setCurrentIndex(0)
         self._assortment_changed()
+
+    def _load_entities(self, schema: PublishedSchema) -> None:
         entity = self._text(self._existing.get("entity"))
         register = self._text(self._existing_prices().get("entity"))
         set_options(
@@ -337,6 +343,8 @@ class ProfileWizard(ProfileWizardForm):
         )
         self._catalog_changed()
         self._register_changed()
+
+    def _restore_inputs(self) -> None:
         if self._existing or self.fixed_mapping:
             self._apply_existing()
         else:

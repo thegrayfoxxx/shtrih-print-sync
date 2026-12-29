@@ -2,9 +2,10 @@ from decimal import Decimal
 
 import pytest
 
-from shtrih_print_sync import odata
-from shtrih_print_sync.catalog import CatalogValidationError, price_to_kopecks
-from shtrih_print_sync.config import load_profile
+from shtrih_print_sync.domain.catalog import CatalogValidationError, Product
+from shtrih_print_sync.domain.pricing import price_to_kopecks
+from shtrih_print_sync.domain.products import validate_products
+from shtrih_print_sync.infrastructure.storage.decoding import load_profile
 
 
 def inline_profile(**overrides: object):
@@ -22,7 +23,7 @@ def inline_profile(**overrides: object):
 
 def validate_inline(profile, price: object):
     row = {"PLU": 5, "Code": 12, "Description": "Яблоки", "Price": price}
-    return odata.validate_products(profile, [("product", row)], {}, {}, set())
+    return validate_products(profile, [("product", row)], {}, {}, set())
 
 
 @pytest.mark.parametrize(
@@ -141,13 +142,13 @@ def test_validate_products_blocks_invalid_price_boundaries(
 @pytest.mark.parametrize("price", ["9999.99", Decimal("9999.99")])
 def test_validate_products_accepts_max_price(price: object) -> None:
     result = validate_inline(inline_profile(), price)
-    assert result.products == [odata.Product(5, 12, "Яблоки", 999999)]
+    assert result.products == [Product(5, 12, "Яблоки", 999999)]
     assert result.issues == ()
 
 
 def test_validate_products_accepts_zero_only_when_enabled() -> None:
     result = validate_inline(inline_profile(allow_zero_price=True), 0)
-    assert result.products == [odata.Product(5, 12, "Яблоки", 0)]
+    assert result.products == [Product(5, 12, "Яблоки", 0)]
     assert result.issues == ()
 
     with pytest.raises(CatalogValidationError, match="вне допустимого диапазона"):

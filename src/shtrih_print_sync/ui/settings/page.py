@@ -20,32 +20,27 @@ from PySide6.QtWidgets import (
 )
 
 from ...application.settings_service import SettingsService
-from ...config import (
-    ScaleTransport,
-    load_scale,
-    normalize_mappings,
-)
-from ...diagnostics import Trace
-from ...icons import glyph_icon, icon_button
-from ...jobs import (
+from ...domain.settings import ScaleTransport
+from ...infrastructure.diagnostics.trace import Trace
+from ...infrastructure.jobs import (
     SOURCE_ERRORS,
     SecretReader,
     describe_error,
     unexpected_error,
 )
-from ...local import CLEANUP_WARNING, LocalSettings
-from ...scale import ScaleError
-from ...settings_map import (
-    ScaleMapAction,
-    ScaleMapCheckStatus,
-    ScaleMapChoice,
-)
+from ...infrastructure.scales.client import ScaleError
+from ...infrastructure.storage.credentials import CLEANUP_WARNING
+from ...infrastructure.storage.decoding import load_scale
+from ...infrastructure.storage.local import LocalSettings
+from ...infrastructure.storage.migrations import normalize_mappings
+from ..widgets.icons import glyph_icon, icon_button
 from .auth import Access
-from .forms import FormTools
+from .forms import FormTools, PanelContext
 from .maintenance import Maintenance
 from .profiles import Profiles
 from .scale_groups import ScaleGroups
 from .scales import Scales
+from .settings_map import ScaleMapAction, ScaleMapCheckStatus, ScaleMapChoice
 from .sources import Sources
 from .transfer import Transfer
 
@@ -120,7 +115,7 @@ class SettingsPage(QWidget, FormTools):
             request_secrets=lambda *args: self._secret_dialog(*args),
             access_changed=self._access_changed,
         )
-        self.sources = Sources(
+        context = PanelContext(
             service=self.service,
             persist=self._persist,
             saved=self._saved,
@@ -136,29 +131,17 @@ class SettingsPage(QWidget, FormTools):
             profile_title=self._profile_title,
             edited_forms=self._edited_forms,
             status=self._status,
-            operation_error=self._operation_error,
             dialog_parent=self,
+        )
+        self.sources = Sources(
+            context=context,
+            operation_error=self._operation_error,
             is_running=lambda: self._running,
             open_section=self.open_section,
         )
         self.scales = Scales(
-            service=self.service,
-            persist=self._persist,
-            saved=self._saved,
-            confirm_removal=lambda message: self._confirm_removal(message),
-            set_error=self._set_error,
-            update_actions_enabled=self._update_actions_enabled,
-            mark_form_edited=self._mark_form_edited,
-            form_open=self._form_open,
-            snapshot_secrets=lambda: self._snapshot_secrets(),
-            start_read=self._start_read,
-            record_check=self._record_check,
-            update_setup_route=self._update_setup_route,
-            profile_title=self._profile_title,
-            edited_forms=self._edited_forms,
+            context=context,
             directory=storage.path.parent,
-            status=self._status,
-            dialog_parent=self,
             open_groups=self.scale_groups._open_scale_groups,
             last_report=lambda: self.maintenance._last_report,
             scroll=lambda: self._scales_scroll,
@@ -166,26 +149,11 @@ class SettingsPage(QWidget, FormTools):
             route=self._route_map,
         )
         self.profiles = Profiles(
-            service=self.service,
+            context=context,
             sources=self.sources,
-            dialog_parent=self,
             scroll=lambda: self._profiles_scroll,
             open_section=self.open_section,
-            edited_forms=self._edited_forms,
-            status=self._status,
             operation_error=self._operation_error,
-            set_error=self._set_error,
-            update_actions_enabled=self._update_actions_enabled,
-            mark_form_edited=self._mark_form_edited,
-            form_open=self._form_open,
-            profile_title=self._profile_title,
-            persist=self._persist,
-            saved=self._saved,
-            record_check=self._record_check,
-            update_setup_route=self._update_setup_route,
-            snapshot_secrets=lambda: self._snapshot_secrets(),
-            start_read=self._start_read,
-            confirm_removal=lambda text: self._confirm_removal(text),
         )
         self.transfer = Transfer(
             service=self.service,

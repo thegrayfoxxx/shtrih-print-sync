@@ -5,18 +5,20 @@ from pathlib import Path
 
 import pytest
 
-from shtrih_print_sync.config import (
+from shtrih_print_sync.domain.settings import (
     DEFAULT_SOURCE_ID,
     MAPPING_TECHNICAL_FIELDS,
     MissingPrice,
     MissingSku,
+)
+from shtrih_print_sync.domain.validation import section
+from shtrih_print_sync.infrastructure.storage.config import parse_settings
+from shtrih_print_sync.infrastructure.storage.decoding import load_profile
+from shtrih_print_sync.infrastructure.storage.files import write_json
+from shtrih_print_sync.infrastructure.storage.migrations import (
     bind_profile,
-    load_profile,
     normalize_mappings,
-    parse_settings,
     resolve_profile,
-    section,
-    write_json,
 )
 
 RULE_ID = "11111111-1111-1111-1111-111111111111"
@@ -584,7 +586,7 @@ def test_empty_legacy_root_without_dependencies_is_accepted() -> None:
 def test_fresh_local_settings_open_and_save_accept_legacy_empty(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from shtrih_print_sync import local
+    from shtrih_print_sync.infrastructure.storage import local
 
     class Vault:
         pass

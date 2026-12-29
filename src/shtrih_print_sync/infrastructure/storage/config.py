@@ -1,5 +1,6 @@
 """Чтение TOML и сборка конфигурации из документа TOML или JSON."""
 
+import os
 import tomllib
 from collections.abc import Mapping
 from pathlib import Path
@@ -62,3 +63,10 @@ def parse_settings(data: Mapping[str, object]) -> Settings:
         section(normalized.get("scale_groups", {}), "scale_groups"), set(raw_scales)
     )
     return Settings(sources, profiles, scales, scale_groups, disabled_errors)
+
+
+def secret(variable: str) -> str:
+    value = os.environ.get(variable)
+    if not value:
+        raise ValueError(f"Не задана переменная окружения {variable}.")
+    return value

@@ -10,7 +10,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 from python_1c_odata import Infobase
 
-from shtrih_print_sync.odata import read_rows
+from shtrih_print_sync.infrastructure.odata.client import read_rows
 
 ENTITY = "InformationRegister_Prices"
 METADATA = f"""<Schema>

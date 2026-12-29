@@ -13,11 +13,13 @@ import pytest
 from scripts.check_udp import HOST, emulator
 from scripts.measurements import environment, summary
 from shtrih_print_sync.application.results import PreparationError
-from shtrih_print_sync.config import Profile, Scale, Settings, load_source
+from shtrih_print_sync.domain.settings import Profile, Scale, Settings
+from shtrih_print_sync.infrastructure.jobs import prepare_upload
 from shtrih_print_sync.infrastructure.odata import client
 from shtrih_print_sync.infrastructure.scales.client import ScaleClient
-from shtrih_print_sync.jobs import prepare_upload
-from shtrih_print_sync.scale import plan_scale, upload_scale
+from shtrih_print_sync.infrastructure.scales.preflight import plan_scale
+from shtrih_print_sync.infrastructure.scales.upload import upload_scale
+from shtrih_print_sync.infrastructure.storage.decoding import load_source
 from tests.test_multisource_e2e import SHOP_PRODUCT, odata_source
 
 

@@ -10,13 +10,14 @@
 ``prices`` с полями ``entity``, ``product_key``, ``value``, ``period``.
 
 Бизнес-настройки ассортимента (отборы, выбранные товары, вид цены, правила
-цен и сокращения названий) в сопоставление не входят. Форму и миграцию
-сопоставлений по-прежнему определяет :mod:`shtrih_print_sync.config`, а
-встраивание окна и выполнение асинхронной проверки — администратор.
+цен и сокращения названий) в сопоставление не входят. Правила полей задаёт
+:mod:`shtrih_print_sync.application.mapping`, миграцию выполняет
+:mod:`shtrih_print_sync.infrastructure.storage.migrations`.
 
 Проверка «Проверить поля» необязательна. Администратор подключается к
 сигналу :attr:`MappingEditorDialog.sample_requested`, сам читает схему и
-вызывает :func:`sample_mapping`, затем показывает результат через
+вызывает :func:`shtrih_print_sync.infrastructure.mapping_sample.sample_mapping`,
+затем показывает результат через
 :meth:`MappingEditorDialog.show_sample_result` либо
 :meth:`MappingEditorDialog.show_sample_error`.
 """
@@ -26,21 +27,20 @@ from collections.abc import Mapping
 from PySide6.QtCore import QSignalBlocker, Signal
 from PySide6.QtWidgets import QWidget
 
-from .application.drafts import MappingDraft
-from .application.mapping import (
+from ...application.drafts import MappingDraft
+from ...application.mapping import (
     _SHELF_LIFE_FIELD_TYPES,
     _SHELF_LIFE_UNIT_TYPES,
     UNF_DEFAULT_DESCRIPTION_FIELD,
     UNF_DEFAULT_SHELF_LIFE_FIELD,
     UNF_DEFAULT_SHELF_LIFE_UNIT_FIELD,
     _text,
+    validate_mapping,
 )
-from .application.mapping import validate_mapping as validate_mapping
-from .application.mapping_sample import PRICE_REGISTER_NOTE as PRICE_REGISTER_NOTE
-from .application.mapping_sample import SAMPLE_LIMIT as SAMPLE_LIMIT
-from .application.mapping_sample import MappingSample as MappingSample
-from .application.mapping_sample import MappingSampleSection as MappingSampleSection
-from .domain.schema import (
+from ...application.mapping_sample import (
+    MappingSample,
+)
+from ...domain.schema import (
     LINK,
     NUMBER_OR_TEXT,
     TEXT,
@@ -49,11 +49,8 @@ from .domain.schema import (
     PublishedSchema,
     can_use_sku,
 )
-from .infrastructure.mapping_sample import sample_mapping as sample_mapping
-from .mapping_editor_form import HINT as HINT
-from .mapping_editor_form import LEGACY_RULE_HINT as LEGACY_RULE_HINT
-from .mapping_editor_form import SKU_HINT as SKU_HINT
-from .mapping_editor_form import MappingEditorForm
+from ...presentation.mapping_sample import format_mapping_sample
+from .mapping_editor_form import LEGACY_RULE_HINT, SKU_HINT, MappingEditorForm
 from .mapping_options import (
     SHELF_LIFE_UNITS,
     _selected,
@@ -61,7 +58,6 @@ from .mapping_options import (
     _set_field_options,
     _set_period_options,
 )
-from .presentation.mapping_sample import format_mapping_sample as format_mapping_sample
 
 TITLE = "Сопоставление полей 1С"
 _DESCRIPTION_SUGGESTIONS = (
@@ -799,14 +795,3 @@ class MappingEditorDialog(MappingEditorForm):
     def reject(self) -> None:
         self._finish_sample()
         super().reject()
-
-
-__all__ = [
-    "MappingEditorDialog",
-    "MappingSample",
-    "MappingSampleSection",
-    "SAMPLE_LIMIT",
-    "format_mapping_sample",
-    "sample_mapping",
-    "validate_mapping",
-]

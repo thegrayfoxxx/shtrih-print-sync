@@ -15,8 +15,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-from .config import write_json
-from .updates import VERSION
+from ..storage.files import write_json
+from .releases import VERSION
 
 # Stable Inno Setup identity. Keep in sync with packaging/windows/ShtrihPrintSync.iss.
 APP_ID = "{3A901018-B28A-4C92-B32E-A11CF8589181}"

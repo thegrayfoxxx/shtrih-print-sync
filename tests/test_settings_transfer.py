@@ -6,15 +6,16 @@ from typing import Any, cast
 
 import pytest
 
-from shtrih_print_sync.config import (
-    MissingSku,
+from shtrih_print_sync.domain.settings import DEFAULT_SOURCE_ID, MissingSku
+from shtrih_print_sync.infrastructure.storage.config import (
     load_settings,
-    normalize_mappings,
-    normalize_sources,
     parse_settings,
 )
-from shtrih_print_sync.settings_transfer import (
-    DEFAULT_SOURCE_ID,
+from shtrih_print_sync.infrastructure.storage.migrations import (
+    normalize_mappings,
+    normalize_sources,
+)
+from shtrih_print_sync.infrastructure.storage.transfer import (
     EXPORT_VERSION,
     LEGACY_EXPORT_VERSION,
     MAPPING_V5_EXPORT_VERSION,

@@ -18,8 +18,6 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .local import journal_time
-
 ERROR_COLOR = QColor("#A84E44")
 PARTIAL_COLOR = QColor("#825C23")
 OK_COLOR = QColor("#457B6D")
@@ -56,16 +54,6 @@ class ActionRow(QWidget):
 def announce(widget: QWidget, message: str) -> None:
     if QAccessible.isActive():
         QAccessible.updateAccessibility(QAccessibleAnnouncementEvent(widget, message))
-
-
-def local_time(value: str) -> str:
-    timestamp = journal_time(value)
-    return timestamp.strftime("%d.%m.%Y %H:%M") if timestamp else "Дата неизвестна"
-
-
-def first_line(text: str) -> str:
-    lines = text.strip().splitlines()
-    return lines[0] if lines else ""
 
 
 def label(text: str, role: str = "") -> QLabel:

@@ -16,11 +16,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ...icons import icon_button
-from ...jobs import (
-    describe_error,
-)
-from ...local import LocalSettings
+from ...infrastructure.jobs import describe_error
+from ...infrastructure.storage.local import LocalSettings
+from ..widgets.icons import icon_button
 from .forms import FormTools
 
 

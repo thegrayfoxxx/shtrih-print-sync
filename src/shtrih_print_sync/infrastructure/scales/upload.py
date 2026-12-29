@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from contextlib import ExitStack, nullcontext
+from functools import partial
 from time import monotonic
 
 from shtrih_print_sdk import (
@@ -12,16 +13,16 @@ from shtrih_print_sdk import (
 from shtrih_print_sdk import ScaleError as SDKError
 
 from ...application.results import UploadResult
-from ...diagnostics import Trace, error_summary, step
 from ...domain.catalog import Product, validate_catalog
 from ...domain.settings import Scale
 from ...presentation.formatting import upload_summary
+from ..diagnostics.trace import Trace, error_summary, step
+from . import client as connection
 from .client import (
     OpenScale,
     ScaleError,
     describe_sdk_error,
     fast_load_mode,
-    open_scale,
     scale_step,
 )
 from .descriptions import write_descriptions
@@ -170,9 +171,9 @@ def upload_scale(
     password: str,
     products: list[Product],
     *,
-    opener: OpenScale = open_scale,
-    trace: Trace | None,
-    batch: bool,
+    opener: OpenScale | None = None,
+    trace: Trace | None = None,
+    batch: bool = False,
     on_progress: Callable[[str], None] | None = None,
 ) -> UploadResult:
     report = on_progress or (lambda _message: None)
@@ -189,7 +190,7 @@ def upload_scale(
                 password,
                 products,
                 trace,
-                opener=opener,
+                opener=opener or connection.open_scale,
                 on_progress=on_progress,
             )
             changes = [
@@ -207,7 +208,7 @@ def upload_scale(
                 password,
                 changes,
                 total=total,
-                opener=opener,
+                opener=opener or connection.open_scale,
                 log=log,
                 trace=trace,
                 report=report,
@@ -251,3 +252,6 @@ def _report_write_failures(
                 level="ERROR",
             )
     return "\n".join(failures)
+
+
+upload_scale_batch = partial(upload_scale, batch=True)

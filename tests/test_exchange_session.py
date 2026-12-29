@@ -8,7 +8,7 @@ from shtrih_print_sync.application.results import (
     OutcomeStatus,
     PreparationError,
 )
-from shtrih_print_sync.catalog import CatalogResult
+from shtrih_print_sync.domain.catalog import CatalogResult
 
 
 @pytest.mark.parametrize("age", [599, 600, 601])

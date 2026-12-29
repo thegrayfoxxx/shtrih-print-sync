@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from shtrih_print_sync import windows_updates
+from shtrih_print_sync.infrastructure.updates import windows as windows_updates
 
 INSTALL_DIR = r"X:\Test Install\ShtrihPrintSync"
 EXECUTABLE = INSTALL_DIR + r"\ShtrihPrintSync.exe"

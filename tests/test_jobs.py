@@ -2,10 +2,29 @@ from contextlib import nullcontext
 
 import pytest
 
-from shtrih_print_sync import jobs
 from shtrih_print_sync.application.results import OutcomeStatus, UploadResult
 from shtrih_print_sync.domain.catalog import CatalogResult, Product
 from shtrih_print_sync.domain.settings import Scale, Settings
+from shtrih_print_sync.infrastructure import jobs
+
+
+@pytest.mark.parametrize("prepared", [None, {"profile": CatalogResult([], [])}])
+def test_unknown_action_stops_before_any_exchange(tmp_path, monkeypatch, prepared):
+    def forbidden(*args, **kwargs):
+        pytest.fail("Неизвестная операция не должна начинать обмен")
+
+    monkeypatch.setattr(jobs, "operation_lock", forbidden)
+    with pytest.raises(ValueError, match="Неизвестная операция"):
+        jobs.run_scales(
+            Settings({}, {}, {}),
+            ["front"],
+            "preview",  # ty: ignore[invalid-argument-type]
+            forbidden,
+            forbidden,
+            forbidden,
+            prepared=prepared,
+            diagnostics_directory=tmp_path,
+        )
 
 
 @pytest.mark.parametrize(

@@ -5,9 +5,9 @@ from collections.abc import Mapping, Sequence
 from PySide6.QtCore import QSignalBlocker
 from PySide6.QtWidgets import QComboBox
 
-from .application.mapping import PERIOD_TYPES, _text
-from .application.mapping_sample import _entity_title
-from .domain.schema import (
+from ...application.mapping import PERIOD_TYPES, _text
+from ...application.mapping_sample import _entity_title
+from ...domain.schema import (
     CATALOG_NAMES,
     PRICE_REGISTER_NAMES,
     ROLE_FIELDS,
@@ -16,9 +16,7 @@ from .domain.schema import (
     Fields,
     unambiguous,
 )
-from .domain.settings import (
-    SHELF_LIFE_UNITS as SHELF_LIFE_UNIT_VALUES,
-)
+from ...domain.settings import SHELF_LIFE_UNITS as SHELF_LIFE_UNIT_VALUES
 
 SHELF_LIFE_UNITS = tuple(sorted(SHELF_LIFE_UNIT_VALUES))
 

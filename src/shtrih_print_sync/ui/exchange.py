@@ -38,33 +38,38 @@ from ..application.results import (
     ScaleProgress,
     catalog_status,
 )
-from ..catalog import CatalogResult
-from ..config import Scale, Settings, normalize_mappings, parse_settings
-from ..diagnostics import Trace
-from ..icons import glyph_icon, icon_button
-from ..jobs import (
+from ..domain.catalog import CatalogResult
+from ..domain.settings import Scale, Settings
+from ..infrastructure.diagnostics.trace import Trace
+from ..infrastructure.jobs import (
     describe_error,
     prepare_upload,
-    profile_source_title,
-    profile_title,
     run_scales,
     unexpected_error,
 )
-from ..local import History, LocalSettings
-from ..operator_widgets import (
+from ..infrastructure.storage.config import parse_settings
+from ..infrastructure.storage.history import History
+from ..infrastructure.storage.local import LocalSettings
+from ..infrastructure.storage.migrations import normalize_mappings
+from ..presentation.formatting import (
+    catalog_notes,
+    profile_source_title,
+    profile_title,
+    warning_lines,
+)
+from ..presentation.journal import first_line, local_time
+from .widgets.icons import glyph_icon, icon_button
+from .widgets.operator import (
     ERROR_COLOR,
     OK_COLOR,
     PARTIAL_COLOR,
     RESULT_COLOR,
     ActionRow,
     announce,
-    first_line,
     label,
-    local_time,
     page_layout,
     table,
 )
-from ..presentation.formatting import catalog_notes, warning_lines
 
 
 def journal_target(key: str, scale: Scale) -> str:

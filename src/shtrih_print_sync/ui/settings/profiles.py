@@ -23,37 +23,28 @@ from PySide6.QtWidgets import (
 )
 
 from ...application.drafts import UNSET, ProfileDraft
-from ...application.profile_draft import retarget_existing
-from ...application.settings_service import SettingsService
-from ...catalog import CatalogResult
-from ...config import (
-    Profile,
-    bind_profile,
-    load_profile,
-    load_source,
-    resolve_profile,
-    section,
-)
-from ...icons import icon_button
-from ...jobs import (
-    SecretReader,
+from ...application.profile_draft import DraftProfile, retarget_existing
+from ...domain.catalog import CatalogResult
+from ...domain.schema import PublishedSchema
+from ...domain.settings import Profile
+from ...domain.validation import section
+from ...infrastructure.jobs import (
     describe_error,
     list_product_groups,
     list_products,
+    preview_catalog,
 )
-from ...odata import UNF_PRICES
-from ...profile_discovery import PublishedSchema, discover_schema
-from ...profile_wizard import (
-    CatalogPreview,
-    DraftProfile,
-    PricePolicyFields,
-    ProfileWizard,
-)
-from ...settings_map import (
-    ScaleMapCheckStatus,
-)
-from . import operations
-from .forms import FormTools
+from ...infrastructure.odata.client import open_source
+from ...infrastructure.odata.discovery import discover_schema
+from ...infrastructure.odata.prices import UNF_PRICES
+from ...infrastructure.storage.decoding import load_profile, load_source
+from ...infrastructure.storage.migrations import bind_profile, resolve_profile
+from ..editors.catalog_preview import CatalogPreview
+from ..editors.price_policy_fields import PricePolicyFields
+from ..editors.profile_wizard import ProfileWizard
+from ..widgets.icons import icon_button
+from .forms import FormTools, PanelContext
+from .settings_map import ScaleMapCheckStatus
 from .sources import Sources
 
 PROFILE_FIELDS = (
@@ -67,47 +58,17 @@ class Profiles(FormTools):
     def __init__(
         self,
         *,
-        service: SettingsService,
+        context: PanelContext,
         sources: Sources,
-        dialog_parent: QWidget,
         scroll: Callable[[], QScrollArea],
         open_section: Callable[[str], None],
-        edited_forms: set[str],
-        status: QLabel,
         operation_error: QLabel,
-        set_error: Callable[[QLabel, str], None],
-        update_actions_enabled: Callable[[], None],
-        mark_form_edited: Callable[[str], None],
-        form_open: Callable[[], bool],
-        profile_title: Callable[[str], str],
-        persist: Callable[..., None],
-        saved: Callable[[str], None],
-        record_check: Callable[..., None],
-        update_setup_route: Callable[[], None],
-        snapshot_secrets: Callable[[], SecretReader],
-        start_read: Callable[..., None],
-        confirm_removal: Callable[[str], bool],
     ) -> None:
-        self.service = service
+        self.context = context
         self.sources = sources
-        self.dialog_parent = dialog_parent
         self.scroll = scroll
         self.open_section = open_section
-        self._edited_forms = edited_forms
-        self._status = status
         self._operation_error = operation_error
-        self._set_error = set_error
-        self._update_actions_enabled = update_actions_enabled
-        self._mark_form_edited = mark_form_edited
-        self._form_open = form_open
-        self._profile_title = profile_title
-        self._persist = persist
-        self._saved = saved
-        self._record_check = record_check
-        self._update_setup_route = update_setup_route
-        self._snapshot_secrets = snapshot_secrets
-        self._start_read = start_read
-        self._confirm_removal = confirm_removal
         self._editing_profile: str | None = None
         self._wizard_profile: str | None = None
         self._wizard_source: str | None = None
@@ -169,7 +130,9 @@ class Profiles(FormTools):
         self._profile_copy = icon_button("Копировать ассортимент", "copy")
         self._profile_copy.clicked.connect(self._copy_profile)
         side.addWidget(self._profile_copy)
-        self._profile_list.itemSelectionChanged.connect(self._update_actions_enabled)
+        self._profile_list.itemSelectionChanged.connect(
+            self.context.update_actions_enabled
+        )
         advanced_button = icon_button("Расширенные настройки", "settings")
         advanced_button.setCheckable(True)
         side.addWidget(advanced_button)
@@ -244,7 +207,9 @@ class Profiles(FormTools):
             form.addRow(label, edit_field)
             self._profile_edits[key] = edit_field
         for field in (self._profile_id, *self._profile_edits.values()):
-            field.textChanged.connect(lambda _text: self._mark_form_edited("profile"))
+            field.textChanged.connect(
+                lambda _text: self.context.mark_form_edited("profile")
+            )
         self._profile_price_policies = PricePolicyFields()
         for policy in (
             self._profile_price_policies.missing,
@@ -253,10 +218,10 @@ class Profiles(FormTools):
             self._profile_price_policies.wrong_unit,
         ):
             policy.currentIndexChanged.connect(
-                lambda _index: self._mark_form_edited("profile")
+                lambda _index: self.context.mark_form_edited("profile")
             )
         self._profile_price_policies.allow_zero.toggled.connect(
-            lambda _checked: self._mark_form_edited("profile")
+            lambda _checked: self.context.mark_form_edited("profile")
         )
         form.addRow(QLabel("Правила выгрузки"))
         form.addRow(self._profile_price_policies)
@@ -288,7 +253,7 @@ class Profiles(FormTools):
         source_id = source_id if isinstance(source_id, str) else ""
         mapping_ids = (
             self.sources._mapping_ids_for_source(source_id)
-            if source_id in self.service.sources
+            if source_id in self.context.service.sources
             else []
         )
         selected = current if isinstance(current, str) else ""
@@ -311,7 +276,7 @@ class Profiles(FormTools):
         self, source_id: object, mapping_id: object
     ) -> None:
         mapping = (
-            self.service.mappings.get(mapping_id)
+            self.context.service.mappings.get(mapping_id)
             if isinstance(mapping_id, str)
             else None
         )
@@ -325,7 +290,8 @@ class Profiles(FormTools):
             return
         try:
             resolved = resolve_profile(
-                {"source": source_id, "mapping": mapping_id}, self.service.mappings
+                {"source": source_id, "mapping": mapping_id},
+                self.context.service.mappings,
             )
         except ValueError:
             resolved = {}
@@ -340,21 +306,21 @@ class Profiles(FormTools):
         )
 
     def _profile_source_changed(self) -> None:
-        self._mark_form_edited("profile")
+        self.context.mark_form_edited("profile")
         source_id = self._profile_source.currentData()
         self._fill_profile_mappings(source_id, "")
         self._populate_profile_mapping_preview(
             source_id, self._profile_mapping.currentData()
         )
-        self._update_actions_enabled()
+        self.context.update_actions_enabled()
 
     def _profile_mapping_changed(self) -> None:
-        self._mark_form_edited("profile")
+        self.context.mark_form_edited("profile")
         self._populate_profile_mapping_preview(
             self._profile_source.currentData(),
             self._profile_mapping.currentData(),
         )
-        self._update_actions_enabled()
+        self.context.update_actions_enabled()
 
     def _open_profile_form(self, key: str | None) -> None:
         if not self._profile_form.isHidden():
@@ -364,21 +330,23 @@ class Profiles(FormTools):
                 )
                 target.setFocus()
             else:
-                self._set_error(
+                self.context.set_error(
                     self._profile_error,
                     "Сначала сохраните или закройте текущую форму.",
                 )
             return
-        if self._form_open():
-            self._set_error(
+        if self.context.form_open():
+            self.context.set_error(
                 self._profile_error, "Сначала сохраните или закройте открытую форму."
             )
             return
         display: dict[str, object] = {}
         try:
             if key is not None:
-                business = dict(section(self.service.profiles.get(key, {}), "Профиль"))
-                resolved = resolve_profile(business, self.service.mappings)
+                business = dict(
+                    section(self.context.service.profiles.get(key, {}), "Профиль")
+                )
+                resolved = resolve_profile(business, self.context.service.mappings)
                 display = dict(resolved)
                 prices = display.get("prices")
                 if isinstance(prices, dict):
@@ -387,7 +355,7 @@ class Profiles(FormTools):
                     )
             self._profile_price_policies.load(display)
         except ValueError as error:
-            self._set_error(self._profile_error, str(error))
+            self.context.set_error(self._profile_error, str(error))
             return
         self._editing_profile = key
         is_new = key is None
@@ -398,8 +366,8 @@ class Profiles(FormTools):
             self.sources._profile_source_key(key)
             if key is not None
             else (
-                next(iter(self.service.sources))
-                if len(self.service.sources) == 1
+                next(iter(self.context.service.sources))
+                if len(self.context.service.sources) == 1
                 else ""
             )
         )
@@ -407,7 +375,7 @@ class Profiles(FormTools):
         try:
             self._profile_source.clear()
             self._profile_source.addItem("Выберите источник 1С", "")
-            for source_id in self.service.sources:
+            for source_id in self.context.service.sources:
                 self._profile_source.addItem(
                     self.sources._source_summary(source_id), source_id
                 )
@@ -430,30 +398,36 @@ class Profiles(FormTools):
             self._profile_source.currentData(),
             self._profile_mapping.currentData(),
         )
-        self._edited_forms.discard("profile")
-        self._set_error(self._profile_error, "")
+        self.context.edited_forms.discard("profile")
+        self.context.set_error(self._profile_error, "")
         self._profile_form.show()
-        self._update_actions_enabled()
+        self.context.update_actions_enabled()
         target = self._profile_id if is_new else self._profile_edits["filter"]
         target.setFocus()
 
     def _cancel_profile(self) -> None:
         self._profile_form.hide()
         self._editing_profile = None
-        self._edited_forms.discard("profile")
-        self._set_error(self._profile_error, "")
-        self._update_actions_enabled()
+        self.context.edited_forms.discard("profile")
+        self.context.set_error(self._profile_error, "")
+        self.context.update_actions_enabled()
 
     def _save_profile(self) -> None:
         key = self._editing_profile
         raw = {field: edit.text() for field, edit in self._profile_edits.items()}
         try:
-            name = key or self._new_id(self._profile_id.text(), self.service.profiles)
+            name = key or self._new_id(
+                self._profile_id.text(), self.context.service.profiles
+            )
             if key is not None:
                 source_id = self.sources._profile_source_key(key)
                 mapping_id = self.sources._profile_mapping_key(key)
                 candidate = deepcopy(
-                    dict(section(self.service.profiles.get(name, {}), "Ассортимент"))
+                    dict(
+                        section(
+                            self.context.service.profiles.get(name, {}), "Ассортимент"
+                        )
+                    )
                 )
                 old_profile: dict[str, object] = deepcopy(candidate)
             else:
@@ -461,10 +435,13 @@ class Profiles(FormTools):
                 mapping_id = self._profile_mapping.currentData()
                 candidate = {"source": source_id}
                 old_profile = {}
-            if not isinstance(source_id, str) or source_id not in self.service.sources:
+            if (
+                not isinstance(source_id, str)
+                or source_id not in self.context.service.sources
+            ):
                 raise ValueError("Выберите источник 1С для ассортимента.")
             mapping = (
-                self.service.mappings.get(mapping_id)
+                self.context.service.mappings.get(mapping_id)
                 if isinstance(mapping_id, str)
                 else None
             )
@@ -489,11 +466,11 @@ class Profiles(FormTools):
             draft.prices = prices or UNSET
             candidate = draft.to_table()
             old_resolved = (
-                resolve_profile(old_profile, self.service.mappings)
+                resolve_profile(old_profile, self.context.service.mappings)
                 if old_profile
                 else {}
             )
-            new_resolved = resolve_profile(candidate, self.service.mappings)
+            new_resolved = resolve_profile(candidate, self.context.service.mappings)
             old_prices = old_resolved.get("prices")
             new_prices = new_resolved.get("prices")
             old_filter = (
@@ -508,23 +485,25 @@ class Profiles(FormTools):
             resolved = new_resolved
             self._profile_price_policies.save_to(resolved)
             candidate = bind_profile(resolved, mapping_id)
-            resolve_profile(candidate, self.service.mappings)
-            self._persist(profiles={**self.service.profiles, name: candidate})
+            resolve_profile(candidate, self.context.service.mappings)
+            self.context.persist(
+                profiles={**self.context.service.profiles, name: candidate}
+            )
         except (OSError, ValueError) as error:
-            self._set_error(self._profile_error, describe_error(error))
+            self.context.set_error(self._profile_error, describe_error(error))
             return
         self._profile_form.hide()
         self._editing_profile = None
-        self._edited_forms.discard("profile")
-        self._set_error(self._profile_error, "")
-        self._saved("Ассортимент сохранён.")
+        self.context.edited_forms.discard("profile")
+        self.context.set_error(self._profile_error, "")
+        self.context.saved("Ассортимент сохранён.")
         self._select_key(self._profile_list, name)
 
     def _open_selected_profile_source(self) -> None:
         if not self._profile_open_source.isEnabled():
             return
         key = self._selected_key(self._profile_list)
-        if key is None or key not in self.service.profiles:
+        if key is None or key not in self.context.service.profiles:
             return
         self.sources._open_mapping_in_source(
             self.sources._profile_source_key(key),
@@ -561,11 +540,11 @@ class Profiles(FormTools):
         chosen = self._choose_source("Сменить источник 1С", current)
         if chosen is None:
             return
-        if chosen not in self.service.sources:
+        if chosen not in self.context.service.sources:
             return
         mapping_ids = self.sources._mapping_ids_for_source(chosen)
         if not mapping_ids:
-            self._status.setText(
+            self.context.status.setText(
                 f"Для источника «{self.sources._source_title(chosen)}» сначала создайте "
                 "сопоставление полей 1С."
             )
@@ -586,10 +565,11 @@ class Profiles(FormTools):
         if not self._profile_copy.isEnabled() or key is None:
             return
         try:
-            profile = deepcopy(section(self.service.profiles[key], key))
-            base = f"{self._profile_title(key)} — копия"
+            profile = deepcopy(section(self.context.service.profiles[key], key))
+            base = f"{self.context.profile_title(key)} — копия"
             used = {
-                self._profile_title(name).casefold() for name in self.service.profiles
+                self.context.profile_title(name).casefold()
+                for name in self.context.service.profiles
             }
             title = base
             suffix = 2
@@ -597,14 +577,19 @@ class Profiles(FormTools):
                 title = f"{base} {suffix}"
                 suffix += 1
             name = f"assortment_{uuid4().hex}"
-            self._persist(
-                profiles={**self.service.profiles, name: {**profile, "title": title}}
+            self.context.persist(
+                profiles={
+                    **self.context.service.profiles,
+                    name: {**profile, "title": title},
+                }
             )
         except (OSError, ValueError) as error:
-            self._set_error(self._profile_error, describe_error(error))
+            self.context.set_error(self._profile_error, describe_error(error))
             return
-        self._set_error(self._profile_error, "")
-        self._saved("Копия сохранена. Проверьте её товары перед назначением на весы.")
+        self.context.set_error(self._profile_error, "")
+        self.context.saved(
+            "Копия сохранена. Проверьте её товары перед назначением на весы."
+        )
         self._select_key(self._profile_list, name)
 
     def _edit_profile_fields(self) -> None:
@@ -613,8 +598,8 @@ class Profiles(FormTools):
             self._open_profile_form(key)
 
     def _remove_profile(self) -> None:
-        if self._form_open():
-            self._set_error(
+        if self.context.form_open():
+            self.context.set_error(
                 self._profile_error, "Сначала сохраните или закройте открытую форму."
             )
             return
@@ -622,41 +607,45 @@ class Profiles(FormTools):
         if key is None:
             return
         assigned = False
-        for entry in self.service.scales.values():
+        for entry in self.context.service.scales.values():
             scale = entry if isinstance(entry, dict) else {}
             if scale.get("profile") == key:
                 assigned = True
                 break
         if assigned:
-            self._set_error(self._profile_error, "Этот ассортимент назначен весам.")
+            self.context.set_error(
+                self._profile_error, "Этот ассортимент назначен весам."
+            )
             return
-        if not self._confirm_removal("Удалить выбранный ассортимент из программы?"):
+        if not self.context.confirm_removal(
+            "Удалить выбранный ассортимент из программы?"
+        ):
             return
         try:
-            self._persist(
+            self.context.persist(
                 profiles={
                     name: profile
-                    for name, profile in self.service.profiles.items()
+                    for name, profile in self.context.service.profiles.items()
                     if name != key
                 }
             )
         except (OSError, ValueError) as error:
-            self._set_error(self._profile_error, describe_error(error))
+            self.context.set_error(self._profile_error, describe_error(error))
             return
         if self._editing_profile == key:
             self._profile_form.hide()
             self._editing_profile = None
-            self._edited_forms.discard("profile")
-        self._set_error(self._profile_error, "")
-        self._saved("Ассортимент удалён из программы.")
+            self.context.edited_forms.discard("profile")
+        self.context.set_error(self._profile_error, "")
+        self.context.saved("Ассортимент удалён из программы.")
 
     def _choose_source(self, title: str, current: str | None) -> str | None:
         """Явный выбор источника. При нескольких источниках нет угадывания."""
-        if not self.service.sources:
+        if not self.context.service.sources:
             return None
-        if len(self.service.sources) == 1:
-            return next(iter(self.service.sources))
-        dialog = QDialog(self.dialog_parent)
+        if len(self.context.service.sources) == 1:
+            return next(iter(self.context.service.sources))
+        dialog = QDialog(self.context.dialog_parent)
         dialog.setObjectName("sourceChoiceDialog")
         dialog.setWindowTitle(title)
         dialog.resize(460, 170)
@@ -672,10 +661,10 @@ class Profiles(FormTools):
         self._describe_combo(combo, "Источник 1С")
         combo.setObjectName("sourceChoice")
         combo.addItem("Выберите источник 1С", "")
-        for source_id in self.service.sources:
+        for source_id in self.context.service.sources:
             combo.addItem(self.sources._source_summary(source_id), source_id)
         index = combo.findData(current) if current is not None else -1
-        if index < 0 and len(self.service.sources) == 1:
+        if index < 0 and len(self.context.service.sources) == 1:
             index = 1
         combo.setCurrentIndex(max(0, index))
         form.addRow("Источник 1С", combo)
@@ -685,8 +674,11 @@ class Profiles(FormTools):
 
         def submit() -> None:
             chosen = combo.currentData()
-            if not isinstance(chosen, str) or chosen not in self.service.sources:
-                self._set_error(error, "Выберите источник 1С.")
+            if (
+                not isinstance(chosen, str)
+                or chosen not in self.context.service.sources
+            ):
+                self.context.set_error(error, "Выберите источник 1С.")
                 return
             dialog.accept()
 
@@ -709,7 +701,12 @@ class Profiles(FormTools):
             labels = [f"{self.sources._mapping_title(key)} ({key})" for key in ids]
         index = ids.index(current) if current in ids else 0
         choice, accepted = QInputDialog.getItem(
-            self.dialog_parent, title, "Сопоставление полей 1С", labels, index, False
+            self.context.dialog_parent,
+            title,
+            "Сопоставление полей 1С",
+            labels,
+            index,
+            False,
         )
         return ids[labels.index(choice)] if accepted and choice in labels else None
 
@@ -721,19 +718,21 @@ class Profiles(FormTools):
         mapping_id: str | None = None,
         retarget: bool = False,
     ) -> None:
-        if not self.service.sources:
+        if not self.context.service.sources:
             self.open_section("source")
             self.sources._open_source_form(None, new=True)
-            self._status.setText(
+            self.context.status.setText(
                 "Добавьте источник 1С, адрес и учётные данные, затем сохраните."
             )
             return
         existing: dict[str, object] | None = None
         if key is not None:
             try:
-                existing = dict(section(self.service.profiles[key], "Ассортимент"))
+                existing = dict(
+                    section(self.context.service.profiles[key], "Ассортимент")
+                )
             except (KeyError, ValueError) as error:
-                self._set_error(self._operation_error, describe_error(error))
+                self.context.set_error(self._operation_error, describe_error(error))
                 return
             if source_id is None:
                 source_id = self.sources._profile_source_key(key)
@@ -741,8 +740,8 @@ class Profiles(FormTools):
             source_id = self._choose_source("Источник 1С для нового ассортимента", None)
             if source_id is None:
                 return
-        if source_id not in self.service.sources:
-            self._set_error(
+        if source_id not in self.context.service.sources:
+            self.context.set_error(
                 self._operation_error,
                 "Источник 1С не найден. Выберите другой источник для ассортимента.",
             )
@@ -754,16 +753,16 @@ class Profiles(FormTools):
                 "сопоставление полей 1С."
             )
             if not self._wizard.isHidden():
-                self._status.setText(message)
-                self._set_error(self._operation_error, message)
+                self.context.status.setText(message)
+                self.context.set_error(self._operation_error, message)
                 return
             self.open_section("source")
-            self._status.setText(message)
+            self.context.status.setText(message)
             self.sources._open_mapping_form(None, source_id=source_id)
             return
         if mapping_id is not None:
             if mapping_id not in mapping_ids:
-                self._set_error(
+                self.context.set_error(
                     self._operation_error,
                     "Сопоставление полей 1С относится к другому источнику.",
                 )
@@ -793,25 +792,26 @@ class Profiles(FormTools):
             if source_id == active_source and mapping_id == active_mapping:
                 return
         try:
-            source = load_source(self.service.sources[source_id])
+            source = load_source(self.context.service.sources[source_id])
             if key is not None and not retarget:
-                flat = resolve_profile(existing or {}, self.service.mappings)
+                flat = resolve_profile(existing or {}, self.context.service.mappings)
             else:
                 flat = resolve_profile(
-                    {"source": source_id, "mapping": mapping_id}, self.service.mappings
+                    {"source": source_id, "mapping": mapping_id},
+                    self.context.service.mappings,
                 )
                 if flat.get("exchange_rule"):
                     flat["multiple_sku"] = "stop"
                 if retarget and existing is not None:
                     old_mapping = (
-                        self.service.mappings.get(
+                        self.context.service.mappings.get(
                             self.sources._profile_mapping_key(key) or ""
                         )
                         if key is not None and existing.get("source") == source_id
                         else None
                     )
                     preferences = retarget_existing(
-                        existing, old_mapping, self.service.mappings[mapping_id]
+                        existing, old_mapping, self.context.service.mappings[mapping_id]
                     )
                     old_prices = preferences.pop("prices", None)
                     flat.update(preferences)
@@ -823,10 +823,10 @@ class Profiles(FormTools):
                             flat["prices"] = prices
             flat["mapping_title"] = self.sources._mapping_title(mapping_id)
         except ValueError as error:
-            self._set_error(self._operation_error, describe_error(error))
+            self.context.set_error(self._operation_error, describe_error(error))
             return
         source_title = self.sources._source_title(source_id)
-        get_secret = self._snapshot_secrets()
+        get_secret = self.context.snapshot_secrets()
         notice = (
             "Источник или сопоставление полей изменены. Проверьте поля, товары и "
             "цены заново."
@@ -835,10 +835,10 @@ class Profiles(FormTools):
         )
 
         async def read() -> PublishedSchema:
-            async with operations.open_source(source, get_secret) as infobase:
+            async with open_source(source, get_secret) as infobase:
                 return await discover_schema(infobase)
 
-        self._start_read(
+        self.context.start_read(
             f"Чтение полей источника «{source_title}»…",
             lambda _trace: asyncio.run(read()),
             lambda schema: self._show_wizard(
@@ -858,19 +858,22 @@ class Profiles(FormTools):
         self._wizard_profile = key
         self._wizard_source = source_id
         name = "Весовые товары"
-        used_names = {self._profile_title(profile) for profile in self.service.profiles}
+        used_names = {
+            self.context.profile_title(profile)
+            for profile in self.context.service.profiles
+        }
         suffix = 2
         while name in used_names:
             name = f"Весовые товары {suffix}"
             suffix += 1
         can_change_source = (
-            len(self.service.sources) > 1
+            len(self.context.service.sources) > 1
             or len(self.sources._mapping_ids_for_source(source_id)) > 1
         )
         if key is not None:
             self._wizard.begin(
                 schema,
-                self._profile_title(key),
+                self.context.profile_title(key),
                 existing=existing,
                 source_id=source_id,
                 source_title=self.sources._source_title(source_id),
@@ -892,8 +895,8 @@ class Profiles(FormTools):
         self._wizard.show()
         self.open_section("profiles")
         self.scroll().verticalScrollBar().setValue(0)
-        self._status.setText(notice)
-        self._update_actions_enabled()
+        self.context.status.setText(notice)
+        self.context.update_actions_enabled()
 
     def _change_wizard_source(self) -> None:
         if self._wizard.isHidden():
@@ -901,15 +904,15 @@ class Profiles(FormTools):
         current_source = self._wizard_source
         current_mapping = self._wizard_mapping
         chosen = self._choose_source("Источник 1С ассортимента", current_source)
-        if chosen is None or chosen not in self.service.sources:
+        if chosen is None or chosen not in self.context.service.sources:
             return
         if not self.sources._mapping_ids_for_source(chosen):
             message = (
                 f"Для источника «{self.sources._source_title(chosen)}» сначала создайте "
                 "сопоставление полей 1С."
             )
-            self._status.setText(message)
-            self._set_error(self._operation_error, message)
+            self.context.status.setText(message)
+            self.context.set_error(self._operation_error, message)
             return
         mapping_id = self._choose_mapping(
             chosen,
@@ -928,20 +931,20 @@ class Profiles(FormTools):
         )
 
     def _read_product_choices(self) -> None:
-        self._set_error(self._operation_error, "")
+        self.context.set_error(self._operation_error, "")
         source_id = self._wizard_source
         mapping_id = self._wizard_mapping
         try:
             entity, name, odata_filter = self._wizard.product_query()
             group_ids, include_subgroups = self._wizard.product_groups.selection()
-            if source_id is None or source_id not in self.service.sources:
+            if source_id is None or source_id not in self.context.service.sources:
                 raise ValueError("Выберите источник 1С для ассортимента.")
-            source = load_source(self.service.sources[source_id])
+            source = load_source(self.context.service.sources[source_id])
         except ValueError as error:
-            self._set_error(self._operation_error, describe_error(error))
+            self.context.set_error(self._operation_error, describe_error(error))
             return
         source_title = self.sources._source_title(source_id)
-        get_secret = self._snapshot_secrets()
+        get_secret = self.context.snapshot_secrets()
 
         def loaded(rows: list[tuple[str, str]]) -> None:
             if (self._wizard_source, self._wizard_mapping) != (source_id, mapping_id):
@@ -957,11 +960,11 @@ class Profiles(FormTools):
             except ValueError:
                 return
             self._wizard.show_products(rows)
-            self._status.setText(
+            self.context.status.setText(
                 f"«{source_title}»: доступно товаров для выбора — {len(rows)}."
             )
 
-        self._start_read(
+        self.context.start_read(
             f"Чтение списка товаров из «{source_title}»…",
             lambda trace: asyncio.run(
                 list_products(
@@ -979,19 +982,19 @@ class Profiles(FormTools):
         )
 
     def _read_product_groups(self) -> None:
-        self._set_error(self._operation_error, "")
+        self.context.set_error(self._operation_error, "")
         source_id = self._wizard_source
         mapping_id = self._wizard_mapping
         try:
             entity, name = self._wizard.product_catalog()
-            if source_id is None or source_id not in self.service.sources:
+            if source_id is None or source_id not in self.context.service.sources:
                 raise ValueError("Выберите источник 1С для ассортимента.")
-            source = load_source(self.service.sources[source_id])
+            source = load_source(self.context.service.sources[source_id])
         except ValueError as error:
-            self._set_error(self._operation_error, describe_error(error))
+            self.context.set_error(self._operation_error, describe_error(error))
             return
         source_title = self.sources._source_title(source_id)
-        get_secret = self._snapshot_secrets()
+        get_secret = self.context.snapshot_secrets()
 
         def loaded(rows: list[tuple[str, str]]) -> None:
             if (self._wizard_source, self._wizard_mapping) != (source_id, mapping_id):
@@ -1002,9 +1005,11 @@ class Profiles(FormTools):
             except ValueError:
                 return
             self._wizard.product_groups.show_groups(rows)
-            self._status.setText(f"«{source_title}»: загружено групп — {len(rows)}.")
+            self.context.status.setText(
+                f"«{source_title}»: загружено групп — {len(rows)}."
+            )
 
-        self._start_read(
+        self.context.start_read(
             f"Чтение групп номенклатуры из «{source_title}»…",
             lambda trace: asyncio.run(
                 list_product_groups(source, entity, name, get_secret, trace=trace)
@@ -1019,19 +1024,22 @@ class Profiles(FormTools):
             if not draft[0].strip():
                 raise ValueError("Введите название ассортимента.")
             source_id = draft[1].get("source")
-            if not isinstance(source_id, str) or source_id not in self.service.sources:
+            if (
+                not isinstance(source_id, str)
+                or source_id not in self.context.service.sources
+            ):
                 raise ValueError("Выберите источник 1С для ассортимента.")
-            source = load_source(self.service.sources[source_id])
+            source = load_source(self.context.service.sources[source_id])
             profile = self._current_wizard_profile(draft[1])
         except ValueError as error:
-            self._set_error(self._operation_error, describe_error(error))
+            self.context.set_error(self._operation_error, describe_error(error))
             return
-        get_secret = self._snapshot_secrets()
+        get_secret = self.context.snapshot_secrets()
         source_title = self.sources._source_title(source_id)
-        self._start_read(
+        self.context.start_read(
             f"Проверка ассортимента из «{source_title}»…",
             lambda trace: asyncio.run(
-                operations.preview_catalog(source, profile, get_secret, trace=trace)
+                preview_catalog(source, profile, get_secret, trace=trace)
             ),
             lambda products: self._show_wizard_review(draft, products, source_id),
         )
@@ -1041,7 +1049,7 @@ class Profiles(FormTools):
         if not profile.mapping_id or profile.mapping_id != self._wizard_mapping:
             raise ValueError("Выберите сопоставление полей 1С для ассортимента.")
         binding = bind_profile(proposal, profile.mapping_id)
-        current = load_profile(resolve_profile(binding, self.service.mappings))
+        current = load_profile(resolve_profile(binding, self.context.service.mappings))
         if current != profile:
             self._wizard.invalidate()
             raise ValueError(
@@ -1060,14 +1068,14 @@ class Profiles(FormTools):
         except ValueError:
             current = None
         if current != draft:
-            self._set_error(
+            self.context.set_error(
                 self._operation_error,
                 "Настройки ассортимента изменились во время проверки. "
                 "Проверьте ассортимент заново.",
             )
             return
         self._wizard.show_review(draft, catalog)
-        self._status.clear()
+        self.context.status.clear()
         QTimer.singleShot(0, self._scroll_to_review)
 
     def _scroll_to_review(self) -> None:
@@ -1082,11 +1090,14 @@ class Profiles(FormTools):
         key = self._wizard_profile or f"assortment_{uuid4().hex}"
         try:
             source_id = profile.get("source")
-            if not isinstance(source_id, str) or source_id not in self.service.sources:
+            if (
+                not isinstance(source_id, str)
+                or source_id not in self.context.service.sources
+            ):
                 raise ValueError("Выберите источник 1С для ассортимента.")
             mapping_id = self._wizard_mapping
             mapping = (
-                self.service.mappings.get(mapping_id)
+                self.context.service.mappings.get(mapping_id)
                 if isinstance(mapping_id, str)
                 else None
             )
@@ -1103,8 +1114,9 @@ class Profiles(FormTools):
             self._current_wizard_profile(profile)
             if any(
                 key != other
-                and self._profile_title(other).casefold() == title.strip().casefold()
-                for other in self.service.profiles
+                and self.context.profile_title(other).casefold()
+                == title.strip().casefold()
+                for other in self.context.service.profiles
             ):
                 raise ValueError("Ассортимент с таким названием уже есть.")
             draft = ProfileDraft.from_table(bind_profile(profile, mapping_id))
@@ -1112,14 +1124,16 @@ class Profiles(FormTools):
             draft.title = title.strip()
             candidate = draft.to_table()
             candidate.pop("mapping_title", None)
-            self._persist(profiles={**self.service.profiles, key: candidate})
+            self.context.persist(
+                profiles={**self.context.service.profiles, key: candidate}
+            )
         except (OSError, ValueError) as error:
-            self._set_error(self._operation_error, describe_error(error))
+            self.context.set_error(self._operation_error, describe_error(error))
             return
         self._cancel_wizard()
-        self.service.checked_profiles.add(key)
-        self._record_check("profile", key, ScaleMapCheckStatus.PASSED)
-        self._saved(
+        self.context.service.checked_profiles.add(key)
+        self.context.record_check("profile", key, ScaleMapCheckStatus.PASSED)
+        self.context.saved(
             f"Ассортимент сохранён для источника «{self.sources._source_title(source_id)}». "
             "Его можно назначить на вкладке «Весы»."
         )
@@ -1130,7 +1144,7 @@ class Profiles(FormTools):
             yes, no = QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No
             if (
                 QMessageBox.question(
-                    self.dialog_parent,
+                    self.context.dialog_parent,
                     "Закрыть мастер",
                     "Отменить несохранённые изменения ассортимента?",
                     yes | no,
@@ -1148,67 +1162,69 @@ class Profiles(FormTools):
         self._wizard_source = None
         self._wizard_mapping = None
         self._profile_standard.show()
-        self._set_error(self._operation_error, "")
-        self._status.clear()
-        self._update_actions_enabled()
+        self.context.set_error(self._operation_error, "")
+        self.context.status.clear()
+        self.context.update_actions_enabled()
 
     def _read_preview(self) -> None:
-        self._set_error(self._operation_error, "")
+        self.context.set_error(self._operation_error, "")
         key = self._selected_key(self._profile_list)
-        if key is None or key not in self.service.profiles:
-            self._set_error(self._operation_error, "Выберите профиль товаров.")
+        if key is None or key not in self.context.service.profiles:
+            self.context.set_error(self._operation_error, "Выберите профиль товаров.")
             return
         source_id = self.sources._profile_source_key(key)
         try:
-            if source_id not in self.service.sources:
+            if source_id not in self.context.service.sources:
                 raise ValueError(
-                    f"У ассортимента «{self._profile_title(key)}» не найден "
+                    f"У ассортимента «{self.context.profile_title(key)}» не найден "
                     f"источник 1С «{source_id}»."
                 )
-            source = load_source(self.service.sources[source_id])
-            raw_profile = section(self.service.profiles[key], key)
-            profile = load_profile(resolve_profile(raw_profile, self.service.mappings))
+            source = load_source(self.context.service.sources[source_id])
+            raw_profile = section(self.context.service.profiles[key], key)
+            profile = load_profile(
+                resolve_profile(raw_profile, self.context.service.mappings)
+            )
         except ValueError as error:
-            self._set_error(self._operation_error, describe_error(error))
+            self.context.set_error(self._operation_error, describe_error(error))
             return
         source_title = self.sources._source_title(source_id)
-        get_secret = self._snapshot_secrets()
+        get_secret = self.context.snapshot_secrets()
 
         def show(catalog: CatalogResult) -> None:
             if self.sources._profile_source_key(key) != source_id:
                 return
             if catalog.products:
-                self.service.checked_profiles.add(key)
-                self._record_check("profile", key, ScaleMapCheckStatus.PASSED)
+                self.context.service.checked_profiles.add(key)
+                self.context.record_check("profile", key, ScaleMapCheckStatus.PASSED)
             else:
-                self._record_check(
+                self.context.record_check(
                     "profile",
                     key,
                     ScaleMapCheckStatus.FAILED,
                     "Товары не найдены",
                 )
-            self._update_setup_route()
+            self.context.update_setup_route()
             self._show_preview(catalog)
 
         def failed() -> None:
             if self.sources._profile_source_key(key) != source_id:
                 return
-            self.service.checked_profiles.discard(key)
-            self._record_check(
+            self.context.service.checked_profiles.discard(key)
+            self.context.record_check(
                 "profile",
                 key,
                 ScaleMapCheckStatus.FAILED,
                 self._operation_error.text() or "Проверка не пройдена",
             )
-            self._update_setup_route()
+            self.context.update_setup_route()
 
-        self.service.checked_profiles.discard(key)
-        self._record_check("profile", key, ScaleMapCheckStatus.PENDING)
-        self._update_setup_route()
-        self._start_read(
+        self.context.service.checked_profiles.discard(key)
+        self.context.record_check("profile", key, ScaleMapCheckStatus.PENDING)
+        self.context.update_setup_route()
+        self.context.start_read(
             f"Чтение товаров из «{source_title}»…",
             lambda trace: asyncio.run(
-                operations.preview_catalog(source, profile, get_secret, trace=trace)
+                preview_catalog(source, profile, get_secret, trace=trace)
             ),
             show,
             on_failure=failed,
@@ -1217,7 +1233,7 @@ class Profiles(FormTools):
     def _show_preview(self, catalog: CatalogResult) -> None:
         self._preview_box.show_catalog(catalog)
         self._preview_box.show()
-        self._status.clear()
+        self.context.status.clear()
 
     def reset(self) -> None:
         self._wizard.invalidate()
@@ -1228,11 +1244,11 @@ class Profiles(FormTools):
         self._profile_standard.show()
         self._profile_form.hide()
         self._editing_profile = None
-        self._set_error(self._profile_error, "")
+        self.context.set_error(self._profile_error, "")
         self._preview_box.hide()
 
     def update_actions(self, enabled: bool, editable: bool) -> None:
-        has_source = bool(self.service.sources)
+        has_source = bool(self.context.service.sources)
         profile_key = self._selected_key(self._profile_list)
         has_profile = profile_key is not None
         profile_source_ready = has_profile and self.sources._profile_source_available(
@@ -1244,7 +1260,7 @@ class Profiles(FormTools):
             else ""
         )
         can_rebind = has_profile and (
-            len(self.service.sources) > 1
+            len(self.context.service.sources) > 1
             or len(self.sources._mapping_ids_for_source(profile_source_id)) > 1
         )
         self._preview_button.setEnabled(enabled and profile_source_ready)
@@ -1254,7 +1270,7 @@ class Profiles(FormTools):
         )
         self._profile_edit_button.setEnabled(enabled and profile_source_ready)
         profile_source_exists = (
-            has_profile and profile_source_id in self.service.sources
+            has_profile and profile_source_id in self.context.service.sources
         )
         self._profile_open_source.setEnabled(enabled and profile_source_exists)
         self._profile_open_source.setToolTip(
@@ -1268,7 +1284,7 @@ class Profiles(FormTools):
             not self._profile_form.isHidden()
             and editable
             and isinstance(manual_source, str)
-            and manual_source in self.service.sources
+            and manual_source in self.context.service.sources
         )
         self._profile_open_source_form.setEnabled(manual_source_ready)
         self._profile_open_source_form.setToolTip(
@@ -1288,24 +1304,24 @@ class Profiles(FormTools):
         self._profile_wizard_button.setVisible(self._profile_form.isHidden())
 
     def refresh(self) -> None:
-        has_source = bool(self.service.sources)
+        has_source = bool(self.context.service.sources)
         self._profile_hint.setText(
             "Сначала добавьте источник 1С на вкладке «1С»."
             if not has_source
             else "Создайте первый ассортимент, чтобы назначить его весам."
-            if not self.service.profiles
+            if not self.context.service.profiles
             else "Выберите ассортимент, чтобы посмотреть товары или изменить отбор."
         )
         profile_key = self._selected_key(self._profile_list)
         self._profile_list.clear()
-        for key in self.service.profiles:
+        for key in self.context.service.profiles:
             source_id = self.sources._profile_source_key(key)
             source_note = (
                 self.sources._source_title(source_id)
-                if source_id in self.service.sources
+                if source_id in self.context.service.sources
                 else "источник не найден"
             )
-            item = QListWidgetItem(f"{self._profile_title(key)} · {source_note}")
+            item = QListWidgetItem(f"{self.context.profile_title(key)} · {source_note}")
             item.setData(Qt.ItemDataRole.UserRole, key)
             item.setToolTip(f"Источник 1С: {source_note}")
             self._profile_list.addItem(item)

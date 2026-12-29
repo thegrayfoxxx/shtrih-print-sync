@@ -1,8 +1,17 @@
-from collections.abc import Mapping, Sequence
+"""Запросы каталога для открытого сеанса 1С."""
 
+from collections.abc import Mapping, Sequence
+from datetime import datetime
+
+from python_1c_odata import Infobase
+
+from ...application import catalog
+from ...domain.catalog import CatalogResult
+from ...domain.groups import ProductGroup
 from ...domain.settings import Prices, Profile
 from ...domain.values import Row
-from . import prices, products, unf
+from ..diagnostics.trace import Trace
+from . import client, prices, products, unf
 from .client import Queries
 
 
@@ -31,3 +40,28 @@ class ODataSource(Queries):
 
     async def units(self) -> list[Row]:
         return await prices.read_units(self)
+
+
+async def read_product_groups(
+    infobase: Infobase, entity: str, name: str
+) -> list[ProductGroup]:
+    return await products.read_product_groups(
+        ODataSource(infobase, client.read_rows), entity, name
+    )
+
+
+async def read_catalog(
+    infobase: Infobase,
+    profile: Profile,
+    *,
+    trace: Trace | None = None,
+    timezone: str | None = None,
+    cutoff: datetime | None = None,
+) -> CatalogResult:
+    return await catalog.read_catalog(
+        ODataSource(infobase, client.read_rows),
+        profile,
+        trace=trace,
+        timezone=timezone,
+        cutoff=cutoff,
+    )

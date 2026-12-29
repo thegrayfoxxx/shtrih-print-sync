@@ -187,13 +187,6 @@ class CatalogResult:
             self.issues,
         )
 
-    def skip_summary(self) -> str:
-        if not self.skipped:
-            return ""
-        examples = "; ".join(self.skipped[:3])
-        more = "…" if len(self.skipped) > 3 else ""
-        return f"Пропущено товаров: {len(self.skipped)} — {examples}{more}."
-
 
 def validate_catalog(products: list[Product]) -> list[Product]:
     if not products:

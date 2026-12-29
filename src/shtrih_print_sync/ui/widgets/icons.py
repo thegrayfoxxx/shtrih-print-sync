@@ -9,7 +9,7 @@ from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import QPushButton
 
 ICON_SIZES = (16, 20, 24, 32, 40, 48, 64, 128, 256)
-ASSETS = Path(__file__).resolve().with_name("assets")
+ASSETS = Path(__file__).resolve().parents[2] / "assets"
 
 # Контурные пиктограммы на сетке 24 × 24.
 GLYPHS = {

@@ -5,11 +5,11 @@ from pathlib import Path
 
 import pytest
 
-from shtrih_print_sync.local import (
+from shtrih_print_sync.infrastructure.storage.admin_access import (
     INVALID_RECOVERY_CODE,
-    LocalSettings,
     normalize_recovery_code,
 )
+from shtrih_print_sync.infrastructure.storage.local import LocalSettings
 
 PASSWORD = "test-password"
 NEW_PASSWORD = "new-test-password"
@@ -28,7 +28,9 @@ class Vault:
 
 @pytest.fixture
 def storage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> LocalSettings:
-    monkeypatch.setattr("shtrih_print_sync.local.WinVaultKeyring", Vault)
+    monkeypatch.setattr(
+        "shtrih_print_sync.infrastructure.storage.local.WinVaultKeyring", Vault
+    )
     return LocalSettings(tmp_path)
 
 
@@ -48,7 +50,7 @@ def test_failed_recovery_write_keeps_code_and_password(
         raise OSError("disk full")
 
     with monkeypatch.context() as patch:
-        patch.setattr("shtrih_print_sync.local.write_json", reject)
+        patch.setattr(storage._admin, "_write", reject)
         with pytest.raises(OSError, match="disk full"):
             storage.recover_admin_password(code, NEW_PASSWORD)
 
@@ -242,7 +244,9 @@ def test_legacy_admin_file_can_issue_and_recover(tmp_path: Path) -> None:
 def test_concurrent_recovery_cannot_consume_the_same_code_twice(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("shtrih_print_sync.local.WinVaultKeyring", Vault)
+    monkeypatch.setattr(
+        "shtrih_print_sync.infrastructure.storage.local.WinVaultKeyring", Vault
+    )
     storage = LocalSettings(tmp_path)
     storage.set_admin_password(PASSWORD)
     code = storage.issue_admin_recovery_code(PASSWORD)

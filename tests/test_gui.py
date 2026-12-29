@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
     QPushButton,
 )
 
-from shtrih_print_sync import cli, jobs
+from shtrih_print_sync import cli
 from shtrih_print_sync.application.results import (
     Action,
     Outcome,
@@ -39,50 +39,31 @@ from shtrih_print_sync.application.results import (
     UploadResult,
     WritePlanEntry,
 )
-from shtrih_print_sync.catalog import CatalogIssue, CatalogResult, Product
-from shtrih_print_sync.config import (
-    MissingPrice,
-    ScaleTransport,
-    Settings,
-    parse_settings,
-    section,
+from shtrih_print_sync.domain.catalog import CatalogIssue, CatalogResult, Product
+from shtrih_print_sync.domain.schema import Fields, NamedReference, PublishedSchema
+from shtrih_print_sync.domain.settings import MissingPrice, ScaleTransport, Settings
+from shtrih_print_sync.domain.validation import section
+from shtrih_print_sync.domain.values import EMPTY_GUID
+from shtrih_print_sync.gui import initialize_style
+from shtrih_print_sync.infrastructure import jobs
+from shtrih_print_sync.infrastructure.diagnostics.settings import (
+    LogSettings,
+    load_log_settings,
 )
-from shtrih_print_sync.diagnostic_settings import LogSettings, load_log_settings
-from shtrih_print_sync.diagnostics import Trace, resolve_report
-from shtrih_print_sync.gui import (
-    ExchangePage,
-    JournalPage,
-    OperatorWindow,
-    initialize_style,
-    journal_target,
+from shtrih_print_sync.infrastructure.diagnostics.trace import Trace, resolve_report
+from shtrih_print_sync.infrastructure.jobs import SecretReader
+from shtrih_print_sync.infrastructure.odata.prices import UNIT_CATALOG
+from shtrih_print_sync.infrastructure.storage.config import parse_settings
+from shtrih_print_sync.infrastructure.storage.files import write_json
+from shtrih_print_sync.infrastructure.storage.history import History
+from shtrih_print_sync.infrastructure.storage.local import LocalSettings
+from shtrih_print_sync.infrastructure.storage.settings import credential_refs
+from shtrih_print_sync.infrastructure.storage.transfer import (
+    export_settings,
+    read_settings_export,
 )
-from shtrih_print_sync.jobs import SecretReader
-from shtrih_print_sync.local import (
-    History,
-    HistoryStatus,
-    LocalSettings,
-    credential_refs,
-    write_json,
-)
-from shtrih_print_sync.odata import EMPTY_GUID, UNIT_CATALOG
-from shtrih_print_sync.operator_widgets import ActionRow, local_time
-from shtrih_print_sync.presentation.formatting import format_write_plan, upload_summary
-from shtrih_print_sync.product_groups import ProductGroupFields
-from shtrih_print_sync.profile_discovery import Fields, NamedReference, PublishedSchema
-from shtrih_print_sync.profile_wizard import (
-    CatalogPreview,
-    PricePolicyFields,
-    ProfileWizard,
-)
-from shtrih_print_sync.settings_map import (
-    ScaleMapAction,
-    ScaleMapCheckStatus,
-    ScaleMapChoice,
-    ScaleMapEntry,
-)
-from shtrih_print_sync.settings_transfer import export_settings, read_settings_export
-from shtrih_print_sync.update_package import UpdateProgress
-from shtrih_print_sync.updates import (
+from shtrih_print_sync.infrastructure.updates.package import UpdateProgress
+from shtrih_print_sync.infrastructure.updates.releases import (
     LATEST_RELEASE_URL,
     CachedReleaseCheck,
     ReleaseCheck,
@@ -90,6 +71,22 @@ from shtrih_print_sync.updates import (
     load_cached_check,
     save_cached_check,
 )
+from shtrih_print_sync.presentation.formatting import format_write_plan, upload_summary
+from shtrih_print_sync.presentation.journal import local_time
+from shtrih_print_sync.ui.editors.catalog_preview import CatalogPreview
+from shtrih_print_sync.ui.editors.price_policy_fields import PricePolicyFields
+from shtrih_print_sync.ui.editors.product_groups import ProductGroupFields
+from shtrih_print_sync.ui.editors.profile_wizard import ProfileWizard
+from shtrih_print_sync.ui.exchange import ExchangePage, journal_target
+from shtrih_print_sync.ui.journal import JournalPage
+from shtrih_print_sync.ui.settings.settings_map import (
+    ScaleMapAction,
+    ScaleMapCheckStatus,
+    ScaleMapChoice,
+    ScaleMapEntry,
+)
+from shtrih_print_sync.ui.widgets.operator import ActionRow
+from shtrih_print_sync.ui.window import OperatorWindow
 
 
 @pytest.fixture(scope="module")
@@ -113,7 +110,7 @@ def test_retry_selects_only_failed_scales(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qt: QApplication
 ) -> None:
     monkeypatch.setattr(
-        "shtrih_print_sync.local.WinVaultKeyring",
+        "shtrih_print_sync.infrastructure.storage.local.WinVaultKeyring",
         lambda: SimpleNamespace(get_password=lambda *_: "test-secret"),
     )
     storage = LocalSettings(tmp_path)
@@ -214,7 +211,7 @@ def test_retry_selects_only_failed_scales(
     monkeypatch.setattr("shtrih_print_sync.ui.exchange.prepare_upload", prepare)
     monkeypatch.setattr("shtrih_print_sync.ui.exchange.run_scales", exchange)
     monkeypatch.setattr(
-        "shtrih_print_sync.ui.settings.operations.operation_lock",
+        "shtrih_print_sync.ui.settings.scales.operation_lock",
         lambda _name: nullcontext(),
     )
 
@@ -223,9 +220,7 @@ def test_retry_selects_only_failed_scales(
         trace.note("Чтение проверено.")
         return "ПЛУ 42 прочитан."
 
-    monkeypatch.setattr(
-        "shtrih_print_sync.ui.settings.operations.diagnose_scale", diagnose
-    )
+    monkeypatch.setattr("shtrih_print_sync.ui.settings.scales.diagnose_scale", diagnose)
     history = History(tmp_path / "test.sqlite3")
     window = OperatorWindow(storage, history)
     app = window.exchange
@@ -432,7 +427,7 @@ def test_retry_selects_only_failed_scales(
 
         with monkeypatch.context() as planning:
             planning.setattr(
-                "shtrih_print_sync.ui.settings.operations.plan_scales", plan_scales
+                "shtrih_print_sync.ui.settings.scales.plan_scales", plan_scales
             )
             page._select_key(page.scales._scale_list, "back")
             assert page.scales._scale_plan.isEnabled()
@@ -556,8 +551,8 @@ def test_write_summary_separates_assortments_and_excludes_failed_scales(
         assert partial is not None and partial.text() == "Частично · Тест"
         assert page.history is not None
         assert {row[3] for row in page.history.recent() if row[2] == "sync"} == {
-            HistoryStatus.PARTIAL,
-            HistoryStatus.SUCCESS,
+            OutcomeStatus.PARTIAL,
+            OutcomeStatus.SUCCESS,
         }
         assert len(page.history.last_successes()) == 1
         excluded = page.scales.item(page.rows["other"], 3)
@@ -1101,7 +1096,9 @@ def test_unf_wizard_previews_selected_price_before_saving(
             (service, user), secret
         ),
     )
-    monkeypatch.setattr("shtrih_print_sync.local.WinVaultKeyring", lambda: vault)
+    monkeypatch.setattr(
+        "shtrih_print_sync.infrastructure.storage.local.WinVaultKeyring", lambda: vault
+    )
     storage = LocalSettings(tmp_path)
     window = OperatorWindow(storage, History(tmp_path / "wizard.sqlite3"))
     window.show()
@@ -1373,7 +1370,7 @@ def test_admin_manages_scale_groups_without_removing_member_scales(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qt: QApplication
 ) -> None:
     monkeypatch.setattr(
-        "shtrih_print_sync.local.WinVaultKeyring",
+        "shtrih_print_sync.infrastructure.storage.local.WinVaultKeyring",
         lambda: SimpleNamespace(get_password=lambda *_: "test-secret"),
     )
     storage = LocalSettings(tmp_path)
@@ -1514,7 +1511,8 @@ def test_admin_multiple_sku_defaults_save_and_invalidate_check(
         )
     }
     monkeypatch.setattr(
-        "shtrih_print_sync.local.WinVaultKeyring", lambda: _vault(secrets)
+        "shtrih_print_sync.infrastructure.storage.local.WinVaultKeyring",
+        lambda: _vault(secrets),
     )
     storage = LocalSettings(tmp_path)
     storage.set_admin_password("test-password")
@@ -1576,7 +1574,8 @@ def test_admin_can_repair_invalid_timezone_type(tmp_path, monkeypatch, qt):
         )
     }
     monkeypatch.setattr(
-        "shtrih_print_sync.local.WinVaultKeyring", lambda: _vault(secrets)
+        "shtrih_print_sync.infrastructure.storage.local.WinVaultKeyring",
+        lambda: _vault(secrets),
     )
     storage = LocalSettings(tmp_path)
     storage.set_admin_password("test-password")
@@ -1620,7 +1619,8 @@ def test_admin_two_sources_show_labels_and_preview_uses_profile_source(
         "shtrih-print-sync:front": "1234",
     }
     monkeypatch.setattr(
-        "shtrih_print_sync.local.WinVaultKeyring", lambda: _vault(secrets)
+        "shtrih_print_sync.infrastructure.storage.local.WinVaultKeyring",
+        lambda: _vault(secrets),
     )
     storage = LocalSettings(tmp_path)
     storage.set_admin_password("test-password")
@@ -1697,7 +1697,7 @@ def test_admin_two_sources_show_labels_and_preview_uses_profile_source(
             return CatalogResult([Product(4, 1234, "Груши", 19990)], [])
 
         monkeypatch.setattr(
-            "shtrih_print_sync.ui.settings.operations.preview_catalog", preview
+            "shtrih_print_sync.ui.settings.profiles.preview_catalog", preview
         )
         page.open_section("profiles")
         page._select_key(page.sources._source_list, "shop")
@@ -1751,7 +1751,8 @@ def test_admin_scale_map_routes_saved_bindings_without_writes(
 ) -> None:
     secrets: dict[str, str] = {}
     monkeypatch.setattr(
-        "shtrih_print_sync.local.WinVaultKeyring", lambda: _vault(secrets)
+        "shtrih_print_sync.infrastructure.storage.local.WinVaultKeyring",
+        lambda: _vault(secrets),
     )
     storage = LocalSettings(tmp_path)
     storage.set_admin_password("test-password")
@@ -1771,13 +1772,13 @@ def test_admin_scale_map_routes_saved_bindings_without_writes(
     def forbidden(*args: object, **kwargs: object) -> None:
         raise AssertionError("Маршрут карты не должен обращаться к внешним данным.")
 
-    for name in ("check_scale", "plan_scales", "preview_catalog"):
-        monkeypatch.setattr(
-            f"shtrih_print_sync.ui.settings.operations.{name}", forbidden
-        )
-    monkeypatch.setattr(
-        "shtrih_print_sync.ui.settings.operations.show_scale_map", show_map
-    )
+    for name in (
+        "scales.check_scale",
+        "scales.plan_scales",
+        "profiles.preview_catalog",
+    ):
+        monkeypatch.setattr(f"shtrih_print_sync.ui.settings.{name}", forbidden)
+    monkeypatch.setattr("shtrih_print_sync.ui.settings.scales.show_scale_map", show_map)
     window = OperatorWindow(storage, None)
     window.show()
     try:
@@ -1847,11 +1848,9 @@ def test_mapping_check_waits_for_previous_read(tmp_path, monkeypatch, qt, scenar
         return "Новый ответ"
 
     monkeypatch.setattr(
-        "shtrih_print_sync.ui.settings.operations.open_source", lambda *_: nullcontext()
+        "shtrih_print_sync.ui.settings.sources.open_source", lambda *_: nullcontext()
     )
-    monkeypatch.setattr(
-        "shtrih_print_sync.ui.settings.operations.sample_mapping", sample
-    )
+    monkeypatch.setattr("shtrih_print_sync.ui.settings.sources.sample_mapping", sample)
     window = OperatorWindow(storage, None)
     window.show()
     page = window.settings
@@ -1939,7 +1938,8 @@ def test_admin_scale_map_marks_mapping_check_stale_after_saved_field_change(
         )
     }
     monkeypatch.setattr(
-        "shtrih_print_sync.local.WinVaultKeyring", lambda: _vault(secrets)
+        "shtrih_print_sync.infrastructure.storage.local.WinVaultKeyring",
+        lambda: _vault(secrets),
     )
     storage = LocalSettings(tmp_path)
     storage.set_admin_password("test-password")
@@ -1991,7 +1991,7 @@ def test_admin_transfer_applies_only_after_credentials_and_confirmation(
         "shtrih-print-sync:front": "1234",
     }
     monkeypatch.setattr(
-        "shtrih_print_sync.local.WinVaultKeyring",
+        "shtrih_print_sync.infrastructure.storage.local.WinVaultKeyring",
         lambda: SimpleNamespace(
             get_password=lambda service, _user: secrets.get(service),
             set_password=lambda service, _user, value: secrets.__setitem__(
@@ -2083,7 +2083,8 @@ def test_admin_transfer_applies_only_after_credentials_and_confirmation(
 def test_admin_repairs_disabled_scale_from_old_export(tmp_path, monkeypatch, qt):
     secrets = {}
     monkeypatch.setattr(
-        "shtrih_print_sync.local.WinVaultKeyring", lambda: _vault(secrets)
+        "shtrih_print_sync.infrastructure.storage.local.WinVaultKeyring",
+        lambda: _vault(secrets),
     )
     storage = LocalSettings(tmp_path / "cashier")
     storage.set_admin_password("test-password")
@@ -2185,7 +2186,8 @@ def test_import_recovery_and_reexport(tmp_path, qt, monkeypatch, version):
     expected = read_settings_export(path)
     secrets = {}
     monkeypatch.setattr(
-        "shtrih_print_sync.local.WinVaultKeyring", lambda: _vault(secrets)
+        "shtrih_print_sync.infrastructure.storage.local.WinVaultKeyring",
+        lambda: _vault(secrets),
     )
     storage = LocalSettings(tmp_path / "cashier")
     storage.set_admin_password("test-password")
@@ -2282,7 +2284,8 @@ def test_admin_multi_source_import_requires_all_credentials_and_cancel_keeps_con
     }
     original_secrets = dict(secrets)
     monkeypatch.setattr(
-        "shtrih_print_sync.local.WinVaultKeyring", lambda: _vault(secrets)
+        "shtrih_print_sync.infrastructure.storage.local.WinVaultKeyring",
+        lambda: _vault(secrets),
     )
     storage = LocalSettings(tmp_path / "cashier")
     storage.set_admin_password("test-password")
@@ -2486,7 +2489,7 @@ def test_admin_label_confirmation_is_invalidated_by_scale_edit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qt: QApplication
 ) -> None:
     monkeypatch.setattr(
-        "shtrih_print_sync.local.WinVaultKeyring",
+        "shtrih_print_sync.infrastructure.storage.local.WinVaultKeyring",
         lambda: SimpleNamespace(get_password=lambda *_: "test-secret"),
     )
     storage = LocalSettings(tmp_path)
@@ -2503,7 +2506,7 @@ def test_admin_label_confirmation_is_invalidated_by_scale_edit(
         page._select_key(page.scales._scale_list, "front")
         assert not page.scales._label_check.isEnabled()
         monkeypatch.setattr(
-            "shtrih_print_sync.ui.settings.operations.check_scale", lambda *_, **kw: 100
+            "shtrih_print_sync.ui.settings.scales.check_scale", lambda *_, **kw: 100
         )
         page.scales._scale_check.click()
         wait_for(lambda: not window.settings_busy)
@@ -2880,7 +2883,7 @@ def test_background_report_keeps_original_run(tmp_path, qt, monkeypatch, close):
         finished.set()
         return {"trace:b": "Подробный отчёт"}
 
-    monkeypatch.setattr("shtrih_print_sync.journal.resolve_reports", resolve)
+    monkeypatch.setattr("shtrih_print_sync.ui.journal.resolve_reports", resolve)
     qt.clipboard().setText("до")
     try:
         journal.copy_report.click()
@@ -2925,7 +2928,7 @@ def test_report_limit_in_utf8_bytes(tmp_path, qt, monkeypatch, choice):
     assert "Сведения".encode() in expected
     qt.clipboard().setText("до")
     limit = len(expected) if choice == "exact" else len(expected) - 1
-    monkeypatch.setattr("shtrih_print_sync.journal.CLIPBOARD_LIMIT", limit)
+    monkeypatch.setattr("shtrih_print_sync.ui.journal.CLIPBOARD_LIMIT", limit)
     target = tmp_path / "report.txt"
     dialogs = []
 
@@ -2967,7 +2970,7 @@ def test_report_failure_preserves_summary_and_hides_exception(
     def failed(*args):
         raise OSError("PRIVATE")
 
-    monkeypatch.setattr("shtrih_print_sync.journal.resolve_reports", failed)
+    monkeypatch.setattr("shtrih_print_sync.ui.journal.resolve_reports", failed)
     journal.copy_report.click()
     wait_for(journal.copy_report.isEnabled)
     text = qt.clipboard().text()
@@ -3329,7 +3332,7 @@ def test_prepare_records_trace_reference_not_report(
     with_exclusions: bool,
 ) -> None:
     monkeypatch.setattr(
-        "shtrih_print_sync.local.WinVaultKeyring",
+        "shtrih_print_sync.infrastructure.storage.local.WinVaultKeyring",
         lambda: SimpleNamespace(get_password=lambda *_: "test-secret"),
     )
     storage = LocalSettings(tmp_path)
@@ -3378,7 +3381,7 @@ def test_diagnostics_settings_persist_from_gui(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qt: QApplication
 ) -> None:
     monkeypatch.setattr(
-        "shtrih_print_sync.local.WinVaultKeyring",
+        "shtrih_print_sync.infrastructure.storage.local.WinVaultKeyring",
         lambda: SimpleNamespace(get_password=lambda *_: "test-secret"),
     )
     storage = LocalSettings(tmp_path)
@@ -3435,7 +3438,7 @@ def test_navigation_and_close_wait_for_settings_operation(tmp_path, qt):
 
 
 def test_offline_licenses(tmp_path, monkeypatch, qt):
-    from shtrih_print_sync import help_page
+    from shtrih_print_sync.ui import help_page
 
     path = tmp_path / "THIRD-PARTY.txt"
     content = "Qt — LGPL v3\n<copyright> & другие уведомления"
@@ -3808,7 +3811,7 @@ def test_manual_update_check_shows_banner_and_opens_release(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qt: QApplication
 ) -> None:
     monkeypatch.setattr(
-        "shtrih_print_sync.local.WinVaultKeyring",
+        "shtrih_print_sync.infrastructure.storage.local.WinVaultKeyring",
         lambda: SimpleNamespace(get_password=lambda *_: "test-secret"),
     )
     release = ReleaseCheck("0.2.0", 302)
@@ -4320,7 +4323,7 @@ def test_update_check_failure_keeps_application_usable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qt: QApplication
 ) -> None:
     monkeypatch.setattr(
-        "shtrih_print_sync.local.WinVaultKeyring",
+        "shtrih_print_sync.infrastructure.storage.local.WinVaultKeyring",
         lambda: SimpleNamespace(get_password=lambda *_: "test-secret"),
     )
     message = "GitHub ответил ошибкой HTTP 429."

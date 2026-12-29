@@ -24,25 +24,17 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from ..admin import SettingsPage
 from ..application.updates import InstallConditions
-from ..icons import icon_button
-from ..jobs import (
-    operation_lock,
-    unexpected_error,
-)
-from ..operator_widgets import (
-    announce,
-    label,
-)
-from ..update_package import (
+from ..infrastructure.jobs import unexpected_error
+from ..infrastructure.storage.files import operation_lock
+from ..infrastructure.updates.package import (
     UpdateProgress,
     cleanup_old_installers,
     download_update,
     verify_downloaded_update,
 )
-from ..update_preferences import load_update_preferences
-from ..updates import (
+from ..infrastructure.updates.preferences import load_update_preferences
+from ..infrastructure.updates.releases import (
     LATEST_RELEASE_URL,
     VERSION,
     CachedReleaseCheck,
@@ -54,13 +46,16 @@ from ..updates import (
     read_release_notes,
     save_cached_check,
 )
-from ..windows_updates import (
+from ..infrastructure.updates.windows import (
     LAUNCH_ERROR,
     check_update_handoff,
     installer_target,
     launch_installer,
     save_update_handoff,
 )
+from .settings.page import SettingsPage
+from .widgets.icons import icon_button
+from .widgets.operator import announce, label
 
 UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000
 AUTO_INSTALL_GRACE_SECONDS = 30

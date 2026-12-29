@@ -16,8 +16,8 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
-from shtrih_print_sync import updates
-from shtrih_print_sync.updates import (
+from shtrih_print_sync.infrastructure.updates import releases as updates
+from shtrih_print_sync.infrastructure.updates.releases import (
     CachedReleaseCheck,
     ReleaseCheck,
     Update,

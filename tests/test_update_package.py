@@ -19,8 +19,9 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
 
-from shtrih_print_sync import update_package
-from shtrih_print_sync.updates import Update, UpdateCheckError
+from shtrih_print_sync.infrastructure.updates import manifest as signed_manifest
+from shtrih_print_sync.infrastructure.updates import package as update_package
+from shtrih_print_sync.infrastructure.updates.releases import Update, UpdateCheckError
 
 VERSION = "1.2.3"
 REPOSITORY = "https://github.com/thegrayfoxxx/shtrih-print-sync"
@@ -85,7 +86,7 @@ def signing_key(monkeypatch: pytest.MonkeyPatch) -> ed25519.Ed25519PrivateKey:
     raw = key.public_key().public_bytes(
         serialization.Encoding.Raw, serialization.PublicFormat.Raw
     )
-    monkeypatch.setattr(update_package, "PUBLIC_KEY", raw)
+    monkeypatch.setattr(signed_manifest, "PUBLIC_KEY", raw)
     return key
 
 
@@ -95,7 +96,7 @@ def test_release_signer_and_update_client_agree(tmp_path, monkeypatch, signing_k
     assert spec is not None and spec.loader is not None
     signer = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(signer)
-    monkeypatch.setattr(signer, "PUBLIC_KEY", update_package.PUBLIC_KEY)
+    monkeypatch.setattr(signer, "PUBLIC_KEY", signed_manifest.PUBLIC_KEY)
     monkeypatch.setenv(
         "UPDATE_SIGNING_KEY", base64.b64encode(signing_key.private_bytes_raw()).decode()
     )
@@ -105,8 +106,8 @@ def test_release_signer_and_update_client_agree(tmp_path, monkeypatch, signing_k
     assert manifest.name == update_package.MANIFEST_NAME
     assert signature.name == update_package.SIGNATURE_NAME
     payload = manifest.read_bytes()
-    update_package._verify_manifest_signature(payload, signature.read_bytes())
-    digest, size = update_package._parse_manifest(payload, VERSION)
+    signed_manifest.verify_manifest_signature(payload, signature.read_bytes())
+    digest, size = signed_manifest.parse_manifest(payload, VERSION)
     assert update_package._package_matches(
         installer, expected_size=size, expected_sha256=digest
     )
@@ -193,7 +194,7 @@ def _interrupt_download(directory, base, public_key):
             os._exit(76)
 
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(update_package, "PUBLIC_KEY", bytes.fromhex(public_key))
+        patch.setattr(signed_manifest, "PUBLIC_KEY", bytes.fromhex(public_key))
         _use_server(patch, base)
         _download(Path(directory), on_progress=stop)
 
@@ -216,7 +217,7 @@ def test_restart_does_not_trust_part_file(tmp_path, signing_key, monkeypatch):
                 command,
                 str(tmp_path),
                 base,
-                update_package.PUBLIC_KEY.hex(),
+                signed_manifest.PUBLIC_KEY.hex(),
             ],
             timeout=30,
         )
@@ -500,7 +501,7 @@ def test_manifest_size_over_cap_is_rejected(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     package = b"installer"
-    manifest = _manifest(VERSION, package, size=update_package.MAX_PACKAGE_BYTES + 1)
+    manifest = _manifest(VERSION, package, size=signed_manifest.MAX_PACKAGE_BYTES + 1)
     routes = _routes(VERSION, manifest, signing_key.sign(manifest), Reply(package))
 
     with _serve(routes) as (base, _):
@@ -703,7 +704,7 @@ def test_invalid_public_key_fails_safely(
     package = b"installer"
     manifest = _manifest(VERSION, package)
     routes = _routes(VERSION, manifest, signing_key.sign(manifest), Reply(package))
-    monkeypatch.setattr(update_package, "PUBLIC_KEY", b"short")
+    monkeypatch.setattr(signed_manifest, "PUBLIC_KEY", b"short")
 
     with _serve(routes) as (base, _):
         _use_server(monkeypatch, base)

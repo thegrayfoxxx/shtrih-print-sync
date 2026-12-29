@@ -13,20 +13,51 @@ from uuid import UUID
 import pytest
 from python_1c_odata import Infobase
 
-from shtrih_print_sync import jobs, odata
+from shtrih_print_sync.application.catalog import read_prices
 from shtrih_print_sync.application.results import PreparationError
-from shtrih_print_sync.catalog import CatalogResult
-from shtrih_print_sync.config import (
-    MissingPrice,
-    Prices,
-    Settings,
-    Source,
-    load_price_policies,
-    load_profile,
-    load_source,
+from shtrih_print_sync.domain.catalog import (
+    CatalogIssue,
+    CatalogResult,
+    CatalogValidationError,
+    Product,
 )
-from shtrih_print_sync.diagnostics import Trace, resolve_report
-from shtrih_print_sync.odata import read_catalog
+from shtrih_print_sync.domain.groups import (
+    ProductGroup,
+    product_group_paths,
+    resolve_groups,
+)
+from shtrih_print_sync.domain.pricing import price_period
+from shtrih_print_sync.domain.products import validate_products
+from shtrih_print_sync.domain.settings import MissingPrice, Prices, Settings, Source
+from shtrih_print_sync.domain.timezones import iana_timezone
+from shtrih_print_sync.domain.validation import load_price_policies
+from shtrih_print_sync.domain.values import EMPTY_GUID, Row
+from shtrih_print_sync.infrastructure import jobs
+from shtrih_print_sync.infrastructure.diagnostics.trace import Trace, resolve_report
+from shtrih_print_sync.infrastructure.odata import client as odata_client
+from shtrih_print_sync.infrastructure.odata import prices as price_queries
+from shtrih_print_sync.infrastructure.odata import products, unf
+from shtrih_print_sync.infrastructure.odata.prices import UNF_PRICES, UNIT_CATALOG
+from shtrih_print_sync.infrastructure.odata.products import (
+    UNF_CATALOG,
+    UNF_DESCRIPTION,
+    UNF_SHELF_LIFE,
+    UNF_SHELF_LIFE_UNIT,
+)
+from shtrih_print_sync.infrastructure.odata.source import (
+    ODataSource,
+    read_catalog,
+    read_product_groups,
+)
+from shtrih_print_sync.infrastructure.odata.unf import (
+    SCALE_RULE_TYPE,
+    UNF_SKU,
+)
+from shtrih_print_sync.infrastructure.storage.decoding import load_profile, load_source
+from shtrih_print_sync.presentation.formatting import (
+    source_diagnostic_label,
+    source_label,
+)
 
 
 @pytest.fixture
@@ -153,9 +184,9 @@ def test_unf_rule_loads_assigned_plu_sku_and_latest_price(monkeypatch, price_iss
     )
     base_price = {
         "Номенклатура_Key": product,
-        "Характеристика_Key": odata.EMPTY_GUID,
+        "Характеристика_Key": EMPTY_GUID,
         "ЕдиницаИзмерения": kilo,
-        "ЕдиницаИзмерения_Type": f"StandardODATA.{odata.UNIT_CATALOG}",
+        "ЕдиницаИзмерения_Type": f"StandardODATA.{UNIT_CATALOG}",
     }
     older = dict(base_price, Period="2020-01-01T00:00:00+03:00", Цена=80)
     latest = dict(base_price, Period="2021-01-01T00:00:00+03:00", Цена=110)
@@ -181,64 +212,64 @@ def test_unf_rule_loads_assigned_plu_sku_and_latest_price(monkeypatch, price_iss
 
     async def read_rows(infobase, entity, fields, condition, *, optional_fields=()):
         match entity:
-            case odata.UNF_CATALOG:
+            case products.UNF_CATALOG:
                 assert (
-                    odata.UNF_SHELF_LIFE,
-                    odata.UNF_SHELF_LIFE_UNIT,
+                    UNF_SHELF_LIFE,
+                    UNF_SHELF_LIFE_UNIT,
                 ) in optional_fields
-                assert (odata.UNF_DESCRIPTION,) in optional_fields
+                assert (UNF_DESCRIPTION,) in optional_fields
                 return [
                     {
                         "Ref_Key": product,
                         "Description": name,
-                        odata.UNF_SHELF_LIFE: "2",
-                        odata.UNF_SHELF_LIFE_UNIT: "Месяц",
-                        odata.UNF_DESCRIPTION: "Текст для этикетки",
+                        UNF_SHELF_LIFE: "2",
+                        UNF_SHELF_LIFE_UNIT: "Месяц",
+                        UNF_DESCRIPTION: "Текст для этикетки",
                     },
                     {"Ref_Key": other_product, "Description": "Груши"},
                 ]
-            case odata.UNF_RULES:
+            case unf.UNF_RULES:
                 assert f"Ref_Key eq guid'{rule}'" in condition
-                return [{"ТипПодключаемогоОборудования": odata.SCALE_RULE_TYPE}]
-            case odata.UNF_SKU:
+                return [{"ТипПодключаемогоОборудования": SCALE_RULE_TYPE}]
+            case unf.UNF_SKU:
                 rows = [
                     {
                         "SKU": "501",
                         "Номенклатура_Key": product,
-                        "Характеристика_Key": odata.EMPTY_GUID,
-                        "Партия_Key": odata.EMPTY_GUID,
+                        "Характеристика_Key": EMPTY_GUID,
+                        "Партия_Key": EMPTY_GUID,
                     },
                     {
                         "SKU": "502",
                         "Номенклатура_Key": other_product,
-                        "Характеристика_Key": odata.EMPTY_GUID,
-                        "Партия_Key": odata.EMPTY_GUID,
+                        "Характеристика_Key": EMPTY_GUID,
+                        "Партия_Key": EMPTY_GUID,
                     },
                 ]
                 if price_issue in {"multiple_assigned", "multiple_stop"}:
                     rows.append(dict(rows[0], SKU="503"))
                 return rows
-            case odata.UNF_PLU:
+            case unf.UNF_PLU:
                 assert f"ПравилоОбмена_Key eq guid'{rule}'" in condition
                 assert "КодТовараSKU eq 501" in condition
                 assignments = [{"КодТовараSKU": "501", "КодТовараPLU": "7"}]
                 if include_other:
                     assignments.append({"КодТовараSKU": "502", "КодТовараPLU": "8"})
                 return assignments
-            case odata.UNF_PRICES:
+            case price_queries.UNF_PRICES:
                 assert f"ВидЦен_Key eq guid'{kind}'" in condition
                 assert f"Номенклатура_Key eq guid'{product}'" in condition
                 assert (other_product in condition) == include_other
                 return prices
-            case odata.UNIT_CATALOG:
+            case price_queries.UNIT_CATALOG:
                 assert condition == "Code eq '166'"
                 return [{"Ref_Key": kilo, "Code": "166"}]
         pytest.fail(f"Unexpected entity {entity}")
 
-    monkeypatch.setattr(odata, "read_rows", read_rows)
+    monkeypatch.setattr(odata_client, "read_rows", read_rows)
     profile = load_profile(
         {
-            "entity": odata.UNF_CATALOG,
+            "entity": UNF_CATALOG,
             "filter": "Весовой eq true",
             "name": "Description",
             "product_key": "Ref_Key",
@@ -246,7 +277,7 @@ def test_unf_rule_loads_assigned_plu_sku_and_latest_price(monkeypatch, price_iss
             **({"multiple_sku": "stop"} if price_issue == "multiple_stop" else {}),
             **({"long_names": "shorten"} if price_issue == "long_name" else {}),
             "prices": {
-                "entity": odata.UNF_PRICES,
+                "entity": UNF_PRICES,
                 "product_key": "Номенклатура_Key",
                 "value": "Цена",
                 "period": "Period",
@@ -269,7 +300,7 @@ def test_unf_rule_loads_assigned_plu_sku_and_latest_price(monkeypatch, price_iss
             asyncio.run(read_catalog(infobase, profile))
     elif include_other:
         result = asyncio.run(read_catalog(infobase, profile))
-        assert result.products == [odata.Product(8, 502, "Груши", 8000)]
+        assert result.products == [Product(8, 502, "Груши", 8000)]
         reason = (
             "цена указана не за килограмм"
             if price_issue == "skip_unit"
@@ -280,7 +311,7 @@ def test_unf_rule_loads_assigned_plu_sku_and_latest_price(monkeypatch, price_iss
         label = "Я" * 53 + "..." if price_issue == "long_name" else name
         result = asyncio.run(read_catalog(infobase, profile))
         assert result.products == [
-            odata.Product(
+            Product(
                 7,
                 501,
                 label,
@@ -325,9 +356,9 @@ def test_unf_unit_and_characteristic_independent_of_period(
     price = {
         "Product": product,
         "Price": 49,
-        "Характеристика_Key": odata.EMPTY_GUID,
+        "Характеристика_Key": EMPTY_GUID,
         "ЕдиницаИзмерения": kilo.upper(),
-        "ЕдиницаИзмерения_Type": f"StandardODATA.{odata.UNIT_CATALOG}",
+        "ЕдиницаИзмерения_Type": f"StandardODATA.{UNIT_CATALOG}",
     }
     if period:
         price[period] = "2021-01-01T00:00:00Z"
@@ -346,14 +377,14 @@ def test_unf_unit_and_characteristic_independent_of_period(
         if entity == "Catalog_Goods":
             key = product.upper() if case == "kg" else product
             return [{"Ref_Key": key, "Name": "Яблоки", "PLU": 1, "Code": 2}]
-        if entity == odata.UNIT_CATALOG:
+        if entity == UNIT_CATALOG:
             assert condition == "Code eq '166'"
             code = "796" if case == "other_code" else "166"
             return [] if case == "no_kg" else [{"Ref_Key": kilo, "Code": code}]
-        assert entity == odata.UNF_PRICES
+        assert entity == UNF_PRICES
         return [{key: row[key] for key in fields} for row in rows]
 
-    monkeypatch.setattr(odata, "read_rows", read_rows)
+    monkeypatch.setattr(odata_client, "read_rows", read_rows)
     profile = load_profile(
         {
             "entity": "Catalog_Goods",
@@ -364,7 +395,7 @@ def test_unf_unit_and_characteristic_independent_of_period(
             "code": "Code",
             "missing_price": "zero" if case == "legacy_zero" else "stop",
             "prices": {
-                "entity": odata.UNF_PRICES,
+                "entity": UNF_PRICES,
                 "product_key": "Product",
                 "value": "Price",
                 "wrong_unit_price": "skip" if case == "skip_all" else "stop",
@@ -378,7 +409,7 @@ def test_unf_unit_and_characteristic_independent_of_period(
             asyncio.run(read_catalog(db, profile))
     else:
         result = asyncio.run(read_catalog(db, profile))
-        assert result.products == [odata.Product(1, 2, "Яблоки", 4900)]
+        assert result.products == [Product(1, 2, "Яблоки", 4900)]
         assert bool(result.price_periods) == bool(period)
 
 
@@ -388,25 +419,25 @@ def test_sku_mode_uses_only_profile_assortment(monkeypatch, base_sku_count):
     condition = "Весовой eq true and Description eq 'Яблоки'"
 
     async def read_rows(infobase, entity, fields, odata_filter, *, optional_fields=()):
-        if entity == odata.UNF_CATALOG:
+        if entity == UNF_CATALOG:
             assert odata_filter == condition
             return [{"Ref_Key": product, "Description": "Яблоки", "Price": "30"}]
-        assert entity == odata.UNF_SKU
+        assert entity == UNF_SKU
         assert odata_filter == f"Номенклатура_Key eq guid'{product}'"
         row = {
             "Номенклатура_Key": product,
-            "Характеристика_Key": odata.EMPTY_GUID,
-            "Партия_Key": odata.EMPTY_GUID,
+            "Характеристика_Key": EMPTY_GUID,
+            "Партия_Key": EMPTY_GUID,
         }
         return [
             dict(row, SKU="999", Характеристика_Key=str(UUID(int=2))),
             *(dict(row, SKU=str(10 + n)) for n in range(base_sku_count)),
         ]
 
-    monkeypatch.setattr(odata, "read_rows", read_rows)
+    monkeypatch.setattr(odata_client, "read_rows", read_rows)
     profile = load_profile(
         {
-            "entity": odata.UNF_CATALOG,
+            "entity": UNF_CATALOG,
             "filter": condition,
             "name": "Description",
             "product_key": "Ref_Key",
@@ -417,7 +448,7 @@ def test_sku_mode_uses_only_profile_assortment(monkeypatch, base_sku_count):
     infobase = Infobase("http://127.0.0.1", "test", "u", "p")
     if base_sku_count == 1:
         result = asyncio.run(read_catalog(infobase, profile))
-        assert result.products == [odata.Product(10, 10, "Яблоки", 3000)]
+        assert result.products == [Product(10, 10, "Яблоки", 3000)]
     else:
         error = "Яблоки.*Не найден SKU" if not base_sku_count else "несколько SKU"
         with pytest.raises(ValueError, match=error):
@@ -445,7 +476,7 @@ def test_saved_product_selection_is_applied_before_validation(monkeypatch, found
             }
         ]
 
-    monkeypatch.setattr(odata, "read_rows", read_rows)
+    monkeypatch.setattr(odata_client, "read_rows", read_rows)
     profile = load_profile(
         {
             "entity": "Catalog_Goods",
@@ -460,7 +491,7 @@ def test_saved_product_selection_is_applied_before_validation(monkeypatch, found
     infobase = Infobase("http://127.0.0.1", "test", "u", "p")
     if found:
         assert asyncio.run(read_catalog(infobase, profile)).products == [
-            odata.Product(5, 12, "Яблоки", 800)
+            Product(5, 12, "Яблоки", 800)
         ]
     else:
         with pytest.raises(ValueError, match="Не найдены выбранные товары"):
@@ -479,12 +510,12 @@ def test_sku_report_distinguishes_missing_variants_and_ambiguous(monkeypatch):
         for key, name in zip(keys, names, strict=True)
     ]
 
-    def sku(key, value, variant=odata.EMPTY_GUID):
+    def sku(key, value, variant=EMPTY_GUID):
         return {
             "SKU": value,
             "Номенклатура_Key": key,
             "Характеристика_Key": variant,
-            "Партия_Key": odata.EMPTY_GUID,
+            "Партия_Key": EMPTY_GUID,
         }
 
     register = [
@@ -495,15 +526,15 @@ def test_sku_report_distinguishes_missing_variants_and_ambiguous(monkeypatch):
     ]
 
     async def read_rows(infobase, entity, fields, condition, *, optional_fields=()):
-        if entity == odata.UNF_SKU:
+        if entity == UNF_SKU:
             assert keys[4] not in condition
             return register
         return cards
 
-    monkeypatch.setattr(odata, "read_rows", read_rows)
+    monkeypatch.setattr(odata_client, "read_rows", read_rows)
     profile = load_profile(
         {
-            "entity": odata.UNF_CATALOG,
+            "entity": UNF_CATALOG,
             "filter": "IsWeighted eq true",
             "name": "Description",
             "price": "Price",
@@ -514,7 +545,7 @@ def test_sku_report_distinguishes_missing_variants_and_ambiguous(monkeypatch):
         }
     )
     infobase = Infobase("http://127.0.0.1", "test", "u", "p")
-    with pytest.raises(odata.CatalogValidationError) as error:
+    with pytest.raises(CatalogValidationError) as error:
         asyncio.run(read_catalog(infobase, profile))
     assert {
         (issue.product, issue.code, issue.action) for issue in error.value.issues
@@ -551,7 +582,7 @@ def test_exclusions_are_not_validated_or_counted_as_skips(monkeypatch):
             },
         ]
 
-    monkeypatch.setattr(odata, "read_rows", read_rows)
+    monkeypatch.setattr(odata_client, "read_rows", read_rows)
     profile = load_profile(
         {
             "entity": "Catalog_Goods",
@@ -566,7 +597,7 @@ def test_exclusions_are_not_validated_or_counted_as_skips(monkeypatch):
     infobase = Infobase("http://127.0.0.1", "test", "u", "p")
     result = asyncio.run(read_catalog(infobase, profile))
 
-    assert result.products == [odata.Product(5, 12, "Новый товар", 800)]
+    assert result.products == [Product(5, 12, "Новый товар", 800)]
     assert result.skipped == []
     assert result.excluded == ("Исключённый товар",)
     assert result.inactive_exclusions == 1
@@ -589,12 +620,12 @@ def test_optional_label_fields_keep_missing_distinct_from_explicit_clear():
     row = {"PLU": 7, "Code": 12, "Description": "Яблоки", "Price": "8.00"}
     configured = {**row, "LabelText": "Состав", "ShelfLife": 2}
     cleared = {**row, "LabelText": None, "ShelfLife": 0}
-    result = odata.validate_products(profile, [("", configured)], {}, {}, set())
-    assert result.products == [odata.Product(7, 12, "Яблоки", 800, 60, "Состав")]
-    result = odata.validate_products(profile, [("", cleared)], {}, {}, set())
-    assert result.products == [odata.Product(7, 12, "Яблоки", 800, 0, "")]
-    result = odata.validate_products(profile, [("", row)], {}, {}, set())
-    assert result.products == [odata.Product(7, 12, "Яблоки", 800)]
+    result = validate_products(profile, [("", configured)], {}, {}, set())
+    assert result.products == [Product(7, 12, "Яблоки", 800, 60, "Состав")]
+    result = validate_products(profile, [("", cleared)], {}, {}, set())
+    assert result.products == [Product(7, 12, "Яблоки", 800, 0, "")]
+    result = validate_products(profile, [("", row)], {}, {}, set())
+    assert result.products == [Product(7, 12, "Яблоки", 800)]
 
 
 @pytest.mark.parametrize(
@@ -608,10 +639,8 @@ def test_assignment_skip_ignores_display_label(code):
         sku_as_plu=True,
         product_key="Ref_Key",
     )
-    skipped = odata.CatalogIssue(
-        code, "Назначение", "Нет кода", "Сыр", "a", action="skip"
-    )
-    result = odata.validate_products(
+    skipped = CatalogIssue(code, "Назначение", "Нет кода", "Сыр", "a", action="skip")
+    result = validate_products(
         profile,
         [("a", {"Description": "Сыр"}), ("b", {"Description": "Чай", "Price": 8})],
         {"b": (2, 3)},
@@ -619,15 +648,15 @@ def test_assignment_skip_ignores_display_label(code):
         set(),
         issues=[skipped],
     )
-    assert result.products == [odata.Product(2, 3, "Чай", 800)]
+    assert result.products == [Product(2, 3, "Чай", 800)]
     assert result.issues == (skipped,)
 
 
 def test_price_error_ignores_display_label_and_does_not_hide_other_errors():
     profile = profile_for_price("external", upload_zero_price=False, skip_missing=True)
-    issue = odata.CatalogIssue("price_ambiguous", "Стоимость", "Две цены", "Чай", "a")
-    with pytest.raises(odata.CatalogValidationError) as error:
-        odata.validate_products(
+    issue = CatalogIssue("price_ambiguous", "Стоимость", "Две цены", "Чай", "a")
+    with pytest.raises(CatalogValidationError) as error:
+        validate_products(
             profile,
             [("a", {"Description": "Чай", "PLU": 1, "Code": -1})],
             {},
@@ -650,8 +679,8 @@ def test_price_skip_preserves_blocking_errors_and_warnings():
         shelf_life_unit="months",
     )
     row = {"Description": "Я" * 60, "PLU": 1, "Code": -1, "Life": 2}
-    with pytest.raises(odata.CatalogValidationError) as error:
-        odata.validate_products(profile, [("a", row)], {}, {}, set())
+    with pytest.raises(CatalogValidationError) as error:
+        validate_products(profile, [("a", row)], {}, {}, set())
     assert [(item.code, item.action) for item in error.value.issues] == [
         ("item_code_invalid", "block"),
         ("name_shortened", "warning"),
@@ -667,8 +696,8 @@ def test_one_report_collects_multiple_bad_fields_and_duplicate_identifiers():
         ("two", {"PLU": 8, "Code": "", "Description": "Груши", "Price": "-2"}),
         ("three", {"PLU": 9, "Code": 12, "Description": "🧀", "Price": "9.00"}),
     ]
-    with pytest.raises(odata.CatalogValidationError) as error:
-        odata.validate_products(profile, entries, {}, {}, set())
+    with pytest.raises(CatalogValidationError) as error:
+        validate_products(profile, entries, {}, {}, set())
     assert {(item.field, item.code) for item in error.value.issues} == {
         ("Код для этикетки", "item_code_invalid"),
         ("Цена за кг", "price_invalid"),
@@ -696,7 +725,7 @@ def test_group_selection_reads_nested_products_from_odata():
         for key, owner, name in (
             (parent, None, "Фрукты"),
             (child, parent, "Яблоки"),
-            (other, odata.EMPTY_GUID, "Овощи"),
+            (other, EMPTY_GUID, "Овощи"),
         )
     ]
     products = [
@@ -754,10 +783,8 @@ def test_group_selection_reads_nested_products_from_odata():
             async with Infobase(
                 f"http://127.0.0.1:{server.server_port}", "test", "u", "p"
             ) as ib:
-                directory = await odata.read_product_groups(
-                    ib, profile.entity, profile.name
-                )
-                assert odata.product_group_paths(directory)[child] == "Фрукты / Яблоки"
+                directory = await read_product_groups(ib, profile.entity, profile.name)
+                assert product_group_paths(directory)[child] == "Фрукты / Яблоки"
                 direct = await read_catalog(ib, profile)
                 assert [item.name for item in direct.products] == ["Киви"]
                 nested = await read_catalog(
@@ -778,11 +805,11 @@ def test_group_selection_reads_nested_products_from_odata():
 
 def test_group_directory_rejects_parent_cycles() -> None:
     groups = [
-        odata.ProductGroup("parent", "Верхняя", "child"),
-        odata.ProductGroup("child", "Вложенная", "parent"),
+        ProductGroup("parent", "Верхняя", "child"),
+        ProductGroup("child", "Вложенная", "parent"),
     ]
     with pytest.raises(ValueError, match="циклическую иерархию"):
-        odata.resolve_groups(groups, ("parent",), True)
+        resolve_groups(groups, ("parent",), True)
 
 
 def read_latest_price(
@@ -800,11 +827,13 @@ def read_latest_price(
     async def read_rows(infobase, entity, fields, odata_filter, *, optional_fields=()):
         return rows
 
-    monkeypatch.setattr(odata, "read_rows", read_rows)
+    monkeypatch.setattr(odata_client, "read_rows", read_rows)
     source = Prices("Prices", "Номенклатура_Key", "Цена", None, "Period")
     prices, wrong_units = asyncio.run(
-        odata.read_prices(
-            Infobase("http://127.0.0.1", "test", "u", "p"),
+        read_prices(
+            ODataSource(
+                Infobase("http://127.0.0.1", "test", "u", "p"), odata_client.read_rows
+            ),
             source,
             {"product": "Яблоки"},
             timezone=timezone,
@@ -829,12 +858,12 @@ def test_naive_price_without_source_timezone_has_actionable_error(monkeypatch) -
 def test_offset_aware_price_is_normalized_to_utc_without_source_timezone(
     monkeypatch,
 ) -> None:
-    assert odata.price_period("2024-01-01T15:00:00+03:00") == datetime(
-        2024, 1, 1, 12, 0, tzinfo=UTC
-    )
-    assert odata.price_period("2024-01-01T12:00:00Z") == datetime(
-        2024, 1, 1, 12, 0, tzinfo=UTC
-    )
+    assert price_period(
+        "2024-01-01T15:00:00+03:00", timezone=None, zone_for=iana_timezone
+    ) == datetime(2024, 1, 1, 12, 0, tzinfo=UTC)
+    assert price_period(
+        "2024-01-01T12:00:00Z", timezone=None, zone_for=iana_timezone
+    ) == datetime(2024, 1, 1, 12, 0, tzinfo=UTC)
     cutoff = datetime(2024, 1, 1, 12, 0, tzinfo=UTC)
     assert (
         read_latest_price(
@@ -1269,7 +1298,7 @@ def test_missing_metadata_is_classified_only_at_lookup():
     missing = AsyncMock()
     missing.entity_type_for_set.side_effect = KeyError("PRIVATE")
     with pytest.raises(ValueError, match="метаданных") as failure:
-        asyncio.run(odata.read_rows(missing, "Goods", ["Code"], None))
+        asyncio.run(odata_client.read_rows(missing, "Goods", ["Code"], None))
     assert "PRIVATE" not in str(failure.value)
 
 
@@ -1277,7 +1306,7 @@ def test_odata_decoder_error_hides_server_payload():
     source = AsyncMock()
     source.entity_type_for_set.side_effect = ValueError("PRIVATE")
     with pytest.raises(ValueError, match="разобрать ответ") as failure:
-        asyncio.run(odata.read_rows(source, "Goods", ["Code"], None))
+        asyncio.run(odata_client.read_rows(source, "Goods", ["Code"], None))
     assert "PRIVATE" not in jobs.describe_error(failure.value)
 
 
@@ -1295,16 +1324,16 @@ def test_source_label_prefers_title_then_id_or_default_without_endpoint() -> Non
         "PASSWORD",
         title="Розничная",
     )
-    assert jobs.source_label(named, "branch") == "Розничная"
-    assert jobs.source_label(unnamed, "branch") == "branch"
-    assert jobs.source_label(unnamed) == "1С"
+    assert source_label(named, "branch") == "Розничная"
+    assert source_label(unnamed, "branch") == "branch"
+    assert source_label(unnamed) == "1С"
     unsafe = replace(unnamed, title="https://login:secret@example.org/store")
-    assert jobs.source_label(unsafe, "branch") == "branch"
-    assert jobs.source_diagnostic_label(unsafe, "https://example.org/store") == "1С"
+    assert source_label(unsafe, "branch") == "branch"
+    assert source_diagnostic_label(unsafe, "https://example.org/store") == "1С"
     for label in (
-        jobs.source_label(named, "branch"),
-        jobs.source_label(unnamed, "branch"),
-        jobs.source_label(unnamed),
+        source_label(named, "branch"),
+        source_label(unnamed, "branch"),
+        source_label(unnamed),
     ):
         assert "secret.example" not in label
         assert "publication" not in label
@@ -1343,7 +1372,7 @@ def validate_price(profile, *, inline_price=ABSENT_PRICE, external_price=ABSENT_
     if inline_price is not ABSENT_PRICE:
         row["Price"] = inline_price
     prices = {} if external_price is ABSENT_PRICE else {"product": external_price}
-    return odata.validate_products(profile, [("product", row)], {}, prices, set())
+    return validate_products(profile, [("product", row)], {}, prices, set())
 
 
 def test_upload_zero_price_is_an_opt_in_profile_boolean() -> None:
@@ -1391,11 +1420,11 @@ def test_zero_summary_distinguishes_explicit_and_substituted_price():
         profile_for_price("inline", upload_zero_price=False),
         missing_price=MissingPrice.ZERO,
     )
-    entries: list[tuple[str, odata.Row]] = [
+    entries: list[tuple[str, Row]] = [
         ("one", {"PLU": 5, "Code": 12, "Description": "Яблоки", "Price": None}),
         ("two", {"PLU": 6, "Code": 13, "Description": "Груши", "Price": "0.00"}),
     ]
-    result = odata.validate_products(profile, entries, {}, {}, set())
+    result = validate_products(profile, entries, {}, {}, set())
     summary = result.summary
     assert result.zero_price_count == 2
     assert summary.explicit_zeros == summary.substituted_zeros == 1
@@ -1408,12 +1437,12 @@ def test_skip_missing_inline_price_keeps_priced_products() -> None:
         profile_for_price("inline", upload_zero_price=False),
         missing_price=MissingPrice.SKIP,
     )
-    entries: list[tuple[str, odata.Row]] = [
+    entries: list[tuple[str, Row]] = [
         ("one", {"PLU": 5, "Code": 12, "Description": "Яблоки", "Price": None}),
         ("two", {"PLU": 6, "Code": 13, "Description": "Груши", "Price": "80.00"}),
     ]
-    result = odata.validate_products(profile, entries, {}, {}, set())
-    assert result.products == [odata.Product(6, 13, "Груши", 8000)]
+    result = validate_products(profile, entries, {}, {}, set())
+    assert result.products == [Product(6, 13, "Груши", 8000)]
     assert result.skipped == ["ПЛУ 5 «Яблоки»: не указана цена за кг"]
     assert "ПЛУ 5" in result.summary.skipped[0]
 
@@ -1461,7 +1490,7 @@ def test_upload_zero_price_price_matrix(
         result = validate_price(
             profile, inline_price=inline_price, external_price=external_price
         )
-        assert result.products == [odata.Product(5, 12, "Яблоки", 0)]
+        assert result.products == [Product(5, 12, "Яблоки", 0)]
         assert result.skipped == []
     else:
         with pytest.raises(ValueError, match=expected):
@@ -1474,18 +1503,18 @@ def test_upload_zero_price_keeps_wrong_unit_as_error_or_skip() -> None:
     row = {"PLU": 5, "Code": 12, "Description": "Яблоки"}
     profile = profile_for_price("external", upload_zero_price=True)
     with pytest.raises(ValueError, match="не за килограмм"):
-        odata.validate_products(
+        validate_products(
             profile, [("product", row)], {}, {"product": 150}, {"product"}
         )
     skip_profile = profile_for_price(
         "external", upload_zero_price=True, skip_missing=True
     )
-    result = odata.validate_products(
+    result = validate_products(
         skip_profile,
         [("product", row), ("other", {"PLU": 6, "Code": 13, "Description": "Груши"})],
         {},
         {"product": 150, "other": "80.00"},
         {"product"},
     )
-    assert result.products == [odata.Product(6, 13, "Груши", 8000)]
+    assert result.products == [Product(6, 13, "Груши", 8000)]
     assert result.skipped == ["ПЛУ 5 «Яблоки»: цена указана не за килограмм"]

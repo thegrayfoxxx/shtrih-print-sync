@@ -1,12 +1,7 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from ..domain.schema import (
-    UNF_CATALOG,
-    UNF_PRICES,
-    UNF_SKU,
-    PublishedSchema,
-)
+from ..domain.schema import UNF_CATALOG, UNF_PRICES, UNF_SKU, PublishedSchema
 from ..domain.settings import MAPPING_PRICE_FIELDS, MAPPING_TECHNICAL_FIELDS
 from .mapping import (
     OPTIONAL_MAPPING_FIELDS,

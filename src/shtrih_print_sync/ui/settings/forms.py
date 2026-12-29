@@ -1,6 +1,7 @@
 """Настройки источника, профилей и весов внутри главного окна."""
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 from PySide6.QtCore import Qt
@@ -15,10 +16,32 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ...icons import icon_button
-from ...settings_map import (
-    ScaleMapCheckStatus,
-)
+from ...application.settings_service import SettingsService
+from ...infrastructure.jobs import SecretReader
+from ..widgets.icons import icon_button
+from .settings_map import ScaleMapCheckStatus
+
+
+@dataclass(frozen=True, slots=True)
+class PanelContext:
+    """Общие данные и действия редакторов источников, ассортимента и весов."""
+
+    service: SettingsService
+    persist: Callable[..., None]
+    saved: Callable[[str], None]
+    confirm_removal: Callable[[str], bool]
+    set_error: Callable[[QLabel, str], None]
+    update_actions_enabled: Callable[[], None]
+    mark_form_edited: Callable[[str], None]
+    form_open: Callable[[], bool]
+    snapshot_secrets: Callable[[], SecretReader]
+    start_read: Callable[..., None]
+    record_check: Callable[..., None]
+    update_setup_route: Callable[[], None]
+    profile_title: Callable[[str], str]
+    edited_forms: set[str]
+    status: QLabel
+    dialog_parent: QWidget
 
 
 class FormTools:

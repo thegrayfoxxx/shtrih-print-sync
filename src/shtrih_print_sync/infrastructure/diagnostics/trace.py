@@ -14,7 +14,8 @@ from uuid import uuid4
 
 from filelock import FileLock, Timeout
 
-from .diagnostic_settings import LogSettings, load_log_settings
+from ...presentation.diagnostics import render_records, render_report
+from .settings import LogSettings, load_log_settings
 
 MIB = 1024 * 1024
 SEGMENT_BYTES = 8 * MIB
@@ -267,97 +268,6 @@ class _StoreHandler(logging.Handler):
             pass
 
 
-def _render_event(event: dict[str, object]) -> str:
-    level = event.get("level", "INFO")
-    elapsed = event.get("elapsed_ms", 0)
-    message = event.get("message", "")
-    plu = event.get("plu")
-    product = f"ПЛУ {plu} · " if plu is not None else ""
-    return f"[{level}] +{elapsed} мс · {product}{message}"
-
-
-def _event_seq(record: dict[str, object]) -> int:
-    value = record.get("seq")
-    return value if isinstance(value, int) else 0
-
-
-def _render_report(
-    op: str,
-    start: dict[str, object] | None,
-    end: dict[str, object] | None,
-    events: list[dict[str, object]],
-    notes: list[str],
-) -> str:
-    ts = start.get("ts") if start else None
-    if ts is None and events:
-        ts = events[0].get("ts")
-    lines = [f"Операция {op}" + (f" · {ts}" if ts else "")]
-    action = start.get("action") if start else None
-    lines.append(f"Действие: {action if action else '(не сохранилось)'}")
-    if start and start.get("channel"):
-        lines.append(f"Канал: {start['channel']}")
-    level = start.get("level") if start else None
-    if start is not None and level:
-        budget = start.get("max_mib")
-        suffix = f" · Бюджет: {budget} МиБ" if budget is not None else ""
-        lines.append(f"Уровень: {level}{suffix}")
-    if end:
-        lines.append(f"Длительность: {end.get('duration_ms', 0)} мс")
-        lines.append(
-            f"События: {end.get('events', len(events))} · "
-            f"Предупреждений: {end.get('warnings', 0)} · "
-            f"Ошибок: {end.get('errors', 0)}"
-        )
-    else:
-        lines.append("Длительность: (не сохранилось)")
-        lines.append(f"События: {len(events)}")
-    lines.extend(_render_event(event) for event in events)
-    if end and end.get("ts"):
-        lines.append(f"Завершение: {end['ts']}")
-    if notes:
-        lines.extend(f"Сохранность: {note}" for note in notes)
-    elif start is not None and end is not None and end.get("ts"):
-        lines.append("Сохранность: полная (начало и конец записи найдены).")
-    return "\n".join(lines)
-
-
-def _render_records(
-    op: str,
-    records: list[dict[str, object]],
-    *,
-    fallback: str | None = None,
-) -> str:
-    if not records:
-        return fallback or (
-            f"Отчёт операции {op} недоступен: срок хранения истёк "
-            "или файлы диагностики удалены."
-        )
-    start = next((record for record in records if record.get("type") == "start"), None)
-    end = next((record for record in records if record.get("type") == "end"), None)
-    events = [record for record in records if record.get("type") == "event"]
-    events.sort(key=_event_seq)
-    notes: list[str] = []
-    if start is None:
-        notes.append("начало операции не сохранилось: часть журнала удалена ротацией.")
-    if end is None:
-        notes.append(
-            "завершение операции не сохранилось: операция ещё выполняется "
-            "или журнал удалён."
-        )
-    expected = end.get("events") if end else None
-    if isinstance(expected, int) and len(events) < expected:
-        notes.append(
-            f"часть событий удалена ротацией: сохранилось {len(events)} из {expected}."
-        )
-    elif not isinstance(expected, int):
-        seqs = [seq for record in events if (seq := _event_seq(record))]
-        if seqs:
-            missing = max(seqs) - len(set(seqs))
-            if missing > 0:
-                notes.append(f"часть событий удалена ротацией: не хватает {missing}.")
-    return _render_report(op, start, end, events, notes)
-
-
 class Trace:
     """Один сеанс диагностики. Передавайте только постоянные подписи и числа."""
 
@@ -388,7 +298,8 @@ class Trace:
         except Exception:
             self._store = None
         self._logger = logging.Logger(
-            f"shtrih_print_sync.diagnostics.{self._id}", level=self._level_value
+            f"shtrih_print_sync.infrastructure.diagnostics.trace.{self._id}",
+            level=self._level_value,
         )
         self._logger.propagate = False
         self._handler = (
@@ -508,7 +419,7 @@ class Trace:
         return f"trace:{self._id}"
 
     def _render_current(self) -> str:
-        fallback = _render_report(
+        fallback = render_report(
             self._id,
             self._start_record,
             self._end_record,
@@ -519,7 +430,7 @@ class Trace:
             records = _operation_records(self._directory, self._id)
         except Exception:
             return fallback
-        return _render_records(self._id, records, fallback=fallback)
+        return render_records(self._id, records, fallback=fallback)
 
     @property
     def report(self) -> str:
@@ -567,7 +478,7 @@ def resolve_reports(directory: Path, stored_reports: Iterable[str]) -> dict[str,
         if op is None:
             resolved[stored] = stored
         elif op:
-            resolved[stored] = _render_records(op, records[op])
+            resolved[stored] = render_records(op, records[op])
         else:
             resolved[stored] = "Отчёт недоступен: в ссылке не указан номер операции."
     return resolved

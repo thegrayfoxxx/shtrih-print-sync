@@ -16,13 +16,37 @@ from shtrih_print_sdk import (
     ResponseTimeoutError,
 )
 
-from shtrih_print_sync import jobs
-from shtrih_print_sync import scale as scale_module
-from shtrih_print_sync.application.results import PreparationError
-from shtrih_print_sync.catalog import CatalogResult, Product
-from shtrih_print_sync.config import Profile, Scale, ScaleTransport, Settings, Source
-from shtrih_print_sync.diagnostics import resolve_report
-from shtrih_print_sync.presentation.formatting import format_write_plan
+from shtrih_print_sync.application.exchange import UNPROCESSED_MESSAGE
+from shtrih_print_sync.application.results import (
+    PreparationError,
+    ScalePlanOutcome,
+    ScaleProgress,
+)
+from shtrih_print_sync.domain.catalog import CatalogResult, Product
+from shtrih_print_sync.domain.settings import (
+    Profile,
+    Scale,
+    ScaleTransport,
+    Settings,
+    Source,
+)
+from shtrih_print_sync.infrastructure import jobs
+from shtrih_print_sync.infrastructure.diagnostics.trace import resolve_report
+from shtrih_print_sync.infrastructure.scales import client as scale_client
+from shtrih_print_sync.infrastructure.scales.client import ScaleError
+from shtrih_print_sync.infrastructure.scales.descriptions import write_descriptions
+from shtrih_print_sync.infrastructure.scales.preflight import plan_scale
+from shtrih_print_sync.infrastructure.scales.records import planned_product
+from shtrih_print_sync.infrastructure.scales.upload import (
+    UploadError,
+    upload_scale,
+    upload_scale_batch,
+)
+from shtrih_print_sync.presentation.formatting import (
+    format_write_plan,
+    profile_price_kind_title,
+    profile_source_title,
+)
 
 DEVICE = Scale("Весы", "127.0.0.1", 1111, 0, "unused", "retail")
 SOURCE = Source("http://127.0.0.1", "base", "USER", "PASSWORD")
@@ -52,12 +76,10 @@ def test_partial_message_block_reports_acknowledged_line_count():
         )
     )
     with pytest.raises(
-        scale_module.ScaleError,
+        ScaleError,
         match=r"не подтверждена строка описания 2.*принято: 1 из 3",
     ):
-        scale_module.write_descriptions(
-            client, lines, batch=True, verify=False, trace=None
-        )
+        write_descriptions(client, lines, batch=True, verify=False, trace=None)
     client.upload_messages.assert_called_once_with(lines, verify=False)
 
 
@@ -165,32 +187,29 @@ def test_shared_message_blocks_plan_and_both_upload_modes(monkeypatch, descripti
         Product(2, 102, "Молоко", 9000, description=None),
     ]
     fake = FakeScale(
-        replace(scale_module.planned_product(product), message_number=1)
-        for product in products
+        replace(planned_product(product), message_number=1) for product in products
     )
     fake.messages[1, 1] = "Прежний состав"
-    monkeypatch.setattr(scale_module, "open_scale", lambda *_: nullcontext(fake))
+    monkeypatch.setattr(scale_client, "open_scale", lambda *_: nullcontext(fake))
     device = replace(DEVICE, fast_load=True, upload_descriptions=True)
-    plan = scale_module.plan_scale(device, "1234", products)
+    plan = plan_scale(device, "1234", products)
     assert [entry.status for entry in plan] == ["conflict", "unchanged"]
     assert "отдельная ячейка" in plan[0].reason
-    for upload in (scale_module.upload_scale, scale_module.upload_scale_batch):
-        with pytest.raises(scale_module.UploadError, match="отдельная ячейка") as exc:
+    for upload in (upload_scale, upload_scale_batch):
+        with pytest.raises(UploadError, match="отдельная ячейка") as exc:
             upload(device, "1234", products)
         assert exc.value.result.not_sent == 2
     assert fake.events == []
     assert fake.messages == {(1, 1): "Прежний состав"}
 
 
-@pytest.mark.parametrize(
-    "upload", [scale_module.upload_scale, scale_module.upload_scale_batch]
-)
+@pytest.mark.parametrize("upload", [upload_scale, upload_scale_batch])
 def test_message_timeout_reopens_session_before_writing(monkeypatch, upload):
     first, second = FakeScale(), FakeScale()
     first.read_message_line = Mock(side_effect=ResponseTimeoutError())
     clients = iter([first, second])
     monkeypatch.setattr(
-        scale_module, "open_scale", lambda *_: nullcontext(next(clients))
+        scale_client, "open_scale", lambda *_: nullcontext(next(clients))
     )
     device = replace(DEVICE, upload_descriptions=True, udp_read_retries=1)
     product = Product(1, 101, "Сыр", 12000, description="Состав")
@@ -214,14 +233,14 @@ def test_message_timeout_reopens_session_before_writing(monkeypatch, upload):
 def test_absent_codes_depend_on_command(monkeypatch, command, code, absent):
     fake = FakeScale()
     monkeypatch.setattr(fake, command, Mock(side_effect=DeviceError(command, code)))
-    monkeypatch.setattr(scale_module, "open_scale", lambda *_: nullcontext(fake))
+    monkeypatch.setattr(scale_client, "open_scale", lambda *_: nullcontext(fake))
     products = [Product(1, 101, "Сыр", 12000)]
     device = replace(DEVICE, verify_item_code=True)
     if absent:
-        assert scale_module.plan_scale(device, "1234", products)[0].status == "new"
+        assert plan_scale(device, "1234", products)[0].status == "new"
     else:
-        with pytest.raises(scale_module.ScaleError, match=f"код {code}"):
-            scale_module.plan_scale(device, "1234", products)
+        with pytest.raises(ScaleError, match=f"код {code}"):
+            plan_scale(device, "1234", products)
     assert not fake.events
 
 
@@ -237,7 +256,7 @@ def test_counts_only_actual_changes(
 ):
     product = Product(1, 101, "Сыр", 12000, description="Состав")
     previous = replace(
-        scale_module.planned_product(product),
+        planned_product(product),
         message_number=1,
         price_minor=11000 if plu_change else 12000,
     )
@@ -249,14 +268,14 @@ def test_counts_only_actual_changes(
     )
     if not text_change:
         fake.messages[1, 1] = "Состав"
-    monkeypatch.setattr(scale_module, "open_scale", lambda *_: nullcontext(fake))
+    monkeypatch.setattr(scale_client, "open_scale", lambda *_: nullcontext(fake))
     device = replace(
         DEVICE,
         upload_descriptions=True,
         verify_plu=verify_plu,
         verify_messages=verify_messages,
     )
-    upload = scale_module.upload_scale_batch if batch else scale_module.upload_scale
+    upload = upload_scale_batch if batch else upload_scale
     result = upload(device, "30", [product])
     changed = plu_change or text_change
     accepted = (plu_change and not verify_plu) or (text_change and not verify_messages)
@@ -321,8 +340,8 @@ def test_mixed_verification_counts_only_changed_parts(tmp_path, monkeypatch, bat
     ]
     fake = FakeScale(
         [
-            replace(scale_module.planned_product(products[0]), message_number=1),
-            scale_module.planned_product(products[2]),
+            replace(planned_product(products[0]), message_number=1),
+            planned_product(products[2]),
         ]
     )
     device = replace(
@@ -346,11 +365,9 @@ def test_incomplete_or_duplicate_plu_status_is_not_success(monkeypatch, missing)
     fake.upload_catalog_blocks = Mock(
         return_value=SimpleNamespace(entries=(first,) if missing else (first, first))
     )
-    monkeypatch.setattr(scale_module, "open_scale", lambda *_: nullcontext(fake))
-    with pytest.raises(
-        scale_module.UploadError, match="результатов записи ПЛУ"
-    ) as error:
-        scale_module.upload_scale_batch(
+    monkeypatch.setattr(scale_client, "open_scale", lambda *_: nullcontext(fake))
+    with pytest.raises(UploadError, match="результатов записи ПЛУ") as error:
+        upload_scale_batch(
             DEVICE, "30", [Product(1, 101, "Сыр", 12000), Product(2, 102, "Сок", 9000)]
         )
     result = error.value.result
@@ -362,10 +379,10 @@ def test_incomplete_or_duplicate_plu_status_is_not_success(monkeypatch, missing)
 def test_sequential_timeout_on_second_message_line(monkeypatch):
     fake = FakeScale()
     fake.write_message_line = Mock(side_effect=[None, ResponseTimeoutError()])
-    monkeypatch.setattr(scale_module, "open_scale", lambda *_: nullcontext(fake))
+    monkeypatch.setattr(scale_client, "open_scale", lambda *_: nullcontext(fake))
     device = replace(DEVICE, upload_descriptions=True, verify_messages=False)
-    with pytest.raises(scale_module.UploadError) as error:
-        scale_module.upload_scale(
+    with pytest.raises(UploadError) as error:
+        upload_scale(
             device, "30", [Product(1, 101, "Сыр", 12000, description="Состав\nМолоко")]
         )
     result = error.value.result
@@ -380,14 +397,14 @@ def test_write_plan_lists_conflicts_and_changes_without_writing(tmp_path, monkey
     fake = FakeScale(
         [
             ExtendedPlu(number=2, item_code=102, name="Товар 2", price_minor=11900),
-            scale_module.planned_product(products[2]),
+            planned_product(products[2]),
             ExtendedPlu(number=4, item_code=204, name="Чужой товар", price_minor=9000),
             ExtendedPlu(number=7, item_code=105, name="Чужой товар", price_minor=9000),
         ],
         capacity=5,
     )
     saved = fake.records.copy()
-    monkeypatch.setattr(scale_module, "open_scale", lambda *_: nullcontext(fake))
+    monkeypatch.setattr(scale_client, "open_scale", lambda *_: nullcontext(fake))
     monkeypatch.setattr(jobs, "operation_lock", lambda _name: nullcontext())
 
     async def prepare(settings, keys, get_secret, *, trace):
@@ -439,7 +456,7 @@ def test_write_plan_includes_source_assortment_and_price_kind_context(
     )
     device = replace(DEVICE, profile="retail")
     fake = FakeScale()
-    monkeypatch.setattr(scale_module, "open_scale", lambda *_: nullcontext(fake))
+    monkeypatch.setattr(scale_client, "open_scale", lambda *_: nullcontext(fake))
     monkeypatch.setattr(jobs, "operation_lock", lambda _name: nullcontext())
 
     async def prepare(settings, keys, get_secret, *, trace):
@@ -506,7 +523,7 @@ def test_write_plan_preparation_failure_keeps_source_and_assortment_context(
 
 
 def test_format_write_plan_omits_uuid_price_kind_from_direct_outcome():
-    outcome = jobs.ScalePlanOutcome(
+    outcome = ScalePlanOutcome(
         "scale",
         "Весы",
         source_title="Основная 1С",
@@ -531,8 +548,8 @@ def test_plan_source_title_uses_source_id_or_default_without_endpoint():
     branch_settings = Settings({"branch": source}, {"retail": profile}, {})
     default_settings = Settings({"default": source}, {"retail": PROFILE}, {})
 
-    assert jobs.profile_source_title(branch_settings, "retail") == "branch"
-    assert jobs.profile_source_title(default_settings, "retail") == "1С"
+    assert profile_source_title(branch_settings, "retail") == "branch"
+    assert profile_source_title(default_settings, "retail") == "1С"
 
 
 @pytest.mark.parametrize(
@@ -551,7 +568,7 @@ def test_plan_price_kind_title_omits_missing_and_uuid_values(
 ):
     profile = replace(PROFILE, price_kind_title=price_kind_title)
     settings = Settings({"default": SOURCE}, {"retail": profile}, {})
-    assert jobs.profile_price_kind_title(settings, "retail") == expected
+    assert profile_price_kind_title(settings, "retail") == expected
 
 
 def test_write_plan_timeout_is_not_returned_as_a_complete_plan(monkeypatch):
@@ -562,9 +579,9 @@ def test_write_plan_timeout_is_not_returned_as_a_complete_plan(monkeypatch):
             return super().read_extended_plu(plu)
 
     fake = OfflineDuringRead()
-    monkeypatch.setattr(scale_module, "open_scale", lambda *_: nullcontext(fake))
-    with pytest.raises(scale_module.ScaleError, match="Истекло время ожидания"):
-        scale_module.plan_scale(
+    monkeypatch.setattr(scale_client, "open_scale", lambda *_: nullcontext(fake))
+    with pytest.raises(ScaleError, match="Истекло время ожидания"):
+        plan_scale(
             replace(DEVICE, udp_read_retries=0, fast_load=True),
             "1234",
             [Product(1, 101, "Яблоки", 12900), Product(2, 102, "Груши", 11900)],
@@ -584,7 +601,7 @@ def _run_scales(
     action="sync",
     stop_requested=None,
 ):
-    monkeypatch.setattr(scale_module, "open_scale", lambda *_: nullcontext(fake))
+    monkeypatch.setattr(scale_client, "open_scale", lambda *_: nullcontext(fake))
     monkeypatch.setattr(jobs, "operation_lock", lambda _name: nullcontext())
     outcomes = []
     settings = Settings({"default": SOURCE}, {"retail": PROFILE}, {"scale": device})
@@ -656,7 +673,7 @@ def _run_scales_many(
 ):
     fakes_by_port = {device.port: fakes[key] for key, device in devices.items()}
     monkeypatch.setattr(
-        scale_module,
+        scale_client,
         "open_scale",
         lambda scale, _password: nullcontext(fakes_by_port[scale.port]),
     )
@@ -930,12 +947,12 @@ def test_lost_fast_load_reply_triggers_recovery(monkeypatch, recovery_fails):
     recovery = DisconnectedScale() if recovery_fails else FakeScale()
     clients = iter([initial, recovery])
     monkeypatch.setattr(
-        scale_module, "open_scale", lambda *_: nullcontext(next(clients))
+        scale_client, "open_scale", lambda *_: nullcontext(next(clients))
     )
     device = replace(DEVICE, batch_upload=True, fast_load=True)
 
-    with pytest.raises(scale_module.ScaleError) as raised:
-        scale_module.upload_scale_batch(device, "1234", [Product(1, 10, "Товар", 100)])
+    with pytest.raises(ScaleError) as raised:
+        upload_scale_batch(device, "1234", [Product(1, 10, "Товар", 100)])
 
     assert "Включение режима быстрой загрузки" in str(raised.value)
     assert ("нажмите «Отмена»" in str(raised.value)) == recovery_fails
@@ -1053,7 +1070,7 @@ def test_scale_progress_reports_stages_and_confirmed_count(tmp_path, monkeypatch
     )
 
     assert outcome.ok
-    assert all(isinstance(event, jobs.ScaleProgress) for event in events)
+    assert all(isinstance(event, ScaleProgress) for event in events)
     assert {(event.key, event.index, event.total) for event in events} == {
         ("scale", 1, 1)
     }
@@ -1162,7 +1179,7 @@ def test_stop_during_write_finishes_current_scale_and_skips_following(
     assert not second_outcome.ok
     assert second_outcome.unprocessed
     assert not second_outcome.partial
-    assert second_outcome.message == jobs.UNPROCESSED_MESSAGE
+    assert second_outcome.message == UNPROCESSED_MESSAGE
     assert second_outcome.diagnostics == ""
     assert {event.key for event in progress} == {"first"}
     assert all("Вторые весы" not in message for message in messages)
@@ -1211,7 +1228,7 @@ def test_stop_from_scale_progress_finishes_current_scale(
     assert second.events == [] and second.writes == [] and second.records == {}
     assert not second_outcome.ok
     assert second_outcome.unprocessed
-    assert second_outcome.message == jobs.UNPROCESSED_MESSAGE
+    assert second_outcome.message == UNPROCESSED_MESSAGE
 
 
 def test_stop_before_first_scale_marks_all_keys_unprocessed(tmp_path, monkeypatch):
@@ -1243,7 +1260,7 @@ def test_stop_before_first_scale_marks_all_keys_unprocessed(tmp_path, monkeypatc
         assert not outcome.ok
         assert outcome.unprocessed
         assert not outcome.partial
-        assert outcome.message == jobs.UNPROCESSED_MESSAGE
+        assert outcome.message == UNPROCESSED_MESSAGE
         assert outcome.diagnostics == ""
     assert first.events == second.events == []
     assert first.plu_reads == second.plu_reads == Counter()
@@ -1374,7 +1391,7 @@ def test_two_sources_plan_and_upload_isolate_failed_source(tmp_path, monkeypatch
     def open_scale(scale, _password):
         return nullcontext(branch_fake if scale.port == 2222 else main_fake)
 
-    monkeypatch.setattr(scale_module, "open_scale", open_scale)
+    monkeypatch.setattr(scale_client, "open_scale", open_scale)
 
     def get_secret(_name):
         return "TOP-SECRET"

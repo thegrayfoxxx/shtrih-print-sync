@@ -10,12 +10,15 @@ from unittest.mock import patch
 
 import pytest
 
-from shtrih_print_sync.catalog import CatalogResult, Product
-from shtrih_print_sync.config import Scale, Settings
+from shtrih_print_sync.application.results import Outcome, OutcomeStatus
+from shtrih_print_sync.domain.catalog import CatalogResult, Product
+from shtrih_print_sync.domain.settings import Scale, Settings
+from shtrih_print_sync.infrastructure.jobs import run_scales
+from shtrih_print_sync.infrastructure.scales.client import open_scale
+from shtrih_print_sync.infrastructure.scales.preflight import plan_scale
+from shtrih_print_sync.infrastructure.scales.upload import upload_scale
 from shtrih_print_sync.infrastructure.storage.files import data_dir, operation_lock
-from shtrih_print_sync.jobs import Outcome, OutcomeStatus, run_scales
-from shtrih_print_sync.local import History
-from shtrih_print_sync.scale import open_scale, plan_scale, upload_scale
+from shtrih_print_sync.infrastructure.storage.history import History
 
 INTERRUPTED = 74
 HOST = "127.0.0.1"

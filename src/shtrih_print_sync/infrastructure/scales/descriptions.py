@@ -12,8 +12,8 @@ from shtrih_print_sdk import (
 )
 from shtrih_print_sdk import ScaleError as SDKError
 
-from ...diagnostics import Trace
 from ...domain.catalog import Product
+from ..diagnostics.trace import Trace
 from .client import PluConflict, ScaleError, ScaleReader, describe_sdk_error, scale_step
 from .records import CheckedRecord
 from .statistics import WriteLog, expected_status, record_replies

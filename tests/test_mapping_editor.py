@@ -8,20 +8,23 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QDialog
 from python_1c_odata import Infobase
 
-from shtrih_print_sync.config import normalize_mappings
-from shtrih_print_sync.mapping_editor import (
+from shtrih_print_sync.application.mapping import validate_mapping
+from shtrih_print_sync.application.mapping_sample import (
     PRICE_REGISTER_NOTE,
     SAMPLE_LIMIT,
-    MappingEditorDialog,
     MappingSample,
     MappingSampleSection,
-    format_mapping_sample,
-    sample_mapping,
-    validate_mapping,
 )
-from shtrih_print_sync.odata import UNF_CATALOG, UNF_PRICES, UNF_SKU, UNIT_CATALOG
-from shtrih_print_sync.profile_discovery import Fields, PublishedSchema, discover_schema
-from shtrih_print_sync.profile_wizard import ProfileWizard
+from shtrih_print_sync.domain.schema import Fields, PublishedSchema
+from shtrih_print_sync.infrastructure.mapping_sample import sample_mapping
+from shtrih_print_sync.infrastructure.odata.discovery import discover_schema
+from shtrih_print_sync.infrastructure.odata.prices import UNF_PRICES, UNIT_CATALOG
+from shtrih_print_sync.infrastructure.odata.products import UNF_CATALOG
+from shtrih_print_sync.infrastructure.odata.unf import UNF_SKU
+from shtrih_print_sync.infrastructure.storage.migrations import normalize_mappings
+from shtrih_print_sync.presentation.mapping_sample import format_mapping_sample
+from shtrih_print_sync.ui.editors.mapping_editor import MappingEditorDialog
+from shtrih_print_sync.ui.editors.profile_wizard import ProfileWizard
 
 RULE_ID = "11111111-1111-4111-8111-111111111111"
 CATALOG_FIELDS = {
@@ -274,7 +277,9 @@ def test_discovery_preserves_manual_price_filter(
     db.metadata["Catalog_ВидыЦен"] = dict(CATALOG_FIELDS)
     db.keys["Catalog_ВидыЦен"] = ("Ref_Key",)
     db.metadata[UNF_PRICES]["ВидЦены_Key"] = "Edm.Guid"
-    monkeypatch.setattr("shtrih_print_sync.profile_discovery.read_rows", read_kinds)
+    monkeypatch.setattr(
+        "shtrih_print_sync.infrastructure.odata.discovery.read_rows", read_kinds
+    )
     schema = asyncio.run(discover_schema(cast(Infobase, db)))
     assert schema.price_kinds == ()
     assert schema.price_kinds_available is available

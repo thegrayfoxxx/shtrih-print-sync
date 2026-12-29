@@ -2,10 +2,10 @@
 
 import pytest
 
-from shtrih_print_sync import odata
 from shtrih_print_sync.application.mapping import unf_price_problem
 from shtrih_print_sync.application.profile_draft import price_filter, split_price_filter
 from shtrih_print_sync.domain.assortment import group_selection
+from shtrih_print_sync.domain.groups import ProductGroup, product_group_paths
 from shtrih_print_sync.domain.schema import (
     UNF_PRICES,
     Fields,
@@ -13,20 +13,22 @@ from shtrih_print_sync.domain.schema import (
     PublishedSchema,
     has_product_hierarchy,
 )
+from shtrih_print_sync.infrastructure.odata import prices, products
+from shtrih_print_sync.infrastructure.odata.prices import UNF_PRICE_FIELDS, UNIT_CATALOG
 
 
 @pytest.mark.parametrize(
-    "missing", [None, *odata.UNF_PRICE_FIELDS, "Ref_Key", "Code", odata.UNIT_CATALOG]
+    "missing", [None, *UNF_PRICE_FIELDS, "Ref_Key", "Code", UNIT_CATALOG]
 )
 def test_price_requirements_match_odata(missing: str | None) -> None:
-    fields: Fields = dict.fromkeys(odata.UNF_PRICE_FIELDS)
+    fields: Fields = dict.fromkeys(UNF_PRICE_FIELDS)
     units: Fields | None = {"Ref_Key": "Edm.Guid", "Code": "Edm.String"}
-    if missing == odata.UNIT_CATALOG:
+    if missing == UNIT_CATALOG:
         units = None
     elif missing:
         fields.pop(missing, None)
         units.pop(missing, None)
-    expected = odata.unf_price_problem(odata.UNF_PRICES, fields, units)
+    expected = prices.unf_price_problem(prices.UNF_PRICES, fields, units)
     assert unf_price_problem(UNF_PRICES, fields, units) == expected
     assert bool(expected) == bool(missing)
 
@@ -40,14 +42,14 @@ def test_group_selection_matches_odata(missing: str | None) -> None:
     }
     if missing:
         del fields[missing]
-    assert has_product_hierarchy(fields) == odata.has_product_hierarchy(fields)
+    assert has_product_hierarchy(fields) == products.has_product_hierarchy(fields)
 
 
 def test_cycle_does_not_replace_saved_group_selection() -> None:
-    groups = [odata.ProductGroup("a", "А", "b"), odata.ProductGroup("b", "Б", "a")]
+    groups = [ProductGroup("a", "А", "b"), ProductGroup("b", "Б", "a")]
     selected = {"a"}
     with pytest.raises(ValueError, match="циклическую"):
-        odata.product_group_paths(groups)
+        product_group_paths(groups)
     assert group_selection(
         limited=True, available=True, selected=selected, choices=None, nested=True
     ) == (("a",), True)

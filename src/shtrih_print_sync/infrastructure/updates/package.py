@@ -1,9 +1,7 @@
 """Загрузка и проверка подписанного установщика обновления."""
 
 import hashlib
-import json
 import os
-import re
 import tempfile
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
@@ -19,11 +17,9 @@ from aiohttp import (
     ClientSSLError,
     ClientTimeout,
 )
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric import ed25519
 
-from .update_key import PUBLIC_KEY
-from .updates import (
+from .manifest import MAX_SIGNATURE_BYTES, parse_manifest, verify_manifest_signature
+from .releases import (
     INSTALLER_NAME,
     REPOSITORY,
     VERSION,
@@ -51,11 +47,8 @@ RELEASE_ASSET_HOSTS = frozenset(
 RELEASE_PATH_PREFIX = f"/{REPOSITORY}/releases/download/v"
 
 MAX_MANIFEST_BYTES = 64 * 1024
-MAX_SIGNATURE_BYTES = 64
-MAX_PACKAGE_BYTES = 150 * 1024 * 1024
 MAX_REDIRECTS = 4
 
-SHA256 = re.compile(r"[0-9a-f]{64}")
 REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 
 _FILE_CHUNK_SIZE = 64 * 1024
@@ -163,60 +156,6 @@ async def _download_bytes(
         return await _read_limited(response, limit, too_large=too_large)
 
 
-def _verify_manifest_signature(manifest: bytes, signature: bytes) -> None:
-    if len(signature) != MAX_SIGNATURE_BYTES:
-        raise UpdateCheckError("Подпись обновления повреждена.")
-    if not isinstance(PUBLIC_KEY, bytes) or len(PUBLIC_KEY) != 32:
-        raise UpdateCheckError("Не удалось проверить подпись обновления.")
-    try:
-        key = ed25519.Ed25519PublicKey.from_public_bytes(PUBLIC_KEY)
-        key.verify(signature, manifest)
-    except (InvalidSignature, ValueError):
-        raise UpdateCheckError("Подпись обновления недействительна.") from None
-
-
-def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    result: dict[str, object] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError
-        result[key] = value
-    return result
-
-
-def _reject_constant(_: str) -> object:
-    raise ValueError
-
-
-def _parse_manifest(manifest: bytes, expected_version: str) -> tuple[str, int]:
-    try:
-        payload = json.loads(
-            manifest.decode("utf-8"),
-            object_pairs_hook=_unique_pairs,
-            parse_constant=_reject_constant,
-        )
-    except (UnicodeDecodeError, ValueError):
-        raise UpdateCheckError("GitHub вернул неверный манифест обновления.") from None
-    if not isinstance(payload, dict) or set(payload) != {"version", "sha256", "size"}:
-        raise UpdateCheckError("GitHub вернул неверный манифест обновления.")
-    version = payload["version"]
-    digest = payload["sha256"]
-    size = payload["size"]
-    if (
-        not isinstance(version, str)
-        or VERSION.fullmatch(version) is None
-        or not isinstance(digest, str)
-        or SHA256.fullmatch(digest) is None
-        or type(size) is not int
-        or size <= 0
-        or size > MAX_PACKAGE_BYTES
-    ):
-        raise UpdateCheckError("GitHub вернул неверный манифест обновления.")
-    if version != expected_version:
-        raise UpdateCheckError("Версия в манифесте не совпадает с обновлением.")
-    return digest, size
-
-
 async def _fetch_signed_manifest(
     session: ClientSession,
     version: str,
@@ -241,8 +180,8 @@ async def _fetch_signed_manifest(
         too_large="Подпись обновления повреждена.",
     )
     _report_progress(on_progress, "Проверяем подпись обновления…")
-    _verify_manifest_signature(manifest, signature)
-    return _parse_manifest(manifest, version)
+    verify_manifest_signature(manifest, signature)
+    return parse_manifest(manifest, version)
 
 
 def _package_path(data_directory: Path, version: str) -> Path:

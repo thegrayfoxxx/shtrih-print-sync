@@ -17,13 +17,20 @@ from shtrih_print_sdk import (
     ResponseTimeoutError,
 )
 
-from shtrih_print_sync import diagnostics, scale
 from shtrih_print_sync.application.results import Outcome, OutcomeStatus
-from shtrih_print_sync.catalog import Product
-from shtrih_print_sync.config import Scale, ScaleTransport
-from shtrih_print_sync.diagnostic_settings import LogSettings
-from shtrih_print_sync.diagnostics import Trace, resolve_report, resolve_reports
-from shtrih_print_sync.local import History
+from shtrih_print_sync.domain.catalog import Product
+from shtrih_print_sync.domain.settings import Scale, ScaleTransport
+from shtrih_print_sync.infrastructure.diagnostics import trace as diagnostics
+from shtrih_print_sync.infrastructure.diagnostics.settings import LogSettings
+from shtrih_print_sync.infrastructure.diagnostics.trace import (
+    Trace,
+    resolve_report,
+    resolve_reports,
+)
+from shtrih_print_sync.infrastructure.scales import client as scale_client
+from shtrih_print_sync.infrastructure.scales.client import ScaleError, diagnose_scale
+from shtrih_print_sync.infrastructure.scales.upload import upload_scale
+from shtrih_print_sync.infrastructure.storage.history import History
 
 DEVICE = Scale("Весы", "127.0.0.1", 1111, 0, "password", "test")
 
@@ -431,9 +438,9 @@ def test_read_only_diagnostics_continues_after_status_timeout(tmp_path, monkeypa
         read_extended_plu=lambda plu: SimpleNamespace(item_code=plu + 500),
         find_plu_by_item_code=lambda code: code - 500,
     )
-    monkeypatch.setattr(scale, "open_scale", lambda *_: nullcontext(fake))
+    monkeypatch.setattr(scale_client, "open_scale", lambda *_: nullcontext(fake))
     with Trace("Чтение", tmp_path, transport="udp") as trace:
-        result = scale.diagnose_scale(DEVICE, "1234", 25, trace=trace)
+        result = diagnose_scale(DEVICE, "1234", 25, trace=trace)
     assert "Чтение статуса весов: Истекло время ожидания ответа." in result
     assert "Поиск по коду вернул ПЛУ 25." in result
     assert "ResponseTimeoutError" in trace.report
@@ -468,12 +475,10 @@ def test_upload_distinguishes_write_and_read_back_timeout(
         find_plu_by_item_code=lambda _code: 25,
         upload_catalog=write,
     )
-    monkeypatch.setattr(scale, "open_scale", lambda *_: nullcontext(fake))
+    monkeypatch.setattr(scale_client, "open_scale", lambda *_: nullcontext(fake))
     trace = Trace("Выгрузка", tmp_path, transport="udp")
-    with pytest.raises(scale.ScaleError, match=expected), trace:
-        scale.upload_scale(
-            DEVICE, "1234", [Product(25, 501, "Товар", 12900)], trace=trace
-        )
+    with pytest.raises(ScaleError, match=expected), trace:
+        upload_scale(DEVICE, "1234", [Product(25, 501, "Товар", 12900)], trace=trace)
     assert f"Результат записи: {outcome.name}" in trace.report
 
 
@@ -545,15 +550,13 @@ def test_preflight_timeout_reopens_udp_once_before_any_write(
         finally:
             events.append("close")
 
-    monkeypatch.setattr(scale, "open_scale", open_scale)
+    monkeypatch.setattr(scale_client, "open_scale", open_scale)
     device = replace(DEVICE, transport=transport)
     trace = Trace("Выгрузка", tmp_path, transport=transport.value)
     products = [Product(124, 501, "Товар", 12900)]
     if timeouts < expected_sessions:
         with trace:
-            assert (
-                scale.upload_scale(device, "1234", products, trace=trace).written == 1
-            )
+            assert upload_scale(device, "1234", products, trace=trace).written == 1
         assert events == [
             "open",
             "read",
@@ -565,8 +568,8 @@ def test_preflight_timeout_reopens_udp_once_before_any_write(
             "close",
         ]
     else:
-        with pytest.raises(scale.ScaleError, match="ПЛУ 124.*Поиск по коду"), trace:
-            scale.upload_scale(device, "1234", products, trace=trace)
+        with pytest.raises(ScaleError, match="ПЛУ 124.*Поиск по коду"), trace:
+            upload_scale(device, "1234", products, trace=trace)
         assert "write" not in events
     assert opened == expected_sessions
     retry_note = "Таймаут чтения. Повтор запроса в новом UDP-сеансе (1 из 1)."
@@ -645,11 +648,11 @@ def test_udp_preflight_retries_only_timed_out_request(
         [ExtendedPlu(number=1, item_code=501, name="Старое", price_minor=8000)],
         failures={stage: [ResponseTimeoutError()]},
     )
-    monkeypatch.setattr(scale, "open_scale", lambda *_: _open_probe(probe))
+    monkeypatch.setattr(scale_client, "open_scale", lambda *_: _open_probe(probe))
     trace = Trace("Выгрузка", tmp_path, transport="udp")
 
     with trace:
-        result = scale.upload_scale(
+        result = upload_scale(
             replace(DEVICE, udp_read_retries=1),
             "1234",
             [Product(1, 501, "Новое", 12900)],
@@ -670,11 +673,11 @@ def test_udp_preflight_retry_budget_resets_for_each_request(tmp_path, monkeypatc
             "status": [ResponseTimeoutError()],
         },
     )
-    monkeypatch.setattr(scale, "open_scale", lambda *_: _open_probe(probe))
+    monkeypatch.setattr(scale_client, "open_scale", lambda *_: _open_probe(probe))
     trace = Trace("Выгрузка", tmp_path, transport="udp")
 
     with trace:
-        result = scale.upload_scale(
+        result = upload_scale(
             replace(DEVICE, udp_read_retries=1),
             "1234",
             [Product(1, 501, "Новое", 12900)],
@@ -705,11 +708,11 @@ def test_udp_preflight_uses_configured_retry_count(tmp_path, monkeypatch):
         [ExtendedPlu(number=1, item_code=501, name="Старое", price_minor=8000)],
         failures={"lookup": [ResponseTimeoutError(), ResponseTimeoutError()]},
     )
-    monkeypatch.setattr(scale, "open_scale", lambda *_: _open_probe(probe))
+    monkeypatch.setattr(scale_client, "open_scale", lambda *_: _open_probe(probe))
     trace = Trace("Выгрузка", tmp_path, transport="udp")
 
     with trace:
-        result = scale.upload_scale(
+        result = upload_scale(
             replace(DEVICE, udp_read_retries=2),
             "1234",
             [Product(1, 501, "Новое", 12900)],
@@ -739,9 +742,9 @@ def test_status_loss_before_upload_leaves_catalog_untouched(monkeypatch):
     probe = ProbeScale(
         failures={"status": [ResponseTimeoutError(), ResponseTimeoutError()]}
     )
-    monkeypatch.setattr(scale, "open_scale", lambda *_: _open_probe(probe))
-    with pytest.raises(scale.ScaleError, match="статуса"):
-        scale.upload_scale(
+    monkeypatch.setattr(scale_client, "open_scale", lambda *_: _open_probe(probe))
+    with pytest.raises(ScaleError, match="статуса"):
+        upload_scale(
             replace(DEVICE, udp_read_retries=1),
             "1234",
             [Product(1, 501, "Новое", 12900)],
@@ -761,11 +764,11 @@ def test_udp_preflight_stops_after_retry_budget_is_exhausted(tmp_path, monkeypat
             ]
         },
     )
-    monkeypatch.setattr(scale, "open_scale", lambda *_: _open_probe(probe))
+    monkeypatch.setattr(scale_client, "open_scale", lambda *_: _open_probe(probe))
     trace = Trace("Выгрузка", tmp_path, transport="udp")
 
-    with pytest.raises(scale.ScaleError, match="ПЛУ 1.*Поиск по коду"), trace:
-        scale.upload_scale(
+    with pytest.raises(ScaleError, match="ПЛУ 1.*Поиск по коду"), trace:
+        upload_scale(
             replace(DEVICE, udp_read_retries=2),
             "1234",
             [Product(1, 501, "Новое", 12900)],
@@ -801,11 +804,11 @@ def test_preflight_does_not_retry_without_udp_budget(
         [ExtendedPlu(number=1, item_code=501, name="Старое", price_minor=8000)],
         failures={"lookup": [ResponseTimeoutError()]},
     )
-    monkeypatch.setattr(scale, "open_scale", lambda *_: _open_probe(probe))
+    monkeypatch.setattr(scale_client, "open_scale", lambda *_: _open_probe(probe))
     trace = Trace("Выгрузка", tmp_path, transport=transport.value)
 
-    with pytest.raises(scale.ScaleError, match="Поиск по коду"), trace:
-        scale.upload_scale(
+    with pytest.raises(ScaleError, match="Поиск по коду"), trace:
+        upload_scale(
             replace(DEVICE, transport=transport, udp_read_retries=retries),
             "1234",
             [Product(1, 501, "Новое", 12900)],
@@ -829,11 +832,11 @@ def test_preflight_does_not_retry_non_timeout_error(tmp_path, monkeypatch):
         [ExtendedPlu(number=1, item_code=501, name="Старое", price_minor=8000)],
         failures={"lookup": [DeviceError("find_plu_by_item_code", 7)]},
     )
-    monkeypatch.setattr(scale, "open_scale", lambda *_: _open_probe(probe))
+    monkeypatch.setattr(scale_client, "open_scale", lambda *_: _open_probe(probe))
     trace = Trace("Выгрузка", tmp_path, transport="udp")
 
-    with pytest.raises(scale.ScaleError, match="Поиск по коду"), trace:
-        scale.upload_scale(
+    with pytest.raises(ScaleError, match="Поиск по коду"), trace:
+        upload_scale(
             replace(DEVICE, udp_read_retries=5),
             "1234",
             [Product(1, 501, "Новое", 12900)],
@@ -857,11 +860,11 @@ def test_write_timeout_is_not_retried(tmp_path, monkeypatch):
         [ExtendedPlu(number=1, item_code=501, name="Старое", price_minor=8000)],
         failures={"write": [ResponseTimeoutError()]},
     )
-    monkeypatch.setattr(scale, "open_scale", lambda *_: _open_probe(probe))
+    monkeypatch.setattr(scale_client, "open_scale", lambda *_: _open_probe(probe))
     trace = Trace("Выгрузка", tmp_path, transport="udp")
 
-    with pytest.raises(scale.ScaleError, match="Запись и контрольное чтение"), trace:
-        scale.upload_scale(
+    with pytest.raises(ScaleError, match="Запись и контрольное чтение"), trace:
+        upload_scale(
             replace(DEVICE, udp_read_retries=5),
             "1234",
             [Product(1, 501, "Новое", 12900)],

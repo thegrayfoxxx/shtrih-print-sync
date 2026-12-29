@@ -4,9 +4,9 @@ import pytest
 from PySide6.QtGui import QAccessible
 from PySide6.QtWidgets import QApplication, QComboBox
 
-from shtrih_print_sync.admin import SettingsPage
-from shtrih_print_sync.local import LocalSettings
+from shtrih_print_sync.infrastructure.storage.local import LocalSettings
 from shtrih_print_sync.ui.settings import maintenance
+from shtrih_print_sync.ui.settings.page import SettingsPage
 
 
 @pytest.fixture

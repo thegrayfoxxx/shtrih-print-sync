@@ -15,12 +15,21 @@ from urllib.parse import parse_qs, unquote, urlsplit
 import pytest
 from shtrih_print_sdk import DeviceError, ExtendedPlu
 
-from shtrih_print_sync import jobs, odata
-from shtrih_print_sync.application.results import PreparationError
-from shtrih_print_sync.catalog import Product
-from shtrih_print_sync.config import MissingSku, MultipleSku, Prices, load_settings
-from shtrih_print_sync.odata import EMPTY_GUID, UNF_PRICES, UNF_SKU, UNIT_CATALOG
-from shtrih_print_sync.scale import check_scale, open_scale
+from shtrih_print_sync.application.results import Outcome, PreparationError
+from shtrih_print_sync.domain.catalog import Product
+from shtrih_print_sync.domain.settings import MissingSku, MultipleSku, Prices
+from shtrih_print_sync.domain.values import EMPTY_GUID
+from shtrih_print_sync.infrastructure import jobs
+from shtrih_print_sync.infrastructure.odata import client as odata_client
+from shtrih_print_sync.infrastructure.odata.prices import UNF_PRICES, UNIT_CATALOG
+from shtrih_print_sync.infrastructure.odata.unf import (
+    SCALE_RULE_TYPE,
+    UNF_PLU,
+    UNF_RULES,
+    UNF_SKU,
+)
+from shtrih_print_sync.infrastructure.scales.client import check_scale, open_scale
+from shtrih_print_sync.infrastructure.storage.config import load_settings
 
 requires_emulator = pytest.mark.skipif(
     "SHTRIH_TEST_EMULATOR_PORT" not in os.environ,
@@ -336,11 +345,11 @@ def test_exchange_rule_strict_then_assigned(tmp_path: Path, monkeypatch) -> None
             code=None,
             exchange_rule="00000000-0000-0000-0000-000000000033",
         )
-        read_rows = odata.read_rows
+        read_rows = odata_client.read_rows
 
         async def registers(db, entity, fields, condition, **kwargs):
-            if entity == odata.UNF_RULES:
-                return [{"ТипПодключаемогоОборудования": odata.SCALE_RULE_TYPE}]
+            if entity == UNF_RULES:
+                return [{"ТипПодключаемогоОборудования": SCALE_RULE_TYPE}]
             if entity == UNF_SKU:
                 return [
                     {
@@ -355,14 +364,14 @@ def test_exchange_rule_strict_then_assigned(tmp_path: Path, monkeypatch) -> None
                         (WAREHOUSE_PRODUCT, 7901),
                     ]
                 ]
-            if entity == odata.UNF_PLU:
+            if entity == UNF_PLU:
                 return [
                     {"КодТовараSKU": 7802, "КодТовараPLU": 78},
                     {"КодТовараSKU": 7901, "КодТовараPLU": 79},
                 ]
             return await read_rows(db, entity, fields, condition, **kwargs)
 
-        monkeypatch.setattr(odata, "read_rows", registers)
+        monkeypatch.setattr(odata_client, "read_rows", registers)
         with open_scale(counter, "30") as client:
             client.write_extended_plu(
                 ExtendedPlu(number=78, item_code=7802, name="Яблоки", price_minor=11111)
@@ -459,7 +468,7 @@ profile = "warehouse_vegetables"
 
 
 def test_changed_page_blocks_only_affected_profile(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setattr(odata, "PAGE_SIZE", 1)
+    monkeypatch.setattr(odata_client, "PAGE_SIZE", 1)
     monkeypatch.setattr(jobs, "operation_lock", lambda _name: nullcontext())
     with (
         socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as trap,
@@ -621,7 +630,7 @@ def test_sources_isolate_profiles_and_continue_after_one_source_fails(
             client.write_extended_plu(bad_sentinel)
 
         warehouse.fail = True
-        outcomes: list[jobs.Outcome] = []
+        outcomes: list[Outcome] = []
         jobs.run_scales(
             settings,
             ["counter", "backroom"],
@@ -749,7 +758,7 @@ def test_omitted_product_does_not_change_existing_plu(
             assert catalog.excluded == ("Груши",)
             assert not catalog.skipped
 
-        outcomes: list[jobs.Outcome] = []
+        outcomes: list[Outcome] = []
         jobs.run_scales(
             settings,
             ["counter"],

@@ -21,7 +21,7 @@ from ...domain.settings import (
     Source,
     source_timezone,
 )
-from ...domain.timezones import iana_timezone as iana_timezone
+from ...domain.timezones import iana_timezone
 from ...domain.validation import (
     flag,
     identifier,

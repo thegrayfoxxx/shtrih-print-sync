@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from shtrih_print_sync import cli, jobs
+from shtrih_print_sync import cli
 from shtrih_print_sync.application.results import (
     Outcome,
     OutcomeStatus,
@@ -13,7 +13,8 @@ from shtrih_print_sync.application.results import (
     UploadResult,
     WritePlanEntry,
 )
-from shtrih_print_sync.catalog import CatalogIssue, CatalogResult, Product
+from shtrih_print_sync.domain.catalog import CatalogIssue, CatalogResult, Product
+from shtrih_print_sync.infrastructure import jobs
 
 
 @pytest.mark.parametrize(

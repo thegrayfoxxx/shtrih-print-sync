@@ -243,17 +243,9 @@ def _mode_problems(
     return exchange_rule
 
 
-def _problems_for_mapping(
-    mapping: Mapping[str, object], schema: PublishedSchema
-) -> tuple[list[str], dict[str, object]]:
-    """Проверить сопоставление по схеме и вернуть ошибки и канон."""
-    problems: list[str] = []
-    source = _text(mapping.get("source"))
-    if not source:
-        problems.append("Не выбран источник 1С для сопоставления.")
-    title = _text(mapping.get("title"))
-
-    entity = _text(mapping.get("entity"))
+def _catalog_fields(
+    entity: str, schema: PublishedSchema, problems: list[str]
+) -> Fields:
     fields: Fields = {}
     if not entity:
         problems.append("Выберите справочник товаров.")
@@ -270,6 +262,72 @@ def _problems_for_mapping(
         fields = schema.catalogs[entity]
         if not fields:
             problems.append(f"В справочнике «{entity}» нет полей.")
+
+    return fields
+
+
+def _register_mapping(
+    prices: Mapping[str, object], schema: PublishedSchema, problems: list[str]
+) -> dict[str, object]:
+    register = _text(prices.get("entity"))
+    if not register:
+        problems.append("Выберите набор цен.")
+    elif not schema.registers:
+        problems.append(
+            "В метаданных источника нет доступных регистров цен. "
+            "Обновите метаданные или выберите цену в карточке товара."
+        )
+    elif register not in schema.registers:
+        problems.append(
+            f"Регистр «{register}» отсутствует в метаданных источника. "
+            "Обновите метаданные и выберите доступный набор цен."
+        )
+    else:
+        price_fields = schema.registers[register]
+        if problem := unf_price_problem(
+            register, price_fields, schema.catalogs.get(UNIT_CATALOG)
+        ):
+            problems.append(problem)
+        for key, role, allowed in _PRICE_REGISTER_ROLES:
+            value = _text(prices.get(key))
+            if problem := _role_problem(price_fields, register, value, role, allowed):
+                problems.append(problem)
+        period = _text(prices.get("period"))
+        if "period" in prices and not period:
+            problems.append("Выберите поле периода цены или отключите отбор по дате.")
+        if period and (
+            problem := _role_problem(
+                price_fields,
+                register,
+                period,
+                "период цены",
+                PERIOD_TYPES,
+            )
+        ):
+            problems.append(problem)
+    prices_canon: dict[str, object] = {
+        "entity": register,
+        "product_key": _text(prices.get("product_key")),
+        "value": _text(prices.get("value")),
+    }
+    period = _text(prices.get("period"))
+    if period:
+        prices_canon["period"] = period
+    return prices_canon
+
+
+def _problems_for_mapping(
+    mapping: Mapping[str, object], schema: PublishedSchema
+) -> tuple[list[str], dict[str, object]]:
+    """Проверить сопоставление по схеме и вернуть ошибки и канон."""
+    problems: list[str] = []
+    source = _text(mapping.get("source"))
+    if not source:
+        problems.append("Не выбран источник 1С для сопоставления.")
+    title = _text(mapping.get("title"))
+
+    entity = _text(mapping.get("entity"))
+    fields = _catalog_fields(entity, schema, problems)
 
     exchange_rule = _text(mapping.get("exchange_rule"))
     code_source = _text(mapping.get("code_source"))
@@ -327,54 +385,7 @@ def _problems_for_mapping(
     if prices is not None:
         if price:
             problems.append("Выберите поле цены в товаре или отдельный набор цен.")
-        register = _text(prices.get("entity"))
-        if not register:
-            problems.append("Выберите набор цен.")
-        elif not schema.registers:
-            problems.append(
-                "В метаданных источника нет доступных регистров цен. "
-                "Обновите метаданные или выберите цену в карточке товара."
-            )
-        elif register not in schema.registers:
-            problems.append(
-                f"Регистр «{register}» отсутствует в метаданных источника. "
-                "Обновите метаданные и выберите доступный набор цен."
-            )
-        else:
-            price_fields = schema.registers[register]
-            if problem := unf_price_problem(
-                register, price_fields, schema.catalogs.get(UNIT_CATALOG)
-            ):
-                problems.append(problem)
-            for key, role, allowed in _PRICE_REGISTER_ROLES:
-                value = _text(prices.get(key))
-                if problem := _role_problem(
-                    price_fields, register, value, role, allowed
-                ):
-                    problems.append(problem)
-            period = _text(prices.get("period"))
-            if "period" in prices and not period:
-                problems.append(
-                    "Выберите поле периода цены или отключите отбор по дате."
-                )
-            if period and (
-                problem := _role_problem(
-                    price_fields,
-                    register,
-                    period,
-                    "период цены",
-                    PERIOD_TYPES,
-                )
-            ):
-                problems.append(problem)
-        prices_canon = {
-            "entity": register,
-            "product_key": _text(prices.get("product_key")),
-            "value": _text(prices.get("value")),
-        }
-        period = _text(prices.get("period"))
-        if period:
-            prices_canon["period"] = period
+        prices_canon = _register_mapping(prices, schema, problems)
     elif prices_raw is None:
         if fields:
             role, allowed = _GOODS_ROLES["price"]

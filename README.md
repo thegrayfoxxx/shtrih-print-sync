@@ -246,10 +246,18 @@ Workflow выпуска запускается при отправке стаб�
 Код находится в `src/shtrih_print_sync`. Правила каталога и цен собраны в
 `domain`, подготовка профилей и состояние обмена — в `application`.
 Оба пакета можно тестировать без Qt, сети, драйвера и хранилища Windows.
-Клиенты 1С и весов, миграции настроек и SQLite находятся в `infrastructure`.
-Общие тексты CLI, окна и журнала — в `presentation`, окно и панели
-настроек — в `ui`. Точки входа — `cli.py` и `gui.py`; `jobs.py` связывает
-сценарии обмена с клиентами и диагностикой.
+Клиенты 1С и весов, миграции настроек, SQLite, диагностика и обновления
+находятся в `infrastructure`. `infrastructure/jobs.py` связывает сценарии
+обмена с клиентами и диагностикой. Общие тексты CLI, окна и журнала
+собраны в `presentation`. Окно и панели находятся в `ui`, редакторы —
+в `ui/editors`, общие элементы — в `ui/widgets`.
+
+Точки входа — `cli.py` и `gui.py`. Для запуска используйте команды из
+`pyproject.toml`. Внутренние импорты изменились после 0.9.0. В собственных
+скриптах импортируйте `parse_settings` из `shtrih_print_sync.infrastructure.storage.config`,
+`LocalSettings` из `shtrih_print_sync.infrastructure.storage.local`,
+`Product` из `shtrih_print_sync.domain.catalog` и `run_scales`
+из `shtrih_print_sync.infrastructure.jobs`. Форматы настроек и журнала сохранены.
 
 ```console
 uv run --locked ruff check

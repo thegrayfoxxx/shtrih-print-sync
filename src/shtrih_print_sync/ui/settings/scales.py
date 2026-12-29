@@ -25,33 +25,31 @@ from PySide6.QtWidgets import (
 
 from ...application.drafts import ScaleDraft
 from ...application.results import ScalePlanOutcome
-from ...application.settings_service import SettingsService
-from ...catalog import bounded_integer
-from ...config import (
+from ...domain.settings import (
     DEFAULT_UDP_READ_RETRIES,
     MAX_UDP_READ_RETRIES,
     Scale,
     ScaleTransport,
     Settings,
-    load_scale,
-    parse_settings,
-    section,
 )
-from ...diagnostics import Trace
-from ...icons import icon_button
-from ...jobs import (
-    SecretReader,
-    describe_error,
-)
+from ...domain.validation import section
+from ...domain.values import bounded_integer
+from ...infrastructure.diagnostics.trace import Trace
+from ...infrastructure.jobs import describe_error, plan_scales
+from ...infrastructure.scales.client import check_scale, diagnose_scale
+from ...infrastructure.storage.config import parse_settings
+from ...infrastructure.storage.decoding import load_scale
+from ...infrastructure.storage.files import operation_lock
 from ...presentation.formatting import format_write_plan
-from ...settings_map import (
+from ..widgets.icons import icon_button
+from .forms import FormTools, PanelContext
+from .settings_map import (
     ScaleMapCheck,
     ScaleMapCheckStatus,
     ScaleMapChoice,
     scale_map_entries,
+    show_scale_map,
 )
-from . import operations
-from .forms import FormTools
 
 SCALE_FIELDS = (
     ("name", "Название на экране кассира"),
@@ -72,48 +70,18 @@ class Scales(FormTools):
     def __init__(
         self,
         *,
-        service: SettingsService,
-        persist: Callable[..., None],
-        saved: Callable[[str], None],
-        confirm_removal: Callable[[str], bool],
-        set_error: Callable[[QLabel, str], None],
-        update_actions_enabled: Callable[[], None],
-        mark_form_edited: Callable[[str], None],
-        form_open: Callable[[], bool],
-        snapshot_secrets: Callable[[], SecretReader],
-        start_read: Callable[..., None],
-        record_check: Callable[..., None],
-        update_setup_route: Callable[[], None],
-        profile_title: Callable[[str], str],
-        edited_forms: set[str],
+        context: PanelContext,
         directory: Path,
-        status: QLabel,
-        dialog_parent: QWidget,
         open_groups: Callable[[], None],
         last_report: Callable[[], str],
         scroll: Callable[[], QScrollArea],
         map_enabled: Callable[[], bool],
         route: Callable[[ScaleMapChoice], None],
     ) -> None:
+        self.context = context
         self._scale_report = ""
         self._editing_scale: str | None = None
-        self.service = service
-        self.persist = persist
-        self.saved = saved
-        self.confirm_removal = confirm_removal
-        self.set_error = set_error
-        self.update_actions_enabled = update_actions_enabled
-        self.mark_form_edited = mark_form_edited
-        self.form_open = form_open
-        self.snapshot_secrets = snapshot_secrets
-        self.start_read = start_read
-        self.record_check = record_check
-        self.update_setup_route = update_setup_route
-        self.profile_title = profile_title
-        self.edited_forms = edited_forms
         self.directory = directory
-        self.status = status
-        self.dialog_parent = dialog_parent
         self.open_groups = open_groups
         self.last_report = last_report
         self.scroll = scroll
@@ -183,10 +151,17 @@ class Scales(FormTools):
         self._scale_list = QListWidget()
         self._scale_list.setAccessibleName("Весы")
         self._scale_list.setMinimumHeight(110)
-        self._scale_list.itemSelectionChanged.connect(self.update_actions_enabled)
+        self._scale_list.itemSelectionChanged.connect(
+            self.context.update_actions_enabled
+        )
         layout.addWidget(self._scale_list, 1)
+        self._build_plan_dialog()
+        self._build_scale_form(layout)
+        self._build_diagnostics(layout)
+        return panel
 
-        self._write_plan_dialog = QDialog(self.dialog_parent)
+    def _build_plan_dialog(self) -> None:
+        self._write_plan_dialog = QDialog(self.context.dialog_parent)
         self._write_plan_dialog.setWindowTitle("План записи без изменений на весах")
         self._write_plan_dialog.resize(480, 300)
         plan_layout = QVBoxLayout(self._write_plan_dialog)
@@ -207,6 +182,7 @@ class Scales(FormTools):
         plan_buttons.addWidget(close_plan)
         plan_layout.addLayout(plan_buttons)
 
+    def _build_scale_form(self, layout: QVBoxLayout) -> None:
         self._scale_form = QWidget()
         form = self._form(self._scale_form)
         self._scale_edits: dict[str, QLineEdit] = {}
@@ -232,15 +208,17 @@ class Scales(FormTools):
             self._scale_password,
             *self._scale_edits.values(),
         ):
-            field.textChanged.connect(lambda _text: self.mark_form_edited("scale"))
+            field.textChanged.connect(
+                lambda _text: self.context.mark_form_edited("scale")
+            )
         self._scale_profile.currentTextChanged.connect(
-            lambda _text: self.mark_form_edited("scale")
+            lambda _text: self.context.mark_form_edited("scale")
         )
         self._scale_transport.currentIndexChanged.connect(
-            lambda _index: self.mark_form_edited("scale")
+            lambda _index: self.context.mark_form_edited("scale")
         )
         self._scale_enabled.currentTextChanged.connect(
-            lambda _text: self.mark_form_edited("scale")
+            lambda _text: self.context.mark_form_edited("scale")
         )
         form.addRow("Пароль (пусто — оставить прежний)", self._scale_password)
 
@@ -249,6 +227,27 @@ class Scales(FormTools):
         advanced_layout.setContentsMargins(0, 0, 0, 0)
         advanced_layout.setSpacing(10)
 
+        self._build_connection_options(advanced_layout)
+        self._build_write_options(advanced_layout)
+        self._build_verification_options(advanced_layout)
+
+        self._scale_advanced_button = icon_button(
+            "Расширенные параметры весов", "settings"
+        )
+        self._scale_advanced_button.setCheckable(True)
+        self._scale_advanced_button.toggled.connect(advanced.setVisible)
+        form.addRow(self._scale_advanced_button)
+        form.addRow(advanced)
+        advanced.hide()
+        form.addRow(
+            self._form_buttons("Сохранить весы", self._save_scale, self._cancel_scale)
+        )
+        self._scale_error = self._error_label()
+        layout.addWidget(self._scale_form)
+        layout.addWidget(self._scale_error)
+        self._scale_form.hide()
+
+    def _build_connection_options(self, advanced_layout: QVBoxLayout) -> None:
         connection_group, connection_layout = self._scale_group("Связь")
         connection_form = self._form()
         for key, label in SCALE_ADVANCED_FIELDS:
@@ -266,7 +265,7 @@ class Scales(FormTools):
             self._scale_udp_read_retries, "Повторы чтения при таймауте UDP"
         )
         self._scale_udp_read_retries.currentIndexChanged.connect(
-            lambda _index: self.mark_form_edited("scale")
+            lambda _index: self.context.mark_form_edited("scale")
         )
         self._scale_transport.currentIndexChanged.connect(
             lambda _index: self._scale_udp_read_retries.setEnabled(
@@ -279,6 +278,7 @@ class Scales(FormTools):
         connection_layout.addLayout(connection_form)
         advanced_layout.addWidget(connection_group)
 
+    def _build_write_options(self, advanced_layout: QVBoxLayout) -> None:
         writing_group, writing_layout = self._scale_group("Запись на весы")
         self._scale_batch = QCheckBox("Записывать товары блоками")
         self._scale_batch.setToolTip(
@@ -286,7 +286,7 @@ class Scales(FormTools):
             "группами до восьми."
         )
         self._scale_batch.toggled.connect(
-            lambda _checked: self.mark_form_edited("scale")
+            lambda _checked: self.context.mark_form_edited("scale")
         )
         writing_layout.addWidget(self._scale_batch)
         self._scale_fast_load = QCheckBox("Использовать режим быстрой загрузки")
@@ -295,7 +295,7 @@ class Scales(FormTools):
             "Для массовой выгрузки можно сочетать с записью блоками."
         )
         self._scale_fast_load.toggled.connect(
-            lambda _checked: self.mark_form_edited("scale")
+            lambda _checked: self.context.mark_form_edited("scale")
         )
         writing_layout.addWidget(self._scale_fast_load)
         self._scale_fast_load_warning = QLabel(
@@ -316,7 +316,7 @@ class Scales(FormTools):
             "срок годности на весах сохраняется."
         )
         self._scale_upload_shelf_life.toggled.connect(
-            lambda _checked: self.mark_form_edited("scale")
+            lambda _checked: self.context.mark_form_edited("scale")
         )
         writing_layout.addWidget(self._scale_upload_shelf_life)
         self._scale_upload_descriptions = QCheckBox("Выгружать описания товаров")
@@ -326,11 +326,12 @@ class Scales(FormTools):
             "описания и не использоваться другими товарами."
         )
         self._scale_upload_descriptions.toggled.connect(
-            lambda _checked: self.mark_form_edited("scale")
+            lambda _checked: self.context.mark_form_edited("scale")
         )
         writing_layout.addWidget(self._scale_upload_descriptions)
         advanced_layout.addWidget(writing_group)
 
+    def _build_verification_options(self, advanced_layout: QVBoxLayout) -> None:
         checks_group, checks_layout = self._scale_group("Проверки")
         self._scale_verify_plu = QCheckBox("Сверять ПЛУ после записи")
         self._scale_verify_messages = QCheckBox("Сверять описания после записи")
@@ -338,7 +339,9 @@ class Scales(FormTools):
             checkbox.setToolTip(
                 "Без сверки результат определяется по ответу весов на команду записи."
             )
-            checkbox.toggled.connect(lambda _checked: self.mark_form_edited("scale"))
+            checkbox.toggled.connect(
+                lambda _checked: self.context.mark_form_edited("scale")
+            )
             checks_layout.addWidget(checkbox)
         self._scale_verify_messages.setToolTip(
             "Доступно при включённой выгрузке описаний товаров. Без сверки результат "
@@ -355,7 +358,7 @@ class Scales(FormTools):
             "оказаться в разных ячейках."
         )
         self._scale_verify_item_code.toggled.connect(
-            lambda _checked: self.mark_form_edited("scale")
+            lambda _checked: self.context.mark_form_edited("scale")
         )
         checks_layout.addWidget(self._scale_verify_item_code)
         self._scale_lookup_new_only = QCheckBox(
@@ -366,7 +369,7 @@ class Scales(FormTools):
             "всей базе. Для пустых ячеек поиск по коду выполняется всегда."
         )
         self._scale_lookup_new_only.toggled.connect(
-            lambda _checked: self.mark_form_edited("scale")
+            lambda _checked: self.context.mark_form_edited("scale")
         )
         checks_layout.addWidget(self._scale_lookup_new_only)
         self._scale_verify_item_code.toggled.connect(
@@ -374,21 +377,7 @@ class Scales(FormTools):
         )
         advanced_layout.addWidget(checks_group)
 
-        self._scale_advanced_button = icon_button(
-            "Расширенные параметры весов", "settings"
-        )
-        self._scale_advanced_button.setCheckable(True)
-        self._scale_advanced_button.toggled.connect(advanced.setVisible)
-        form.addRow(self._scale_advanced_button)
-        form.addRow(advanced)
-        advanced.hide()
-        form.addRow(
-            self._form_buttons("Сохранить весы", self._save_scale, self._cancel_scale)
-        )
-        self._scale_error = self._error_label()
-        layout.addWidget(self._scale_form)
-        layout.addWidget(self._scale_error)
-        self._scale_form.hide()
+    def _build_diagnostics(self, layout: QVBoxLayout) -> None:
         self._scale_diagnostics = QWidget()
         diagnostic_layout = QVBoxLayout(self._scale_diagnostics)
         self._diagnostic_target = QLabel()
@@ -423,14 +412,13 @@ class Scales(FormTools):
         layout.addWidget(self._scale_diagnostics)
         self._scale_diagnostics.hide()
         self._scale_list.itemSelectionChanged.connect(self._scale_diagnostics.hide)
-        return panel
 
     def _open_scale_form(self, key: str | None) -> None:
-        if not self.service.profiles:
-            self.set_error(self._scale_error, "Сначала создайте ассортимент.")
+        if not self.context.service.profiles:
+            self.context.set_error(self._scale_error, "Сначала создайте ассортимент.")
             return
-        if self.form_open() and self._scale_form.isHidden():
-            self.set_error(
+        if self.context.form_open() and self._scale_form.isHidden():
+            self.context.set_error(
                 self._scale_error, "Сначала сохраните или закройте открытую форму."
             )
             return
@@ -438,15 +426,15 @@ class Scales(FormTools):
             if key == self._editing_scale:
                 self._scale_edits["name"].setFocus()
             else:
-                self.set_error(
+                self.context.set_error(
                     self._scale_error,
                     "Сначала сохраните или закройте текущую форму.",
                 )
             return
         try:
-            old = section(self.service.scales[key], key) if key else {}
+            old = section(self.context.service.scales[key], key) if key else {}
         except ValueError as error:
-            self.set_error(self._scale_error, str(error))
+            self.context.set_error(self._scale_error, str(error))
             return
         values: dict[str, Any] = {
             "port": 1111,
@@ -462,8 +450,8 @@ class Scales(FormTools):
             "verify_item_code": True,
             "verify_plu": True,
             "verify_messages": True,
-            "profile": next(iter(self.service.profiles))
-            if len(self.service.profiles) == 1
+            "profile": next(iter(self.context.service.profiles))
+            if len(self.context.service.profiles) == 1
             else "",
             **old,
         }
@@ -477,8 +465,8 @@ class Scales(FormTools):
             edit.setText(str(values.get(field, "")))
         self._scale_profile.clear()
         self._scale_profile.addItem("Выберите ассортимент", "")
-        for profile in self.service.profiles:
-            self._scale_profile.addItem(self.profile_title(profile), profile)
+        for profile in self.context.service.profiles:
+            self._scale_profile.addItem(self.context.profile_title(profile), profile)
         self._scale_profile.setCurrentIndex(
             max(0, self._scale_profile.findData(values["profile"]))
         )
@@ -514,10 +502,10 @@ class Scales(FormTools):
         )
         self._scale_password.clear()
         self._scale_advanced_button.setChecked(False)
-        self.edited_forms.discard("scale")
-        self.set_error(self._scale_error, "")
+        self.context.edited_forms.discard("scale")
+        self.context.set_error(self._scale_error, "")
         self._scale_form.show()
-        self.update_actions_enabled()
+        self.context.update_actions_enabled()
         name_edit = self._scale_edits["name"]
         name_edit.setFocus()
         QTimer.singleShot(
@@ -530,26 +518,26 @@ class Scales(FormTools):
         self._scale_form.hide()
         self._editing_scale = None
         self._scale_password.clear()
-        self.edited_forms.discard("scale")
-        self.set_error(self._scale_error, "")
-        self.update_actions_enabled()
+        self.context.edited_forms.discard("scale")
+        self.context.set_error(self._scale_error, "")
+        self.context.update_actions_enabled()
 
     def _save_scale(self) -> None:
         key = self._editing_scale
         try:
-            old = section(self.service.scales[key], key) if key else {}
+            old = section(self.context.service.scales[key], key) if key else {}
         except ValueError as error:
-            self.set_error(self._scale_error, str(error))
+            self.context.set_error(self._scale_error, str(error))
             return
         raw = {field: edit.text() for field, edit in self._scale_edits.items()}
         raw["profile"] = self._scale_profile.currentData()
         raw["enabled"] = self._scale_enabled.currentText()
-        before = self.service.pending.copy()
+        before = self.context.service.pending.copy()
         try:
             transport = self._scale_transport.currentData()
             if transport not in SCALE_TRANSPORT_NAMES:
                 raise ValueError("Выберите способ связи.")
-            if raw["profile"] not in self.service.profiles:
+            if raw["profile"] not in self.context.service.profiles:
                 raise ValueError("Выберите ассортимент.")
             name = key or f"scale_{uuid4().hex}"
             password = self._scale_password.text()
@@ -572,27 +560,27 @@ class Scales(FormTools):
             draft.udp_read_retries = self._scale_udp_read_retries.currentData()
             draft.upload_descriptions = self._scale_upload_descriptions.isChecked()
             draft.upload_shelf_life = self._scale_upload_shelf_life.isChecked()
-            draft.password_env = self.service.secret_ref(
+            draft.password_env = self.context.service.secret_ref(
                 password, old.get("password_env")
             )
             entry = draft.to_table()
             try:
-                scale = load_scale(name, entry, self.service.profiles)
+                scale = load_scale(name, entry, self.context.service.profiles)
             except ValueError:
                 self._scale_advanced_button.setChecked(True)
                 raise
             entry["timeout"] = scale.timeout
-            self.persist(scales={**self.service.scales, name: entry})
+            self.context.persist(scales={**self.context.service.scales, name: entry})
         except (OSError, ValueError) as error:
-            self.service.pending = before
-            self.set_error(self._scale_error, describe_error(error))
+            self.context.service.pending = before
+            self.context.set_error(self._scale_error, describe_error(error))
             return
         self._scale_form.hide()
         self._editing_scale = None
         self._scale_password.clear()
-        self.edited_forms.discard("scale")
-        self.set_error(self._scale_error, "")
-        self.saved("Весы сохранены.")
+        self.context.edited_forms.discard("scale")
+        self.context.set_error(self._scale_error, "")
+        self.context.saved("Весы сохранены.")
         self._select_key(self._scale_list, name)
 
     def _edit_scale(self) -> None:
@@ -601,38 +589,38 @@ class Scales(FormTools):
             self._open_scale_form(key)
 
     def _remove_scale(self) -> None:
-        if self.form_open():
-            self.set_error(
+        if self.context.form_open():
+            self.context.set_error(
                 self._scale_error, "Сначала сохраните или закройте открытую форму."
             )
             return
         key = self._selected_key(self._scale_list)
         if key is None:
             return
-        if not self.confirm_removal("Удалить выбранные весы из программы?"):
+        if not self.context.confirm_removal("Удалить выбранные весы из программы?"):
             return
         try:
-            self.persist(
+            self.context.persist(
                 scales={
                     name: scale
-                    for name, scale in self.service.scales.items()
+                    for name, scale in self.context.service.scales.items()
                     if name != key
                 },
                 scale_groups=self._scale_groups_without(key),
             )
         except (OSError, ValueError) as error:
-            self.set_error(self._scale_error, describe_error(error))
+            self.context.set_error(self._scale_error, describe_error(error))
             return
         if self._editing_scale == key:
             self._scale_form.hide()
             self._editing_scale = None
-            self.edited_forms.discard("scale")
-        self.set_error(self._scale_error, "")
-        self.saved("Весы удалены из программы.")
+            self.context.edited_forms.discard("scale")
+        self.context.set_error(self._scale_error, "")
+        self.context.saved("Весы удалены из программы.")
 
     def _scale_groups_without(self, key: str) -> dict[str, Any]:
         groups: dict[str, Any] = {}
-        for group_key, entry in self.service.scale_groups.items():
+        for group_key, entry in self.context.service.scale_groups.items():
             if isinstance(entry, dict):
                 members = entry.get("members")
                 if isinstance(members, list):
@@ -645,17 +633,17 @@ class Scales(FormTools):
 
     def _read_settings_for_scale(self, key: str) -> Settings | None:
         try:
-            entry = section(self.service.scales[key], key)
+            entry = section(self.context.service.scales[key], key)
             return parse_settings(
                 {
-                    "sources": self.service.sources,
-                    "mappings": self.service.mappings,
-                    "profiles": self.service.profiles,
+                    "sources": self.context.service.sources,
+                    "mappings": self.context.service.mappings,
+                    "profiles": self.context.service.profiles,
                     "scales": {key: {**entry, "enabled": True}},
                 }
             )
         except (KeyError, ValueError) as error:
-            self.set_error(self._scale_error, describe_error(error))
+            self.context.set_error(self._scale_error, describe_error(error))
             return None
 
     def _selected_diagnostic_scale(self) -> Scale | None:
@@ -671,10 +659,10 @@ class Scales(FormTools):
         if key is None or (settings := self._read_settings_for_scale(key)) is None:
             return
         scale = settings.scales[key]
-        get_secret = self.snapshot_secrets()
+        get_secret = self.context.snapshot_secrets()
 
         def read(_: Trace) -> list[ScalePlanOutcome]:
-            return operations.plan_scales(
+            return plan_scales(
                 settings,
                 [key],
                 get_secret,
@@ -684,14 +672,14 @@ class Scales(FormTools):
         def show(results: list[ScalePlanOutcome]) -> None:
             (outcome,) = results
             self._write_plan_output.setPlainText(format_write_plan(outcome))
-            self.status.setText(
+            self.context.status.setText(
                 "План записи не построен."
                 if outcome.error
                 else "Данные на весах не изменились."
             )
             self._write_plan_dialog.open()
 
-        self.start_read(
+        self.context.start_read(
             f"{scale.name}: сверяем товары и цены без записи…",
             read,
             show,
@@ -704,36 +692,34 @@ class Scales(FormTools):
         scale = self._selected_diagnostic_scale()
         if key is None or scale is None:
             return
-        get_secret = self.snapshot_secrets()
+        get_secret = self.context.snapshot_secrets()
 
         def read(trace: Trace) -> int:
-            with operations.operation_lock("exchange"):
-                return operations.check_scale(
-                    scale, get_secret(scale.password_env), trace=trace
-                )
+            with operation_lock("exchange"):
+                return check_scale(scale, get_secret(scale.password_env), trace=trace)
 
         def show(capacity: int) -> None:
-            self.service.checked_scales.add(key)
-            self.record_check("scale", key, ScaleMapCheckStatus.PASSED)
-            self.update_actions_enabled()
-            self.status.setText(
+            self.context.service.checked_scales.add(key)
+            self.context.record_check("scale", key, ScaleMapCheckStatus.PASSED)
+            self.context.update_actions_enabled()
+            self.context.status.setText(
                 f"{scale.name}: на связи, вместимость — {capacity} ПЛУ."
             )
 
         def failed() -> None:
-            self.service.checked_scales.discard(key)
-            self.record_check(
+            self.context.service.checked_scales.discard(key)
+            self.context.record_check(
                 "scale",
                 key,
                 ScaleMapCheckStatus.FAILED,
                 self._scale_error.text() or "Проверка не пройдена",
             )
-            self.update_actions_enabled()
+            self.context.update_actions_enabled()
 
-        self.service.checked_scales.discard(key)
-        self.record_check("scale", key, ScaleMapCheckStatus.PENDING)
-        self.update_actions_enabled()
-        self.start_read(
+        self.context.service.checked_scales.discard(key)
+        self.context.record_check("scale", key, ScaleMapCheckStatus.PENDING)
+        self.context.update_actions_enabled()
+        self.context.start_read(
             "Проверка связи с весами…",
             read,
             show,
@@ -749,7 +735,7 @@ class Scales(FormTools):
         yes, no = QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No
         if (
             QMessageBox.question(
-                self.dialog_parent,
+                self.context.dialog_parent,
                 "Подтверждение контрольной этикетки",
                 "Программа не печатает этикетки. Выгрузите тестовый ассортимент "
                 "обычной кнопкой, затем напечатайте этикетку на выбранных весах. "
@@ -761,10 +747,12 @@ class Scales(FormTools):
             )
             == yes
         ):
-            self.service.checked_labels.add(key)
-            self.record_check("label", key, ScaleMapCheckStatus.PASSED)
-            self.update_setup_route()
-            self.status.setText("Контрольная этикетка отмечена как проверенная.")
+            self.context.service.checked_labels.add(key)
+            self.context.record_check("label", key, ScaleMapCheckStatus.PASSED)
+            self.context.update_setup_route()
+            self.context.status.setText(
+                "Контрольная этикетка отмечена как проверенная."
+            )
 
     def _open_scale_diagnostics(self) -> None:
         scale = self._selected_diagnostic_scale()
@@ -787,9 +775,9 @@ class Scales(FormTools):
         try:
             plu = bounded_integer(self._diagnostic_plu.text().strip(), "ПЛУ", 65535)
         except ValueError as error:
-            self.set_error(self._scale_error, str(error))
+            self.context.set_error(self._scale_error, str(error))
             return
-        get_secret = self.snapshot_secrets()
+        get_secret = self.context.snapshot_secrets()
         self._diagnostic_output.clear()
         self._diagnostic_copy.setEnabled(False)
 
@@ -798,8 +786,8 @@ class Scales(FormTools):
                 f"Порт весов: {scale.port}. Локальный порт: {scale.local_port or 'авто'}.",
                 plu=plu,
             )
-            with operations.operation_lock("exchange"):
-                return operations.diagnose_scale(
+            with operation_lock("exchange"):
+                return diagnose_scale(
                     scale, get_secret(scale.password_env), plu, trace=trace
                 )
 
@@ -807,9 +795,9 @@ class Scales(FormTools):
             self._scale_report = self.last_report()
             self._diagnostic_output.setPlainText(text)
             self._diagnostic_copy.setEnabled(bool(self._scale_report))
-            self.status.clear()
+            self.context.status.clear()
 
-        self.start_read(
+        self.context.start_read(
             "Диагностика связи с весами…",
             read,
             show,
@@ -819,12 +807,12 @@ class Scales(FormTools):
         )
 
     def _map_check(self, kind: str, key: str | None, title: str) -> ScaleMapCheck:
-        mark = self.service.check_marks.get((kind, key)) if key else None
+        mark = self.context.service.check_marks.get((kind, key)) if key else None
         passed = key is not None and (
-            (kind == "source" and key in self.service.source_checked)
-            or (kind == "profile" and key in self.service.checked_profiles)
-            or (kind == "scale" and key in self.service.checked_scales)
-            or (kind == "label" and key in self.service.checked_labels)
+            (kind == "source" and key in self.context.service.source_checked)
+            or (kind == "profile" and key in self.context.service.checked_profiles)
+            or (kind == "scale" and key in self.context.service.checked_scales)
+            or (kind == "label" and key in self.context.service.checked_labels)
         )
         if mark is None or (
             passed
@@ -842,15 +830,15 @@ class Scales(FormTools):
 
     def _scale_map_checks(self) -> dict[str, tuple[ScaleMapCheck, ...]]:
         checks: dict[str, tuple[ScaleMapCheck, ...]] = {}
-        for scale_id in self.service.scales:
-            raw = self.service.scales.get(scale_id)
+        for scale_id in self.context.service.scales:
+            raw = self.context.service.scales.get(scale_id)
             profile_id: object = None
             mapping_id: object = None
             source_id: object = None
             if isinstance(raw, Mapping):
                 profile_id = raw.get("profile")
                 raw_profile = (
-                    self.service.profiles.get(profile_id)
+                    self.context.service.profiles.get(profile_id)
                     if isinstance(profile_id, str)
                     else None
                 )
@@ -859,7 +847,7 @@ class Scales(FormTools):
                 if raw_profile is not None:
                     mapping_id = raw_profile.get("mapping")
                 raw_mapping = (
-                    self.service.mappings.get(mapping_id)
+                    self.context.service.mappings.get(mapping_id)
                     if isinstance(mapping_id, str)
                     else None
                 )
@@ -897,12 +885,12 @@ class Scales(FormTools):
         if not self.map_enabled():
             return
         entries = scale_map_entries(
-            self.service.sources,
-            self.service.mappings,
-            self.service.profiles,
-            self.service.scales,
+            self.context.service.sources,
+            self.context.service.mappings,
+            self.context.service.profiles,
+            self.context.service.scales,
             self._scale_map_checks(),
         )
-        choice = operations.show_scale_map(entries, self.dialog_parent)
+        choice = show_scale_map(entries, self.context.dialog_parent)
         if choice is not None:
             self.route(choice)

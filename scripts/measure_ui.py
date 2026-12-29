@@ -43,10 +43,12 @@ def run(root, samples=30, *, no_report=False):
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication, QFileDialog
 
-    from shtrih_print_sync import journal
     from shtrih_print_sync.application.results import Outcome, OutcomeStatus
-    from shtrih_print_sync.gui import OperatorWindow, initialize_style
-    from shtrih_print_sync.local import History, LocalSettings
+    from shtrih_print_sync.gui import initialize_style
+    from shtrih_print_sync.infrastructure.storage.history import History
+    from shtrih_print_sync.infrastructure.storage.local import LocalSettings
+    from shtrih_print_sync.ui import journal
+    from shtrih_print_sync.ui.window import OperatorWindow
 
     app = QApplication([])
     if app.platformName() != "offscreen":

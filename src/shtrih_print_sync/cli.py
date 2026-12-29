@@ -8,21 +8,25 @@ from pathlib import Path
 from filelock import Timeout
 
 from .application.results import Outcome
-from .config import Settings, Source, load_settings, secret
-from .jobs import (
+from .domain.settings import Settings, Source
+from .infrastructure.jobs import (
     SOURCE_ERRORS,
     describe_error,
-    open_source,
     plan_scales,
     preview_catalog,
     run_scales,
     source_error_message,
     source_for_profile,
-    source_label,
     unexpected_error,
 )
-from .odata import entity_metadata
-from .presentation.formatting import catalog_notes, format_write_plan, warning_lines
+from .infrastructure.odata.client import entity_metadata, open_source
+from .infrastructure.storage.config import load_settings, secret
+from .presentation.formatting import (
+    catalog_notes,
+    format_write_plan,
+    source_label,
+    warning_lines,
+)
 
 
 async def show_metadata(source: Source, entity: str | None) -> None:

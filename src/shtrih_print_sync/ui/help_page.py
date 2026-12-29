@@ -15,11 +15,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .icons import glyph_icon
-from .operator_widgets import label, page_layout
+from .widgets.icons import glyph_icon
+from .widgets.operator import label, page_layout
 
 UNKNOWN_VERSION = "не определена"
-NOTICES = Path(__file__).with_name("THIRD-PARTY.txt")
+NOTICES = Path(__file__).resolve().parents[1] / "THIRD-PARTY.txt"
 
 SECTIONS = (
     (

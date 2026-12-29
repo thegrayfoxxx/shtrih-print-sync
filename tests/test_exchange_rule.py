@@ -6,8 +6,19 @@ from uuid import UUID
 import pytest
 from python_1c_odata import Infobase
 
-from shtrih_print_sync import odata
-from shtrih_print_sync.config import MissingSku, MultipleSku, load_profile
+from shtrih_print_sync.application.catalog import read_unf_codes
+from shtrih_print_sync.domain.settings import MissingSku, MultipleSku
+from shtrih_print_sync.domain.unf import sku_codes
+from shtrih_print_sync.domain.values import EMPTY_GUID
+from shtrih_print_sync.infrastructure.odata import client as odata_client
+from shtrih_print_sync.infrastructure.odata.source import ODataSource
+from shtrih_print_sync.infrastructure.odata.unf import (
+    SCALE_RULE_TYPE,
+    UNF_PLU,
+    UNF_RULES,
+    UNF_SKU,
+)
+from shtrih_print_sync.infrastructure.storage.decoding import load_profile
 
 APPLE, PEAR, RULE, VARIANT = (str(UUID(int=n)) for n in range(1, 5))
 
@@ -34,7 +45,7 @@ def test_policy_is_scoped_to_exchange_rule():
         load_profile(dict(base, code_source="unf_sku", multiple_sku="assigned"))
 
 
-def sku(product, number, *, characteristic=odata.EMPTY_GUID, batch=odata.EMPTY_GUID):
+def sku(product, number, *, characteristic=EMPTY_GUID, batch=EMPTY_GUID):
     return {
         "Номенклатура_Key": product,
         "SKU": number,
@@ -45,25 +56,29 @@ def sku(product, number, *, characteristic=odata.EMPTY_GUID, batch=odata.EMPTY_G
 
 def legacy(monkeypatch, rows, assignments, *, fixed, **options):
     async def read_rows(db, entity, fields, condition, *, optional_fields=()):
-        if entity == odata.UNF_RULES:
-            return [{"ТипПодключаемогоОборудования": odata.SCALE_RULE_TYPE}]
-        if entity == odata.UNF_SKU:
+        if entity == UNF_RULES:
+            return [{"ТипПодключаемогоОборудования": SCALE_RULE_TYPE}]
+        if entity == UNF_SKU:
             return rows
-        assert entity == odata.UNF_PLU
+        assert entity == UNF_PLU
         return [
             {"КодТовараSKU": number, "КодТовараPLU": plu} for number, plu in assignments
         ]
 
-    monkeypatch.setattr(odata, "read_rows", read_rows)
+    monkeypatch.setattr(odata_client, "read_rows", read_rows)
     names = {row["Номенклатура_Key"]: "Товар" for row in rows}
     db = Infobase("http://127.0.0.1", "test", "u", "p")
-    return asyncio.run(odata.read_unf_codes(db, names, RULE, fixed=fixed, **options))
+    return asyncio.run(
+        read_unf_codes(
+            ODataSource(db, odata_client.read_rows), names, RULE, fixed=fixed, **options
+        )
+    )
 
 
 @pytest.mark.parametrize("fixed", [False, True])
 def test_two_base_skus_with_one_assignment(monkeypatch, fixed):
     rows = [sku(APPLE, 501), sku(APPLE, 502)]
-    codes, issues = odata.sku_codes(rows, {APPLE: "Товар"}, MissingSku.SKIP)
+    codes, issues = sku_codes(rows, {APPLE: "Товар"}, MissingSku.SKIP)
     assert not codes
     assert [(i.code, i.action) for i in issues] == [("sku_ambiguous", "block")]
     codes, issues = legacy(monkeypatch, rows, [(502, 7)], fixed=fixed)

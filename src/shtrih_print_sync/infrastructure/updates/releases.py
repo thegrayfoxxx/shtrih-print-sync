@@ -20,7 +20,7 @@ from aiohttp import (
     TCPConnector,
 )
 
-from .config import write_json
+from ..storage.files import write_json
 
 REPOSITORY = "thegrayfoxxx/shtrih-print-sync"
 RELEASES_PATH = f"/{REPOSITORY}/releases"

@@ -21,9 +21,9 @@ from shtrih_print_sdk import (
 )
 from shtrih_print_sdk import ScaleError as SDKError
 
-from ...diagnostics import Trace, error_summary, step
 from ...domain.settings import Scale, ScaleTransport
 from ...domain.values import bounded_integer
+from ..diagnostics.trace import Trace, error_summary, step
 
 type OpenScale = Callable[[Scale, str], AbstractContextManager[ScaleClient]]
 
@@ -89,12 +89,12 @@ def check_scale(
     scale: Scale,
     password: str,
     *,
-    opener: OpenScale = open_scale,
+    opener: OpenScale | None = None,
     trace: Trace | None = None,
 ) -> int:
     try:
         with (
-            opener(scale, password) as client,
+            (opener or open_scale)(scale, password) as client,
             scale_step(trace, "Чтение вместимости ПЛУ"),
         ):
             return bounded_integer(
@@ -109,13 +109,13 @@ def diagnose_scale(
     password: str,
     plu: int,
     *,
-    opener: OpenScale = open_scale,
+    opener: OpenScale | None = None,
     trace: Trace | None = None,
 ) -> str:
     plu = bounded_integer(plu, "ПЛУ", 65535)
     lines: list[str] = []
     try:
-        with opener(scale, password) as client:
+        with (opener or open_scale)(scale, password) as client:
             try:
                 with scale_step(trace, "Чтение вместимости ПЛУ"):
                     capacity = client.read_plu_capacity()
@@ -269,7 +269,7 @@ def fast_load_mode(
     password: str,
     trace: Trace | None,
     *,
-    opener: OpenScale = open_scale,
+    opener: OpenScale | None = None,
 ) -> Generator[None]:
     failure: BaseException | None = None
     try:
@@ -298,7 +298,9 @@ def fast_load_mode(
                 # После таймаута сеанс может быть закрыт. Повторяем только
                 # выключение режима, не запись товаров.
                 with scale_step(trace, "Выключение быстрой загрузки в новом сеансе"):
-                    recovery = session.enter_context(opener(scale, password))
+                    recovery = session.enter_context(
+                        (opener or open_scale)(scale, password)
+                    )
                     recovery.set_fast_load(False)
             except (OSError, ScaleError) as error:
                 message = (

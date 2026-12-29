@@ -11,7 +11,7 @@ Produces, next to ``ShtrihPrintSync-Setup.exe``:
 
 The private seed is read from the ``UPDATE_SIGNING_KEY`` environment variable
 as standard Base64 of the raw 32-byte Ed25519 seed.  The derived public key
-must match ``shtrih_print_sync.update_key.PUBLIC_KEY``; otherwise nothing is
+must match ``shtrih_print_sync.infrastructure.updates.key.PUBLIC_KEY``; otherwise nothing is
 written and the process fails.  The secret is never printed or stored.
 """
 
@@ -33,7 +33,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
 
-from shtrih_print_sync.update_key import PUBLIC_KEY
+from shtrih_print_sync.infrastructure.updates.key import PUBLIC_KEY
 
 INSTALLER_NAME: Final = "ShtrihPrintSync-Setup.exe"
 MANIFEST_NAME: Final = "update-manifest.json"
@@ -75,7 +75,7 @@ def _expected_public_key() -> bytes:
         raw = b""
     if len(raw) != PUBLIC_KEY_SIZE:
         raise SigningError(
-            "shtrih_print_sync.update_key.PUBLIC_KEY must be the raw 32-byte "
+            "shtrih_print_sync.infrastructure.updates.key.PUBLIC_KEY must be the raw 32-byte "
             "Ed25519 public key."
         )
     return raw
@@ -148,7 +148,7 @@ def _load_private_key() -> ed25519.Ed25519PrivateKey:
         raise SigningError(
             "The key in "
             f"{SECRET_NAME} does not match "
-            "shtrih_print_sync.update_key.PUBLIC_KEY."
+            "shtrih_print_sync.infrastructure.updates.key.PUBLIC_KEY."
         )
     return private_key
 

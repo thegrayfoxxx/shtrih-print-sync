@@ -8,10 +8,11 @@ from shtrih_print_sdk import ScaleClient
 from shtrih_print_sdk import ScaleError as SDKError
 
 from ...application.results import WritePlanEntry
-from ...diagnostics import Trace, step
 from ...domain.catalog import Product, validate_catalog
 from ...domain.settings import Scale
 from ...domain.values import bounded_integer
+from ..diagnostics.trace import Trace, step
+from . import client as connection
 from .client import (
     OpenScale,
     PluConflict,
@@ -19,7 +20,6 @@ from .client import (
     ScaleReader,
     check_item_code,
     describe_sdk_error,
-    open_scale,
     read_matching_plu,
 )
 from .descriptions import check_descriptions
@@ -71,7 +71,7 @@ def open_checked_scale(
     trace: Trace | None,
     *,
     on_progress: Callable[[str], None] | None = None,
-    opener: OpenScale = open_scale,
+    opener: OpenScale | None = None,
     collect_conflicts: bool = False,
 ) -> tuple[ScaleClient, list[CheckedRecord]]:
     """Прочитать и проверить записи; при обычной выгрузке остановиться на конфликте."""
@@ -83,7 +83,7 @@ def open_checked_scale(
         password,
         trace=trace,
         collect_conflicts=collect_conflicts,
-        opener=opener,
+        opener=opener or connection.open_scale,
     )
     read = reader.read
     checked: list[CheckedRecord] = []
@@ -116,7 +116,7 @@ def plan_scale(
     password: str,
     products: list[Product],
     *,
-    opener: OpenScale = open_scale,
+    opener: OpenScale | None = None,
     trace: Trace | None = None,
     on_progress: Callable[[str], None] | None = None,
 ) -> tuple[WritePlanEntry, ...]:
@@ -132,7 +132,7 @@ def plan_scale(
                 trace,
                 on_progress=on_progress,
                 collect_conflicts=True,
-                opener=opener,
+                opener=opener or connection.open_scale,
             )
     except SDKError as error:
         raise ScaleError(f"Открытие канала: {describe_sdk_error(error)}") from error

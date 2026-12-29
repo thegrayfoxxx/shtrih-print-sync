@@ -11,8 +11,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from xml.etree import ElementTree
 
-from shtrih_print_sync.config import Scale
-from shtrih_print_sync.scale import check_scale
+from shtrih_print_sync.domain.settings import Scale
+from shtrih_print_sync.infrastructure.scales.client import check_scale
 
 HOST = "127.0.0.1"
 
@@ -64,11 +64,32 @@ def run_tests(port: int, report: Path) -> None:
 
 
 @contextmanager
+def _emulator_directory() -> Generator[str]:
+    directory = TemporaryDirectory()
+    try:
+        yield directory.name
+    finally:
+        # Windows иногда освобождает журнал позже завершения процесса-обёртки.
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                directory.cleanup()
+                break
+            except PermissionError as error:
+                if (
+                    getattr(error, "winerror", None) != 32
+                    or time.monotonic() >= deadline
+                ):
+                    raise
+                time.sleep(0.1)
+
+
+@contextmanager
 def emulator(*, layout: int = 0) -> Generator[int]:
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
         probe.bind((HOST, 0))
         port = probe.getsockname()[1]
-    with TemporaryDirectory() as tmp:
+    with _emulator_directory() as tmp:
         log = Path(tmp) / "emulator.log"
         with (
             log.open("wb") as stream,

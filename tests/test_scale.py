@@ -4,17 +4,22 @@ from pathlib import Path
 
 import pytest
 
-from shtrih_print_sync.catalog import CatalogResult, Product
-from shtrih_print_sync.config import Scale, ScaleTransport, Settings, Source
-from shtrih_print_sync.diagnostic_settings import LogSettings, save_log_settings
-from shtrih_print_sync.diagnostics import Trace, resolve_report
-from shtrih_print_sync.jobs import Outcome, ScaleProgress, run_scales
-from shtrih_print_sync.scale import (
+from shtrih_print_sync.application.results import Outcome, ScaleProgress, UploadResult
+from shtrih_print_sync.domain.catalog import CatalogResult, Product
+from shtrih_print_sync.domain.settings import Scale, ScaleTransport, Settings, Source
+from shtrih_print_sync.infrastructure.diagnostics.settings import (
+    LogSettings,
+    save_log_settings,
+)
+from shtrih_print_sync.infrastructure.diagnostics.trace import Trace, resolve_report
+from shtrih_print_sync.infrastructure.jobs import run_scales
+from shtrih_print_sync.infrastructure.scales.client import (
     ScaleError,
-    UploadResult,
     check_scale,
     open_scale,
-    plan_scale,
+)
+from shtrih_print_sync.infrastructure.scales.preflight import plan_scale
+from shtrih_print_sync.infrastructure.scales.upload import (
     upload_scale,
     upload_scale_batch,
 )

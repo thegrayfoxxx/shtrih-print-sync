@@ -8,25 +8,18 @@ import pytest
 from filelock import FileLock
 
 from shtrih_print_sync.application.results import Outcome, OutcomeStatus
-from shtrih_print_sync.config import (
-    DEFAULT_SOURCE_ID,
-    ScaleGroup,
-    load_settings,
-    normalize_sources,
-)
-from shtrih_print_sync.diagnostic_settings import (
+from shtrih_print_sync.domain.settings import DEFAULT_SOURCE_ID, ScaleGroup
+from shtrih_print_sync.infrastructure.diagnostics.settings import (
     LogSettings,
     load_log_settings,
     save_log_settings,
 )
-from shtrih_print_sync.infrastructure.storage.files import operation_lock
-from shtrih_print_sync.local import (
-    History,
-    HistoryStatus,
-    LocalSettings,
-    credential_refs,
-    write_json,
-)
+from shtrih_print_sync.infrastructure.storage.config import load_settings
+from shtrih_print_sync.infrastructure.storage.files import operation_lock, write_json
+from shtrih_print_sync.infrastructure.storage.history import History
+from shtrih_print_sync.infrastructure.storage.local import LocalSettings
+from shtrih_print_sync.infrastructure.storage.migrations import normalize_sources
+from shtrih_print_sync.infrastructure.storage.settings import credential_refs
 
 
 def test_exchange_lock_excludes_other_process_until_release(tmp_path, monkeypatch):
@@ -103,7 +96,7 @@ def test_history_reclassifies_legacy_partial_result(tmp_path: Path) -> None:
         )
     history = History(path)
     assert history.last_successes() == {}
-    assert history.recent()[0][3] == HistoryStatus.PARTIAL
+    assert history.recent()[0][3] == OutcomeStatus.PARTIAL
 
 
 def test_history_records_unprocessed_without_changing_last_success(
@@ -118,7 +111,7 @@ def test_history_records_unprocessed_without_changing_last_success(
     history.record("sync", result, "scale")
 
     assert history.last_successes() == last_success
-    assert history.recent()[0][3:] == (HistoryStatus.UNPROCESSED, result.message)
+    assert history.recent()[0][3:] == (OutcomeStatus.UNPROCESSED, result.message)
 
 
 class Vault:
@@ -140,7 +133,9 @@ class Vault:
 
 def test_invalid_disabled_scale_only_allowed_unchanged(tmp_path, monkeypatch):
     vault = Vault()
-    monkeypatch.setattr("shtrih_print_sync.local.WinVaultKeyring", lambda: vault)
+    monkeypatch.setattr(
+        "shtrih_print_sync.infrastructure.storage.local.WinVaultKeyring", lambda: vault
+    )
     storage = LocalSettings(tmp_path)
     data = {"sources": {}, "profiles": {}, "scales": {"old": {"enabled": False}}}
     with pytest.raises(ValueError, match="old"):
@@ -159,7 +154,9 @@ def test_credential_rotation_keeps_previous_config_on_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     vault = Vault()
-    monkeypatch.setattr("shtrih_print_sync.local.WinVaultKeyring", lambda: vault)
+    monkeypatch.setattr(
+        "shtrih_print_sync.infrastructure.storage.local.WinVaultKeyring", lambda: vault
+    )
     storage = LocalSettings(tmp_path)
 
     def settings(key: str) -> dict[str, object]:
@@ -193,7 +190,9 @@ def test_secret_cleanup_preserves_commit_or_original_failure(
     tmp_path, monkeypatch, failure
 ):
     vault = Vault()
-    monkeypatch.setattr("shtrih_print_sync.local.WinVaultKeyring", lambda: vault)
+    monkeypatch.setattr(
+        "shtrih_print_sync.infrastructure.storage.local.WinVaultKeyring", lambda: vault
+    )
     storage = LocalSettings(tmp_path)
 
     def config(prefix):
@@ -232,7 +231,7 @@ def test_secret_cleanup_preserves_commit_or_original_failure(
     monkeypatch.setattr(vault, "set_password", write)
     monkeypatch.setattr(vault, "delete_password", delete)
     if failure == "json":
-        monkeypatch.setattr("shtrih_print_sync.local.write_json", reject_json)
+        monkeypatch.setattr(storage, "_write", reject_json)
     if failure in ("second", "json"):
         with pytest.raises(
             (OSError, ValueError), match="disk full|Не удалось сохранить"
@@ -335,7 +334,9 @@ def test_local_canonical_multi_source_save_keeps_refs_without_churn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     vault = Vault()
-    monkeypatch.setattr("shtrih_print_sync.local.WinVaultKeyring", lambda: vault)
+    monkeypatch.setattr(
+        "shtrih_print_sync.infrastructure.storage.local.WinVaultKeyring", lambda: vault
+    )
     storage = LocalSettings(tmp_path)
 
     def source(name: str) -> dict[str, object]:
@@ -382,7 +383,9 @@ def test_save_reports_busy_settings_lock_without_changes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     vault = Vault()
-    monkeypatch.setattr("shtrih_print_sync.local.WinVaultKeyring", lambda: vault)
+    monkeypatch.setattr(
+        "shtrih_print_sync.infrastructure.storage.local.WinVaultKeyring", lambda: vault
+    )
     storage = LocalSettings(tmp_path)
     initial = {
         "source": {
@@ -418,7 +421,9 @@ def test_save_does_not_overwrite_malformed_settings_or_credentials(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     vault = Vault()
-    monkeypatch.setattr("shtrih_print_sync.local.WinVaultKeyring", lambda: vault)
+    monkeypatch.setattr(
+        "shtrih_print_sync.infrastructure.storage.local.WinVaultKeyring", lambda: vault
+    )
     storage = LocalSettings(tmp_path)
     storage.path.write_text("{broken", encoding="utf-8")
     data = {
@@ -600,7 +605,7 @@ def test_history_records_snapshot_titles_and_keeps_detailed_tuples(
         detailed[0][0],
         "Прилавок",
         "sync",
-        HistoryStatus.SUCCESS,
+        OutcomeStatus.SUCCESS,
         "Записано",
     )
     assert detailed[0][5] == ""
@@ -645,7 +650,7 @@ def test_legacy_history_rows_get_empty_snapshot_titles_after_migration(
 
     run = history.recent_runs()[0]
     entry = run.entries[0]
-    assert entry.status == HistoryStatus.PARTIAL
+    assert entry.status == OutcomeStatus.PARTIAL
     assert entry.source_title == ""
     assert entry.assortment_title == ""
     assert len(history.recent_detailed()[0]) == 6

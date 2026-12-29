@@ -18,8 +18,10 @@ ALLOWED = {
         "application",
         "infrastructure",
         "presentation",
-        "diagnostics",
     },
+    "ui": {"domain", "application", "presentation", "infrastructure", "ui"},
+    "cli.py": {"domain", "application", "presentation", "infrastructure"},
+    "gui.py": {"ui", "infrastructure"},
 }
 
 
@@ -40,8 +42,16 @@ def forbidden(layer, target):
     root, _, rest = target.partition(".")
     if root == PACKAGE:
         return rest.split(".")[0] not in ALLOWED[layer]
-    if layer == "infrastructure":
+    if layer in {"infrastructure", "cli.py"}:
         return root.startswith(("PySide", "PyQt"))
+    if layer in {"ui", "gui.py"}:
+        return root in {
+            "shtrih_print_sdk",
+            "python_1c_odata",
+            "keyring",
+            "winreg",
+            "ctypes",
+        }
     return (
         root not in sys.stdlib_module_names
         or root in {"sqlite3", "socket", "http", "winreg", "subprocess", "ctypes"}
@@ -110,6 +120,11 @@ def violations(files):
         ("presentation/text.py", "from PySide6.QtCore import Qt"),
         ("infrastructure/storage/db.py", "from ...ui.window import OperatorWindow"),
         ("infrastructure/storage/db.py", "from ...admin import SettingsPage"),
+        ("ui/window.py", "from ..gui import main"),
+        ("ui/settings/editor.py", "from ...config import load_settings"),
+        ("ui/window.py", "from shtrih_print_sdk import ScaleClient"),
+        ("cli.py", "from .ui import journal"),
+        ("gui.py", "from . import cli"),
     ],
 )
 def test_rejects_forbidden_dependency(source, statement):
@@ -145,3 +160,13 @@ def test_dependencies():
     }
     assert files
     assert not (errors := violations(files)), "\n".join(errors)
+
+
+def test_root_contains_only_entry_points():
+    root = Path(__file__).resolve().parents[1] / "src/shtrih_print_sync"
+    assert {path.name for path in root.glob("*.py")} == {
+        "__init__.py",
+        "__main__.py",
+        "cli.py",
+        "gui.py",
+    }
