@@ -188,6 +188,11 @@ uv run --isolated --locked --no-dev --group build pyinstaller --onefile --window
 В сборке используются Qt, PySide6 и Shiboken на условиях GNU LGPL v3.
 В обеих Windows-версиях откройте F1 и внизу справки выберите «Лицензии
 и уведомления». Текст доступен без интернета, его можно выделить и скопировать.
+Для [пересборки с изменённой библиотекой](packaging/windows/README.md)
+выберите исходный код приложения по тегу вашей версии. Для Qt 6.12.1 доступны
+[Qt](https://download.qt.io/archive/qt/6.12/6.12.1/single/qt-everywhere-src-6.12.1.zip),
+[PySide6 и Shiboken](https://download.qt.io/official_releases/QtForPython/pyside6/PySide6-6.12.1-src/pyside-setup-everywhere-src-6.12.1.zip)
+и [контрольные суммы](packaging/windows/qt-sources.sha256).
 Перед распространением проверьте [условия поставки](docs/windows-upgrade-check.md).
 
 ## Выпуск релиза
@@ -209,6 +214,11 @@ Workflow выпуска запускается при отправке стаб�
 К релизу также прикладываются `update-manifest.json`,
 `update-manifest.sig` и контрольные суммы `SHA256SUMS.txt`. По подписанному
 манифесту установленная версия проверяет скачанный установщик.
+
+Для новых выпусков workflow отдельно публикует `THIRD-PARTY.txt`,
+`native-components.json`, два ZIP с исходниками библиотек и `qt-sources.sha256`.
+Уже опубликованная 0.9.0 содержит пять файлов; для неё используйте ссылки выше.
+Для установки программы скачивать архивы исходников не требуется.
 
 Установщик собирается для текущего пользователя и не требует прав
 администратора. DrvLP в артефакты не входит и устанавливается отдельно.

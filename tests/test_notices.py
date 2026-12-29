@@ -19,6 +19,9 @@ def test_notices_include_both_qt_licenses_and_wheel_text(tmp_path):
     assert "Python notice" in text and "filelock" in text
     assert "qt-everywhere-src-6.12.1.zip" in text
     assert "pyside-setup-everywhere-src-6.12.1.zip" in text
+    assert "Microsoft Visual C++ Runtime" in text
+    assert "qt-sources.sha256" in text
+    assert "/releases/tag/v" in text
     assert "libffi - Copyright" in text
     assert "OpenSSL Project Authors" in text
     assert "Mesa llvmpipe" in text
@@ -33,3 +36,19 @@ def test_notices_include_both_qt_licenses_and_wheel_text(tmp_path):
         collect([*packages, missing], license_path)
     with pytest.raises(ValueError, match="Review Qt"):
         collect([SimpleNamespace(name="shiboken6", version="99")], license_path)
+
+
+def test_source_checksums_match_both_release_downloads():
+    version = run_path(str(SCRIPT))["QT_VERSION"]
+    lines = SCRIPT.with_name("qt-sources.sha256").read_text().splitlines()
+    workflow = (SCRIPT.parents[2] / ".github/workflows/release.yml").read_text()
+    names = []
+    for line in lines:
+        digest, name = line.split("  ")
+        assert len(digest) == 64 and len(bytes.fromhex(digest)) == 32
+        assert f"/{name}\n" in workflow
+        names.append(name)
+    assert names == [
+        f"qt-everywhere-src-{version}.zip",
+        f"pyside-setup-everywhere-src-{version}.zip",
+    ]

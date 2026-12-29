@@ -19,3 +19,20 @@ def test_native_inventory_keeps_both_copies_and_files_without_metadata():
     toc.clear()
     with pytest.raises(ValueError, match="No native"):
         inventory(archive)
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {"path": "PySide6/MSVCP140_1.dll"},
+        {"path": "shiboken6/VCRUNTIME140.dll"},
+        {"path": "ucrtbase.dll"},
+        {"path": "api-ms-win-crt-string-l1-1-0.dll"},
+        {"path": "other.DLL", "company": "Microsoft Corporation"},
+    ],
+)
+def test_system_runtime_rejects_embedded_microsoft_dlls(row):
+    check = run_path(str(SCRIPT))["check_system_runtime"]
+    check([{"path": "PySide6/Qt6Core.dll", "company": "The Qt Company Ltd."}])
+    with pytest.raises(ValueError, match="Microsoft DLLs"):
+        check([row])

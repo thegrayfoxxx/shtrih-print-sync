@@ -176,3 +176,43 @@ Python 3.12 x64 и uv. Ключ подписи, установщик и DrvLP н
 версии используйте SHA-256 и сведения поставщика. Отдельно проверяйте
 статически включённые компоненты, среду выполнения Microsoft и установщик:
 перечень вложенных DLL, PYD и EXE их полностью не описывает.
+
+### Архивы исходников для выпуска
+
+Задание `sources` скачивает два ZIP с download.qt.io и проверяет их по
+`qt-sources.sha256` до подписи. При обновлении Qt сверяйте контрольные
+суммы с файлами `.zip.sha256` поставщика и версии с Windows-пакетами,
+включая исправления поставщика. Обновляйте ссылки в документации,
+`notices.py` и workflow вместе. При локальных исправлениях добавьте
+соответствующие изменённые исходники и инструкции для их сборки.
+После публикации сохраните доступ к архивам и описанию пересборки на весь
+срок распространения программы. Не удаляйте эти сведения при правке релиза.
+
+### Microsoft Runtime: проверка перед выпуском
+
+Проверьте `native-components.json` для конкретного EXE. В 0.9.0 есть
+`MSVCP140*.dll` и `VCRUNTIME140*.dll` из пакетов PySide6 и Shiboken,
+две копии `VCRUNTIME140*.dll` в корне, `ucrtbase.dll` и `api-ms-win-*`.
+Для каждой группы установите источник, версию и применимые права. Сверьте
+[правила Microsoft](https://learn.microsoft.com/cpp/windows/redistributing-visual-cpp-files),
+[перечень Visual Studio 2022](https://learn.microsoft.com/visualstudio/releases/2022/redistribution),
+условия Windows SDK и раздел Microsoft Distributable Code в лицензии Python.
+Наличие DLL в пакете не подтверждает права на её дальнейшее распространение.
+До подтверждения условий владельцем отложите публикацию сборки с этими DLL.
+
+Для проверки альтернативы на отдельной Windows x64 с установленным
+[Microsoft Visual C++ Redistributable x64](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)
+выполните из корня проекта в PowerShell:
+
+```powershell
+uv run --isolated --locked --no-dev --group build python packaging/windows/notices.py
+uv run --isolated --locked --no-dev --group build pyinstaller --workpath build/system-runtime --distpath dist/system-runtime packaging/windows/system-runtime.spec
+uv run --isolated --locked --no-dev --group build python packaging/windows/audit_bundle.py --system-runtime dist/system-runtime/ShtrihPrintSyncSystem.exe
+```
+
+Это тестовый вариант вне основного процесса обновления. Он полагается
+на системные DLL. Проверка отклоняет известные имена библиотек среды
+выполнения и DLL с указанием Microsoft в поле компании. Она не выявляет
+статически включённый код. Перед переходом на этот вариант проверьте
+наличие среды выполнения на целевых кассах, поведение при её отсутствии
+и обновление старых установок. Не заменяйте действующий EXE вручную.

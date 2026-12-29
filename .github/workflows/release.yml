@@ -20,6 +20,31 @@ jobs:
   udp:
     uses: ./.github/workflows/udp.yml
 
+  sources:
+    name: Verify Qt and Qt for Python source archives
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Fetch sources and check pinned SHA-256 values
+        run: |
+          mkdir source-assets
+          cp packaging/windows/qt-sources.sha256 source-assets/
+          cd source-assets
+          curl --proto '=https' -fsSL --retry 3 --max-time 600 -O \
+            https://download.qt.io/archive/qt/6.12/6.12.1/single/qt-everywhere-src-6.12.1.zip
+          curl --proto '=https' -fsSL --retry 3 --max-time 600 -O \
+            https://download.qt.io/official_releases/QtForPython/pyside6/PySide6-6.12.1-src/pyside-setup-everywhere-src-6.12.1.zip
+          sha256sum --strict -c qt-sources.sha256
+      - uses: actions/upload-artifact@v7
+        with:
+          name: qt-sources
+          path: source-assets/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
   build:
     name: Build Windows x64 artifacts
     runs-on: windows-latest
@@ -201,6 +226,8 @@ jobs:
           New-Item -ItemType Directory -Force 'dist\release' | Out-Null
           Copy-Item 'dist\windows\ShtrihPrintSync.exe' 'dist\release\ShtrihPrintSync.exe'
           Copy-Item 'dist\installer\ShtrihPrintSync-Setup.exe' 'dist\release\ShtrihPrintSync-Setup.exe'
+          Copy-Item 'build\THIRD-PARTY.txt' 'dist\release\THIRD-PARTY.txt'
+          Copy-Item 'build\native-components.json' 'dist\release\native-components.json'
 
           $names = @('ShtrihPrintSync.exe', 'ShtrihPrintSync-Setup.exe')
           $lines = foreach ($name in $names) {
@@ -298,7 +325,7 @@ jobs:
   sign:
     name: Sign self-update manifest
     if: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
-    needs: [build, upgrade, udp]
+    needs: [build, upgrade, udp, sources]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -325,7 +352,7 @@ jobs:
       - name: Verify candidate files before signing
         working-directory: dist/release
         run: |
-          for file in ShtrihPrintSync.exe ShtrihPrintSync-Setup.exe SHA256SUMS.txt; do
+          for file in ShtrihPrintSync.exe ShtrihPrintSync-Setup.exe SHA256SUMS.txt THIRD-PARTY.txt native-components.json; do
             test -s "$file" || exit 1
           done
           sha256sum ShtrihPrintSync.exe ShtrihPrintSync-Setup.exe | diff -u SHA256SUMS.txt -
@@ -364,17 +391,30 @@ jobs:
           name: windows-release-signed
           path: release-assets
 
+      - name: Download verified source archives
+        uses: actions/download-artifact@v7
+        with:
+          name: qt-sources
+          path: source-assets
+
+      - name: Recheck source archives
+        working-directory: source-assets
+        run: sha256sum --strict -c qt-sources.sha256
+
       - name: Create release from the existing tag
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
           files=(release-assets/{ShtrihPrintSync.exe,ShtrihPrintSync-Setup.exe,SHA256SUMS.txt,update-manifest.json,update-manifest.sig})
+          files+=(release-assets/{THIRD-PARTY.txt,native-components.json})
+          files+=(source-assets/{qt-everywhere-src-*.zip,pyside-setup-everywhere-src-*.zip,qt-sources.sha256})
           for file in "${files[@]}"; do
             test -s "$file" || exit 1
           done
           gh release create "$TAG" "${files[@]}" \
             --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
+            --notes "Qt, PySide6 и Shiboken (LGPL v3): исходники в двух ZIP ниже, суммы в qt-sources.sha256. [Пересборка с изменённой библиотекой](https://github.com/$GITHUB_REPOSITORY/tree/$TAG/packaging/windows). Лицензии: THIRD-PARTY.txt." \
             --generate-notes \
             --title "Shtrih Print Sync $TAG"

@@ -44,14 +44,32 @@ def inventory(archive, inspect=version_info):
     return files
 
 
+def check_system_runtime(components) -> None:
+    unexpected = []
+    for row in components:
+        name = row["path"].split("/")[-1].lower()
+        if name.endswith(".dll") and (
+            "microsoft" in row.get("company", "").lower()
+            or name.startswith(
+                ("api-ms-win-", "ucrtbase", "msvcp", "vcruntime", "concrt")
+            )
+        ):
+            unexpected.append(row["path"])
+    if unexpected:
+        raise ValueError(f"Microsoft DLLs in system runtime build: {unexpected}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("exe", type=Path)
+    parser.add_argument("--system-runtime", action="store_true")
     args = parser.parse_args()
     reader = import_module("PyInstaller.archive.readers").CArchiveReader
     with args.exe.open("rb") as stream:
         digest = file_digest(stream, "sha256").hexdigest()
     components = inventory(reader(str(args.exe)))
+    if args.system_runtime:
+        check_system_runtime(components)
     print(json.dumps({"exe_sha256": digest, "components": components}, indent=2))
 
 

@@ -18,6 +18,7 @@ def read_notice(path: Path) -> str:
 
 
 def collect(packages, python_license: Path) -> str:
+    release = f"https://github.com/thegrayfoxxx/shtrih-print-sync/releases/tag/v{version('shtrih-print-sync')}"
     sections = [
         "ШТРИХ-ПРИНТ Синхронизация — лицензии и уведомления",
         read_notice(ROOT / "LICENSE"),
@@ -25,6 +26,7 @@ def collect(packages, python_license: Path) -> str:
         "Разрешается изменять библиотеки и проводить обратную разработку "
         "для отладки таких изменений.\n"
         "Copyright (C) The Qt Company Ltd. and other contributors.\n"
+        f"Архивы исходников библиотек и файл qt-sources.sha256: {release}\n"
         f"Qt: https://download.qt.io/archive/qt/6.12/{QT_VERSION}/single/"
         f"qt-everywhere-src-{QT_VERSION}.zip\n"
         "PySide6 и Shiboken: https://download.qt.io/official_releases/QtForPython/"
@@ -35,6 +37,11 @@ def collect(packages, python_license: Path) -> str:
         read_notice(HERE / "LGPL-3"),
         read_notice(HERE / "GPL-3"),
         f"Python {sys.version.split()[0]}\n{read_notice(python_license)}",
+        "Библиотеки Microsoft Visual C++ Runtime и Universal CRT — "
+        "© Microsoft Corporation. На компоненты Microsoft распространяются "
+        "отдельные условия поставщика. См. также раздел Microsoft Distributable "
+        "Code в лицензии Python и перечень файлов:\n"
+        "https://learn.microsoft.com/visualstudio/releases/2022/redistribution",
         "OpenSSL — Copyright The OpenSSL Project Authors. "
         "https://www.openssl.org/\n" + read_notice(HERE / "OpenSSL-LICENSE.txt"),
         "libffi — https://github.com/libffi/libffi\n"
