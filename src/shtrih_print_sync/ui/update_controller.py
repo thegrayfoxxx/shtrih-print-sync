@@ -1,6 +1,7 @@
 """Проверка обновлений, загрузка и передача управления установщику."""
 
 import asyncio
+import sqlite3
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime
@@ -26,6 +27,7 @@ from PySide6.QtWidgets import (
 
 from ..application.updates import InstallConditions
 from ..infrastructure.jobs import unexpected_error
+from ..infrastructure.storage.automation import AutomationStore
 from ..infrastructure.storage.files import operation_lock
 from ..infrastructure.updates.package import (
     UpdateProgress,
@@ -631,6 +633,12 @@ class UpdateController:
             )
 
     def _install_wait_reason(self, *, protect_retry: bool = True) -> str:
+        try:
+            rules = AutomationStore(self._data_directory).read().rules
+            if any(rule.phase in ("test", "on") for rule in rules.values()):
+                return "Отключите расписания автовыгрузки перед обновлением программы."
+        except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
+            return "Проверьте состояние автовыгрузки перед обновлением."
         return self.conditions().wait_reason(
             automatic=not self._manual_install and self._auto_install_enabled(),
             protect_retry=protect_retry,

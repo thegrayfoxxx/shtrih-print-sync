@@ -1,0 +1,32 @@
+name: Windows automation service
+on:
+  workflow_dispatch:
+  push:
+    branches: [feature/automation]
+
+permissions:
+  contents: read
+
+jobs:
+  service:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: "3.12"
+      - name: Check scheduling and device safeguards
+        run: uv run --locked pytest tests/test_automation.py tests/test_settings_panels.py
+        env:
+          QT_QPA_PLATFORM: offscreen
+      - name: Exercise automatic upload on loopback
+        run: uv run --isolated --locked python scripts/check_udp.py
+      - name: Build standalone worker
+        run: ./packaging/windows/build_automation.ps1
+      - name: Exercise service lifecycle with a disposable standard account
+        run: ./packaging/windows/test_automation_service.ps1
+        env:
+          AUTOMATION_RUNNER: ${{ runner.environment }}

@@ -35,6 +35,7 @@ from ...infrastructure.storage.local import LocalSettings
 from ...infrastructure.storage.migrations import normalize_mappings
 from ..widgets.icons import glyph_icon, icon_button
 from .auth import Access
+from .automation import AutomationDialog
 from .forms import FormTools, PanelContext
 from .maintenance import Maintenance
 from .profiles import Profiles
@@ -247,6 +248,10 @@ class SettingsPage(QWidget, FormTools):
         )
         self._map_button.clicked.connect(self.scales._open_scale_map)
         route_row.addWidget(self._map_button)
+        self._automation_button = icon_button(
+            "Автовыгрузка", "settings", "secondaryButton"
+        )
+        self._automation_button.clicked.connect(self._open_automation)
         editor.addLayout(route_row)
         self._tabs = QTabWidget()
         self._source_tab, _ = self._add_scrollable_tab(
@@ -313,6 +318,7 @@ class SettingsPage(QWidget, FormTools):
         container = QWidget()
         layout = QVBoxLayout(container)
         layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self._automation_button)
         self._maintenance_tabs = QTabWidget()
         for caption, tooltip, panel in (
             ("Пароль", "Пароль настроек", self.auth._build_password_panel()),
@@ -421,6 +427,12 @@ class SettingsPage(QWidget, FormTools):
             and self.sources._mapping_dialog is None
         )
 
+    def _open_automation(self) -> None:
+        if self.auth._unlocked and self._automation_button.isEnabled():
+            dialog = AutomationDialog(self.storage, self)
+            dialog.exec()
+            dialog.deleteLater()
+
     def _update_actions_enabled(self) -> None:
         form_open = self._form_open()
         enabled = self.auth._unlocked and not self._running and not form_open
@@ -433,6 +445,7 @@ class SettingsPage(QWidget, FormTools):
         self.transfer._export_button.setEnabled(enabled and has_source)
         self.transfer._import_button.setEnabled(enabled and not self.dirty)
         self._map_button.setEnabled(enabled and not self.dirty)
+        self._automation_button.setEnabled(enabled and not self.dirty)
         self.sources._source_button.setVisible(self.sources._source_form.isHidden())
         self.sources._source_button.setEnabled(
             enabled and (selected_source or not self.service.sources)

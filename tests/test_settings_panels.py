@@ -1,11 +1,14 @@
 import os
 
 import pytest
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QAccessible
 from PySide6.QtWidgets import QApplication, QComboBox
 
+from shtrih_print_sync.domain.settings import Scale, Settings
 from shtrih_print_sync.infrastructure.storage.local import LocalSettings
 from shtrih_print_sync.ui.settings import maintenance
+from shtrih_print_sync.ui.settings.automation import AutomationDialog, RuleEditor
 from shtrih_print_sync.ui.settings.page import SettingsPage
 
 
@@ -24,6 +27,36 @@ def page(tmp_path):
     page.close()
     page.deleteLater()
     app.processEvents()
+
+
+def test_automation_editor_requires_admin_and_explicit_device(page):
+    settings = Settings(
+        {}, {}, {"front": Scale("Весы", "localhost", 1111, 0, "unused", "fruit")}
+    )
+    editor = RuleEditor(settings, None, page)
+    editor.name.setText("Утро")
+    editor.mode.setCurrentIndex(2)
+    editor.minutes.setValue(23)
+    editor._submit()
+    assert "выберите весы" in editor.error.text()
+    editor.targets.item(0).setCheckState(Qt.CheckState.Checked)
+    editor._submit()
+    assert editor.spec.scales == ("front",)
+    assert editor.spec.mode == "changes" and editor.spec.minutes == 23
+    assert not editor.spec.delete_missing
+    dialog = AutomationDialog(page.storage, page)
+    assert not dialog.buttons["Включить"].isEnabled()
+    dialog.store.request("test", editor.spec, "config")
+    dialog._reload("test")
+    assert not dialog.buttons["Включить"].isEnabled()
+    assert "23 мин" in dialog.report.toPlainText()
+    dialog.buttons["Отключить"].click()
+    assert dialog.store.read().rules["test"].phase == "off"
+    page.auth._lock()
+    assert (
+        not page._automation_button.isEnabled()
+        or not page._automation_button.isVisible()
+    )
 
 
 def test_settings_accessible_names_identify_controls_even_without_selection(page):

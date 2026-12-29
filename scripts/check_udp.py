@@ -53,6 +53,7 @@ def run_tests(port: int, report: Path) -> None:
             "tests/test_scale.py",
             "tests/test_multisource_e2e.py",
             "tests/test_scale_restart.py",
+            "tests/test_automation.py",
         ],
         env=env,
         timeout=180,

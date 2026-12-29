@@ -4,9 +4,11 @@ import json
 import os
 import socket
 import time
+import tomllib
 from collections.abc import Generator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
@@ -17,9 +19,11 @@ from shtrih_print_sdk import DeviceError, ExtendedPlu
 
 from shtrih_print_sync.application.results import Outcome, PreparationError
 from shtrih_print_sync.domain.catalog import Product
+from shtrih_print_sync.domain.schedule import Schedule
 from shtrih_print_sync.domain.settings import MissingSku, MultipleSku, Prices
 from shtrih_print_sync.domain.values import EMPTY_GUID
 from shtrih_print_sync.infrastructure import jobs
+from shtrih_print_sync.infrastructure.automation import Scheduler
 from shtrih_print_sync.infrastructure.odata import client as odata_client
 from shtrih_print_sync.infrastructure.odata.prices import UNF_PRICES, UNIT_CATALOG
 from shtrih_print_sync.infrastructure.odata.unf import (
@@ -29,7 +33,9 @@ from shtrih_print_sync.infrastructure.odata.unf import (
     UNF_SKU,
 )
 from shtrih_print_sync.infrastructure.scales.client import check_scale, open_scale
+from shtrih_print_sync.infrastructure.storage.automation import fingerprint
 from shtrih_print_sync.infrastructure.storage.config import load_settings
+from shtrih_print_sync.infrastructure.storage.local import LocalSettings
 
 requires_emulator = pytest.mark.skipif(
     "SHTRIH_TEST_EMULATOR_PORT" not in os.environ,
@@ -465,6 +471,46 @@ profile = "warehouse_vegetables"
 """,
         encoding="utf-8",
     )
+
+
+@requires_emulator
+@pytest.mark.udp
+def test_background_change_from_odata_to_scale(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    port = int(os.environ["SHTRIH_TEST_EMULATOR_PORT"])
+    row: dict[str, object] = {
+        **SHOP_PRODUCT,
+        "PLU": 21003,
+        "Code": 21103,
+        "Price": "12.50",
+    }
+    with odata_source([row], username="shop-user", password="shop-password") as shop:
+        path = tmp_path / "test.toml"
+        write_multisource_config(path, shop=shop, warehouse=shop, emulator_port=port)
+        raw = tomllib.loads(path.read_text(encoding="utf-8"))
+        storage = LocalSettings(tmp_path)
+        monkeypatch.setattr(storage, "read", lambda: raw)
+        monkeypatch.setattr(storage, "get_secret", UNF_SECRETS.__getitem__)
+        now = datetime(2026, 1, 1, 0, 0, tzinfo=UTC)
+        worker = Scheduler(storage, lambda: now)
+        worker.store.request(
+            "shop",
+            Schedule("Магазин", "changes", scales=("counter",)),
+            fingerprint(raw),
+        )
+        worker.tick()
+        rule = worker.store.read().rules["shop"]
+        assert rule.phase == "ready", rule.report
+        scale = load_settings(path).scales["counter"]
+        with open_scale(scale, "30") as client, pytest.raises(DeviceError):
+            client.read_extended_plu(21003)
+        worker.store.activate("shop", rule.revision, fingerprint(raw), at=now)
+        for price in (1250, 1300):
+            now += timedelta(minutes=5)
+            row["Price"] = f"{price / 100:.2f}"
+            worker.tick()
+            with open_scale(scale, "30") as client:
+                assert client.read_extended_plu(21003).price_minor == price
 
 
 def test_changed_page_blocks_only_affected_profile(tmp_path: Path, monkeypatch) -> None:

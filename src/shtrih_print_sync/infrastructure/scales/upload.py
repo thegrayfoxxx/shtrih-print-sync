@@ -175,6 +175,7 @@ def upload_scale(
     trace: Trace | None = None,
     batch: bool = False,
     on_progress: Callable[[str], None] | None = None,
+    before_write: Callable[[list[CheckedRecord]], None] | None = None,
 ) -> UploadResult:
     report = on_progress or (lambda _message: None)
     with step(trace, "Подготовка записей весов"):
@@ -193,6 +194,8 @@ def upload_scale(
                 opener=opener or connection.open_scale,
                 on_progress=on_progress,
             )
+            if before_write is not None:
+                before_write(checked)
             changes = [
                 record
                 for record in checked

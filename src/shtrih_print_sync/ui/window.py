@@ -24,6 +24,7 @@ from ..infrastructure.updates.releases import installed_version
 from .exchange import ExchangePage
 from .help_page import HelpPage
 from .journal import JournalPage
+from .settings.automation import AutomationStatus
 from .settings.page import SettingsPage
 from .update_controller import UpdateController
 from .widgets.icons import app_icon, icon_button
@@ -106,6 +107,8 @@ class OperatorWindow(QMainWindow):
             self.install_conditions,
         )
         content_layout.addLayout(self.updates.layout)
+        self.automation = AutomationStatus(storage)
+        content_layout.addWidget(self.automation)
         content_layout.addWidget(self.pages, 1)
         self.close_notice = QFrame()
         self.close_notice.setObjectName("panel")
@@ -160,6 +163,8 @@ class OperatorWindow(QMainWindow):
         if self.pages.currentWidget() is self.settings:
             self.settings.leave()
         self.pages.setCurrentIndex(index)
+        self.automation.on_exchange_page = index == 0
+        self.automation.refresh()
         self.nav_buttons[index].setChecked(True)
         if index == 1:
             self.journal.reload()

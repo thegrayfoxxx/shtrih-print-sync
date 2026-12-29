@@ -44,6 +44,7 @@ from .odata.source import read_catalog, read_product_groups
 from .scales.client import ScaleError, check_scale
 from .scales.preflight import plan_scale
 from .scales.upload import upload_scale, upload_scale_batch
+from .storage.automation import AutomationStore
 from .storage.files import data_dir, operation_lock
 
 type SecretReader = Callable[[str], str]
@@ -461,6 +462,8 @@ def _run_scale(
                     summary = catalog.summary
                     mode = "пакетный" if scale.batch_upload else "последовательный"
                     _log_upload(trace, summary, scale, mode)
+                    automation = AutomationStore(data_dir())
+                    device = automation.manual_start(scale)
                     if before_upload is not None:
                         before_upload(key)
                         tracked = True
@@ -468,6 +471,8 @@ def _run_scale(
                         scale, get_secret(scale.password_env), catalog, trace, progress
                     )
                     upload_returned = True
+                    if device is not None and result.confirmed == len(catalog.products):
+                        automation.manual_success(device, scale, catalog)
                     message = format_upload(
                         result,
                         mode,
