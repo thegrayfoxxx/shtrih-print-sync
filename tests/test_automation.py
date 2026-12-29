@@ -282,8 +282,28 @@ def test_interrupted_write_holds_all_rules_after_restart(simulated, monkeypatch)
     simulated.tick()
     assert simulated.calls == ["sent"]
     assert simulated.store.devices()[endpoint(SCALE)].hold
-    simulated.store.resolve(endpoint(SCALE))
+    simulated.store.resolve(endpoint(SCALE), simulated.settings)
     assert all(r.phase == "off" for r in simulated.store.read().rules.values())
+
+
+def test_review_only_disables_related_rules(simulated):
+    simulated.settings.scales["second"] = replace(SCALE, port=1112)
+    simulated.activate(replace(RULE, name="Другие", scales=("second",)))
+    simulated.tick()
+    simulated.store.manual_start(SCALE)
+    simulated.store.resolve(endpoint(SCALE), simulated.settings)
+    rules = simulated.store.read().rules
+    assert rules[RULE.name].phase == "off"
+    assert rules["Другие"].phase == "on"
+
+
+def test_new_revision_requires_matching_preview_even_after_prior_upload(simulated):
+    simulated.tick()
+    simulated.activate()
+    simulated.catalog.products[0] = replace(APPLE, price_kopecks=10001)
+    simulated.tick()
+    assert len(simulated.calls) == 1
+    assert "после проверки" in simulated.store.devices()[endpoint(SCALE)].message
 
 
 def test_read_warning_is_not_permission_to_write(simulated):

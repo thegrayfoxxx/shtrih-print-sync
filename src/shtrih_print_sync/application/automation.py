@@ -57,8 +57,15 @@ def mass_change(old: Snapshot, new: Snapshot, rule: Schedule) -> bool:
     return bool(common) and changed * 100 >= rule.share * len(common)
 
 
-def price_warning(old: Snapshot, new: Snapshot, rules: list[Schedule]) -> str:
-    reactions = {rule.reaction for rule in rules if mass_change(old, new, rule)}
+def price_warning(
+    old: Snapshot, new: Snapshot, rules: list[Schedule], actual: Snapshot | None = None
+) -> str:
+    reactions = {
+        rule.reaction
+        for rule in rules
+        if mass_change(old, new, rule)
+        or (actual is not None and mass_change(actual, new, rule))
+    }
     if "stop" in reactions:
         raise ValueError(
             "Массовая переоценка. Проверьте план и выполните выгрузку вручную."

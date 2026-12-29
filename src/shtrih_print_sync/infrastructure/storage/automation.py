@@ -13,7 +13,7 @@ from uuid import uuid4
 from ...application.automation import snapshot
 from ...domain.catalog import CatalogResult
 from ...domain.schedule import Schedule
-from ...domain.settings import Scale
+from ...domain.settings import Scale, Settings
 
 PROTOCOL = 1
 
@@ -60,6 +60,7 @@ class State:
 @dataclass
 class Device:
     config: str = ""
+    accepted: list[str] = field(default_factory=list)
     confirmed: str = ""
     checked: str = ""
     synced: str = ""
@@ -187,7 +188,11 @@ class AutomationStore:
             return None
         address = endpoint(scale)
         device = self.devices().get(address, Device())
-        if not any(r.phase == "on" for r in self.read().rules.values()):
+        if (
+            not device.owned
+            and not device.confirmed
+            and not any(r.phase == "on" for r in self.read().rules.values())
+        ):
             return None
         blocked = bool(device.hold)
         device.confirmed = ""
@@ -225,7 +230,7 @@ class AutomationStore:
                 if target.lower().endswith("@" + address)
             ]
 
-    def resolve(self, address: str) -> None:
+    def resolve(self, address: str, settings: Settings) -> None:
         # Вызывается администратором под блокировкой обмена после сверки ПЛУ.
         device = self.devices()[address]
         device.reviewed = self.unresolved(address)
@@ -235,14 +240,15 @@ class AutomationStore:
         device.confirmed = ""
         device.owned.clear()
         device.missing.clear()
-        with self.edit() as state:
+        keys = {k for k, scale in settings.scales.items() if endpoint(scale) == address}
+        with self.edit({address: device}) as state:
             for rule in state.rules.values():
-                rule.phase = "off"
+                if keys.intersection(rule.preview):
+                    rule.phase = "off"
             state.note(
                 datetime.now(UTC),
-                f"Администратор подтвердил сверку {address}. Расписания отключены.",
+                f"Администратор подтвердил сверку {address}. Связанные расписания отключены.",
             )
-        self.save(address, device)
 
     def pause(self, minutes: int, *, admin: bool) -> None:
         now = datetime.now(UTC)

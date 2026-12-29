@@ -333,14 +333,20 @@ class Scheduler:
         with self.store.edit() as state:
             state.note(self.clock(), f"{names} · {scale.name}: {message}")
 
-    def _guard(self, rules: list[Rule], device: Device, started: float) -> None:
+    def _guard(
+        self, key: str, rules: list[Rule], device: Device, started: float
+    ) -> None:
         now = self.clock()
         state = self.store.read()
         if self.stopping() or state.paused(now):
             raise ValueError("Автовыгрузка приостановлена.")
-        current = {r.revision for r in state.rules.values() if r.phase == "on"}
+        current = {
+            r.revision
+            for r in state.rules.values()
+            if r.phase == "on" and key in r.preview
+        }
         if (
-            not all(r.revision in current for r in rules)
+            current != {r.revision for r in rules}
             or fingerprint(self.storage.read()) != rules[0].config
         ):
             raise ValueError("Настройки изменились. План отменён.")
@@ -371,11 +377,15 @@ class Scheduler:
         config = rules[0].config
         if device.config != config:
             device.confirmed = ""
+            device.accepted.clear()
             device.owned.clear()
             device.missing.clear()
-        if not device.confirmed and fingerprint(asdict(data)) not in {
-            r.preview.get(key) for r in rules
-        }:
+        first = device.pending.keys() - set(device.accepted)
+        if first and any(
+            r.preview.get(key) != fingerprint(asdict(data))
+            for r in rules
+            if r.revision in first
+        ):
             raise ValueError(
                 "Данные изменились после проверки. Проверьте расписание заново."
             )
@@ -383,10 +393,14 @@ class Scheduler:
             Snapshot(**json.loads(device.confirmed)) if device.confirmed else Snapshot()
         )
         specs = [r.spec for r in rules]
+        accepted = sorted(
+            (set(device.accepted) | device.pending.keys()) & {r.revision for r in rules}
+        )
         warning = price_warning(previous, data, specs)
         missing, deleting = _deletions(device, data, specs)
         if (
             previous == data
+            and not first
             and not missing
             and all(
                 r.spec.mode == "changes" for r in rules if r.revision in device.pending
@@ -398,26 +412,26 @@ class Scheduler:
 
         def begin(records: list[CheckedRecord]) -> None:
             nonlocal warning
-            self._guard(rules, device, started)
+            self._guard(key, rules, device, started)
             actual = _confirm_ownership(records, owned)
-            actual_warning = price_warning(actual, data, specs)
-            warning = max(warning, actual_warning, key=len)
+            warning = price_warning(previous, data, specs, actual)
             device.hold = "Нет подтверждённого итога автовыгрузки."
             self.store.save(address, device)
             history.begin_sync(target, scale.name, run, device.attempt - 1)
 
         with FileLock(self.directory / "settings.lock", timeout=0):
-            self._guard(rules, device, started)
+            self._guard(key, rules, device, started)
             uploaded = upload_scale(
                 scale, password, products, batch=scale.batch_upload, before_write=begin
             )
             if uploaded.confirmed != len(products) or not device.hold:
                 raise ValueError("Нет подтверждения записи.")
             for plu in deleting:
-                self._guard(rules, device, started)
+                self._guard(key, rules, device, started)
                 self._delete(scale, password, plu, owned[plu])
                 del owned[plu]
         device.confirmed = json.dumps(asdict(data))
+        device.accepted = accepted
         device.config = config
         device.owned = owned
         device.missing = sorted(missing - deleting)

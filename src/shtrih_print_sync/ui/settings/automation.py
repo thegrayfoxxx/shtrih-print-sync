@@ -385,10 +385,10 @@ class AutomationDialog(QDialog):
     def _resolve(self) -> None:
         for address, device in self.store.devices().items():
             if device.hold and self._confirm(
-                f"{address}: {device.hold}\nВы вручную сверили ПЛУ и план? Все расписания будут отключены до повторной проверки."
+                f"{address}: {device.hold}\nВы вручную сверили ПЛУ и план? Расписания с этими весами будут отключены до повторной проверки."
             ):
                 with operation_lock("exchange"):
-                    self.store.resolve(address)
+                    self.store.resolve(address, parse_settings(self.storage.read()))
 
     def _reload(self, key: str | None) -> None:
         self.state = self.store.read()
