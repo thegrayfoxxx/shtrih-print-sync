@@ -82,6 +82,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 [Files]
 Source: "{#PortableExe}"; DestDir: "{app}"; DestName: "{#AppExeName}"; Flags: ignoreversion
 Source: "{#ProjectRoot}\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
+Source: "{#ProjectRoot}\dist\installer\ShtrihPrintSync-ServiceManager.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 ; IconFilename points at the installed EXE, whose embedded icon is the same
@@ -167,6 +168,31 @@ begin
   CloseHandle(ProcessHandle);
 end;
 
+function ServiceInstalled(): Boolean;
+begin
+  Result := RegKeyExists(HKLM64, 'SYSTEM\CurrentControlSet\Services\ShtrihPrintSyncAutomation');
+end;
+
+function InitializeUninstall(): Boolean;
+begin
+  Result := not ServiceInstalled();
+  if not Result then
+    SuppressibleMsgBox('Сначала удалите службу в разделе «Настройки → Обслуживание → Автовыгрузка».', mbError, MB_OK, IDOK);
+end;
+
+function UpdateWorker(): String;
+var
+  Code: Integer;
+begin
+  Result := '';
+  if not ServiceInstalled() then Exit;
+  ExtractTemporaryFile('ShtrihPrintSync-ServiceManager.exe');
+  if not ShellExec('runas', ExpandConstant('{tmp}\ShtrihPrintSync-ServiceManager.exe'),
+                   '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /ACTION=Update', '',
+                   SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
+    Result := 'Служба не обновлена. Проверьте права администратора и повторите установку.';
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ChildProcessId, ParentProcessId: DWORD;
@@ -174,8 +200,10 @@ begin
   Result := '';
   NeedsRestart := False;
   { Keep every wait and restart decision outside the normal install path. }
-  if not IsUpdateInstall then
+  if not IsUpdateInstall then begin
+    Result := UpdateWorker();
     Exit;
+  end;
 
   ChildProcessId := NumericParam('UPDATEPID');
   ParentProcessId := NumericParam('UPDATEPARENTPID');
@@ -198,7 +226,9 @@ begin
   { Setup can inherit the old onefile environment. Force the restarted
     application to unpack again instead of loading from the deleted directory. }
   if not SetEnvironmentVariableW('PYINSTALLER_RESET_ENVIRONMENT', '1') then
-    Result := 'Self-update cannot continue: failed to prepare the application restart.';
+    Result := 'Self-update cannot continue: failed to prepare the application restart.'
+  else
+    Result := UpdateWorker();
 end;
 
 function ShouldRestartAfterUpdate: Boolean;

@@ -69,6 +69,19 @@ if sys.platform == "win32":
             if not identity():
                 raise RuntimeError("Cannot identify service account.")
             print(AutomationService._svc_name_)
+        elif len(sys.argv) == 3 and sys.argv[1] == "--grant-service-logon":
+            account = sys.argv[2]
+            if not account.startswith("S-1-5-21-") or account.endswith("-500"):
+                raise ValueError("A standard cashier account is required.")
+            policy = win32security.LsaOpenPolicy(
+                os.environ["COMPUTERNAME"],
+                win32security.POLICY_LOOKUP_NAMES | win32security.POLICY_CREATE_ACCOUNT,
+            )
+            win32security.LsaAddAccountRights(
+                policy,
+                win32security.ConvertStringSidToSid(account),
+                ("SeServiceLogonRight",),
+            )
         else:
             servicemanager.Initialize()
             servicemanager.PrepareToHostSingle(AutomationService)

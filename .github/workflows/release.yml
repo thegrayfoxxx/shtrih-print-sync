@@ -111,7 +111,7 @@ jobs:
         shell: pwsh
         run: |
           $icon = (Resolve-Path 'src/shtrih_print_sync/assets/icon.ico').Path
-          uv run --isolated --locked --no-dev --group build python packaging/windows/notices.py
+          uv run --isolated --locked --no-dev --group build --group service python packaging/windows/notices.py
           if ($LASTEXITCODE -ne 0) { throw 'Cannot collect license notices.' }
           $notices = (Resolve-Path 'build/THIRD-PARTY.txt').Path
           uv run --isolated --locked --no-dev --group build pyinstaller --onefile --windowed --name ShtrihPrintSync --icon $icon --copy-metadata shtrih-print-sync --add-data "${notices}:shtrih_print_sync" --collect-data shtrih_print_sync --collect-data shtrih_print_sdk --collect-all tzdata --specpath build --distpath dist/windows src/shtrih_print_sync/__main__.py
@@ -172,6 +172,9 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Build optional service
+        run: ./packaging/windows/build_automation.ps1
+
       - name: Build per-user installer
         shell: pwsh
         env:
@@ -203,6 +206,8 @@ jobs:
           }
 
           Write-Host "Using $iscc"
+          & $iscc "/DAppVersion=$env:APP_VERSION" 'packaging\windows\ServiceManager.iss'
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot compile service manager.' }
           & $iscc "/DAppVersion=$env:APP_VERSION" 'packaging\windows\ShtrihPrintSync.iss'
           if ($LASTEXITCODE -ne 0) {
             throw "ISCC failed with exit code $LASTEXITCODE."
@@ -218,6 +223,11 @@ jobs:
             throw "Installer product version '$productVersion' does not match '$env:APP_VERSION'."
           }
           Write-Host "Installer ready: $($setup.FullName) ($($setup.Length) bytes, version $productVersion)."
+
+      - name: Exercise packaged service on disposable Windows
+        run: ./packaging/windows/test_automation_service.ps1
+        env:
+          AUTOMATION_RUNNER: ${{ runner.environment }}
 
       - name: Stage release assets and checksums
         shell: pwsh
@@ -258,7 +268,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        baseline: ["0.4.1", "0.5.0", "0.6.0", "0.7.0", "0.8.0", "0.9.0"]
+        baseline: ["0.4.1", "0.5.0", "0.6.0", "0.7.0", "0.8.0", "0.9.0", "0.10.0"]
     runs-on: windows-latest
     permissions:
       contents: read

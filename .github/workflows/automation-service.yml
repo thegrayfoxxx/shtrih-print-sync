@@ -26,6 +26,12 @@ jobs:
         run: uv run --isolated --locked python scripts/check_udp.py
       - name: Build standalone worker
         run: ./packaging/windows/build_automation.ps1
+      - name: Compile integrated service manager
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) { choco install innosetup --no-progress -y }
+          $version = uv run --locked python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])"
+          & $iscc "/DAppVersion=$version" packaging/windows/ServiceManager.iss
       - name: Exercise service lifecycle with a disposable standard account
         run: ./packaging/windows/test_automation_service.ps1
         env:

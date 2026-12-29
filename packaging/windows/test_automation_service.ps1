@@ -12,14 +12,6 @@ $created = New-LocalUser -Name $user -Password $password
 try {
     Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $created
     $env:TEST_AUTOMATION_SID = $created.SID.Value
-    @'
-import os
-import win32security as w
-sid = w.ConvertStringSidToSid(os.environ["TEST_AUTOMATION_SID"])
-policy = w.LsaOpenPolicy(None, w.POLICY_LOOKUP_NAMES | w.POLICY_CREATE_ACCOUNT)
-w.LsaAddAccountRights(policy, sid, ("SeServiceLogonRight",))
-'@ | uv run --isolated --locked --group service python -
-    if ($LASTEXITCODE) { throw 'Cannot prepare test service account.' }
     & "$PSScriptRoot/automation.ps1" -Action Install -Credential $credential
     $cashierProfile = Get-CimInstance Win32_UserProfile -Filter "SID='$($created.SID.Value)'"
     $env:TEST_AUTOMATION_DB = Join-Path $cashierProfile.LocalPath 'AppData\Local\shtrih-print-sync\automation.sqlite3'
@@ -113,6 +105,39 @@ with emulator() as port, odata_source([SHOP_PRODUCT], username="shop-user", pass
         store.disable("ci")
 '@ | uv run --locked python -X utf8 -
     if ($LASTEXITCODE) { throw 'Service exchange failed.' }
+    $manager = (Resolve-Path 'dist/installer/ShtrihPrintSync-ServiceManager.exe').Path
+    function Invoke-Manager($action, $expected) {
+        $process = Start-Process -FilePath $manager -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /ACTION=$action" -PassThru -Wait
+        if ($process.ExitCode -ne 0) { throw "$action failed: $($process.ExitCode)" }
+        $worker = Get-Service $name -ErrorAction SilentlyContinue
+        if ($expected -and $worker.Status -ne $expected) { throw "Unexpected state after $action" }
+        if (!$expected -and $worker) { throw 'Service still registered.' }
+    }
+    Invoke-Manager Update Running
+    $setup = Join-Path $PWD 'dist/installer/ShtrihPrintSync-Setup.exe'
+    $app = Join-Path $env:RUNNER_TEMP 'AutomationUpgrade'
+    if (Test-Path -LiteralPath $setup) {
+        $before = (Get-CimInstance Win32_Service -Filter "Name='$name'").ProcessId
+        $install = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$app`"" -PassThru -Wait
+        $after = Get-CimInstance Win32_Service -Filter "Name='$name'"
+        if ($install.ExitCode -or $before -eq $after.ProcessId -or $after.State -ne 'Running') {
+            throw 'Combined application and service upgrade failed.'
+        }
+        $manager = (Resolve-Path "$app\ShtrihPrintSync-ServiceManager.exe").Path
+    }
+    Invoke-Manager Stop Stopped
+    $installed = Join-Path $env:ProgramFiles $name
+    Move-Item -LiteralPath $installed -Destination "$installed.previous"
+    Invoke-Manager Update Stopped
+    Invoke-Manager Start Running
+    Invoke-Manager Remove $null
+    if (Test-Path "$app\unins000.exe") {
+        $uninstall = Start-Process "$app\unins000.exe" -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -PassThru -Wait
+        if ($uninstall.ExitCode) { throw 'Application uninstall failed.' }
+    }
+    if (!(Test-Path -LiteralPath $env:TEST_AUTOMATION_DB) -or (Test-Path -LiteralPath $installed)) {
+        throw 'Incorrect cleanup after service removal.'
+    }
 } finally {
     if ($probe -and (Test-Path -LiteralPath $probe)) { Remove-Item -LiteralPath $probe -Recurse -Force }
     if (Get-Service $name -ErrorAction SilentlyContinue) {
