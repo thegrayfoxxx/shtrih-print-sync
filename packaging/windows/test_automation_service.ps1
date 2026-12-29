@@ -50,13 +50,19 @@ else:
         if ($LASTEXITCODE) { throw 'No service heartbeat.' }
     }
     $probe = Join-Path $env:ProgramFiles "VaultProbe-$user"
-    uv run --isolated --locked --no-dev --python 3.12 --group build pyinstaller `
-        --onedir --exclude-module PySide6 --specpath build/fixture-spec `
+    uv run --isolated --locked --no-dev --python 3.12 --group build --group service pyinstaller `
+        --onedir --exclude-module PySide6 --specpath build/fixture-spec --hidden-import win32timezone `
+        --collect-all tzdata --copy-metadata shtrih-print-sync `
         --workpath build/fixture-work --distpath $probe packaging/windows/ci_vault_fixture.py
     if ($LASTEXITCODE) { throw 'Cannot build test credential writer.' }
+    $diagnostic = Join-Path $env:RUNNER_TEMP 'vault-probe-stderr.log'
     $result = Start-Process -FilePath "$probe\ci_vault_fixture\ci_vault_fixture.exe" `
-        -ArgumentList $user -WorkingDirectory $probe -Credential $credential -LoadUserProfile -Wait -PassThru
-    if ($result.ExitCode -ne 0) { throw 'Cannot seed disposable user vault.' }
+        -ArgumentList $created.SID.Value, "`"$env:TEST_AUTOMATION_DB`"" -WorkingDirectory $probe `
+        -RedirectStandardError $diagnostic -Credential $credential -LoadUserProfile -Wait -PassThru
+    if ($result.ExitCode -ne 0) {
+        Get-Content -LiteralPath $diagnostic
+        throw "Cannot seed disposable user vault (exit $($result.ExitCode))."
+    }
     Restart-Service $name
     @'
 import os, sys, time, tomllib

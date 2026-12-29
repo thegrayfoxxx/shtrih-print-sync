@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from shtrih_print_sync.application.automation import price_warning, snapshot
-from shtrih_print_sync.application.results import UploadResult
+from shtrih_print_sync.application.results import Outcome, OutcomeStatus, UploadResult
 from shtrih_print_sync.domain.catalog import CatalogResult, Product
 from shtrih_print_sync.domain.schedule import Schedule
 from shtrih_print_sync.domain.settings import Scale, ScaleGroup, Settings
@@ -307,9 +307,12 @@ def test_new_revision_requires_matching_preview_even_after_prior_upload(simulate
 
 
 def test_read_warning_is_not_permission_to_write(simulated):
-    history = History(simulated.runner.directory / "history.sqlite3")
+    history = History(simulated.runner.directory / "history.sqlite3", results_limit=1)
     history.begin_sync("old@127.0.0.1:1111", "Касса", "old", 0)
     history.acknowledge_syncs([(history.pending_syncs()[0][0], "old")])
+    history.record(
+        "check", Outcome("other", "Другие", OutcomeStatus.SUCCESS, "OK"), "other"
+    )
     simulated.tick()
     assert not simulated.calls
     assert simulated.store.devices()[endpoint(SCALE)].hold

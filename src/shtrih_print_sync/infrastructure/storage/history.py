@@ -175,7 +175,7 @@ class History:
             DELETE FROM results
             WHERE id <= ? AND (
                 run_id IS NULL OR run_id NOT IN (
-                    SELECT run_id FROM results WHERE (id > ? OR sync_marker = 1)
+                    SELECT run_id FROM results WHERE (id > ? OR sync_marker <> 0)
                     AND run_id IS NOT NULL
                 )
             )

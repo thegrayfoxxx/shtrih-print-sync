@@ -1,17 +1,25 @@
 """Только для одноразовой учётной записи в тесте службы Windows."""
 
 import sys
+from pathlib import Path
 
-from shtrih_print_sync.infrastructure.storage.files import data_dir
 from shtrih_print_sync.infrastructure.storage.local import LocalSettings
+
+if sys.platform == "win32":
+    import win32api
+    import win32con
+    import win32security
 
 
 def seed() -> None:
-    directory = data_dir()
+    token = win32security.OpenProcessToken(
+        win32api.GetCurrentProcess(), win32con.TOKEN_QUERY
+    )
+    sid = win32security.GetTokenInformation(token, win32security.TokenUser)[0]
+    directory = Path(sys.argv[2]).parent
     if (
-        len(sys.argv) != 2
-        or directory.parents[2].name != sys.argv[1]
-        or not sys.argv[1].startswith("scale")
+        win32security.ConvertSidToStringSid(sid) != sys.argv[1]
+        or not directory.parents[2].name.startswith("scale")
         or not (directory / "automation.sqlite3").is_file()
         or (directory / "settings.json").exists()
     ):
@@ -26,5 +34,5 @@ def seed() -> None:
         assert storage.get_secret(key) == value
 
 
-if __name__ == "__main__":
+if __name__ == "__main__" and sys.platform == "win32":
     seed()
