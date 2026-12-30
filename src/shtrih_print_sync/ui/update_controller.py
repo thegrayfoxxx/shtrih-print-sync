@@ -15,14 +15,13 @@ from PySide6.QtGui import (
     QDesktopServices,
 )
 from PySide6.QtWidgets import (
-    QDialog,
     QFrame,
     QHBoxLayout,
     QMainWindow,
     QMessageBox,
-    QPlainTextEdit,
     QProgressBar,
     QVBoxLayout,
+    QWidget,
 )
 
 from ..application.updates import InstallConditions
@@ -58,6 +57,7 @@ from ..infrastructure.updates.windows import (
 from .settings.page import SettingsPage
 from .widgets.icons import icon_button
 from .widgets.operator import announce, label
+from .widgets.report import ReportStack
 
 UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000
 AUTO_INSTALL_GRACE_SECONDS = 30
@@ -71,6 +71,7 @@ class UpdateController:
         directory: Path,
         version: str | None,
         conditions: Callable[[], InstallConditions],
+        pages: QWidget,
     ):
         self.parent = parent
         self.settings = settings
@@ -114,17 +115,9 @@ class UpdateController:
         update_actions.addWidget(self.update_later)
         update_actions.addStretch(1)
         update_layout.addLayout(update_actions)
-        self._notes_dialog = QDialog(parent)
-        self._notes_dialog.resize(460, 270)
-        notes_layout = QVBoxLayout(self._notes_dialog)
-        self._notes_text = QPlainTextEdit()
-        self._notes_text.setReadOnly(True)
-        self._notes_text.setAccessibleName("Изменения в новой версии")
-        notes_layout.addWidget(self._notes_text)
-        close_notes = icon_button("Закрыть", "back")
-        close_notes.clicked.connect(self._notes_dialog.accept)
-        notes_layout.addWidget(close_notes)
-        self._notes_dialog.finished.connect(self.refresh)
+        self.reports = ReportStack(pages, "Изменения в новой версии", self.update_notes)
+        self.reports.returned.connect(self.refresh)
+        self._notes_text = self.reports.text
         update_wrapper = QVBoxLayout()
         update_wrapper.setContentsMargins(26, 12, 26, 0)
         update_wrapper.addWidget(self.update_notice)
@@ -252,8 +245,7 @@ class UpdateController:
             self._confirmed_retry_loss = None
             self._auto_install_after = 0.0
             self._notes_text.clear()
-            if self._notes_dialog.isVisible():
-                self._notes_dialog.reject()
+            self.reports.return_to_list()
         self._update = update
         if update is None:
             message = "Новых стабильных версий нет."
@@ -418,7 +410,7 @@ class UpdateController:
             and self._download_job is None
             and self._update_job is None
         )
-        self.update_notice.setVisible(notice)
+        self.update_notice.setVisible(notice and not self.reports.currentIndex())
         self.update_install.setVisible(can_install)
         self.update_install.setEnabled(install_enabled)
         self.update_release.setVisible(
@@ -427,7 +419,7 @@ class UpdateController:
             or self._handoff_unreadable
         )
         self.update_release.setEnabled(enabled)
-        notes_available = available and self._notes_job is None
+        notes_available = enabled and self._notes_job is None
         self.update_notes.setEnabled(notes_available)
         context = ""
         if available and not notice:
@@ -489,12 +481,16 @@ class UpdateController:
         update = self._update
         if self._updates_closed or update is None or self._notes_job is not None:
             return
-        self._notes_dialog.setWindowTitle(f"Что нового в версии {update.version}")
-        self._notes_text.setPlainText("Загружаем список изменений…")
+        self.reports.title.setText(f"Что нового в версии {update.version}")
+        self.reports.origin = (
+            self.settings.maintenance._release_notes
+            if self.settings.maintenance._release_notes.hasFocus()
+            else self.update_notes
+        )
+        self.reports.show_report("Загружаем список изменений…")
         self._notes_job = self._update_executor.submit(
             asyncio.run, read_release_notes(update)
         )
-        self._notes_dialog.open()
         self._update_timer.start()
         self.refresh()
 

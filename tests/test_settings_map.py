@@ -2,14 +2,14 @@ import os
 
 import pytest
 from PySide6.QtCore import QPoint, Qt
-from PySide6.QtWidgets import QApplication, QDialog
+from PySide6.QtWidgets import QApplication
 
 from shtrih_print_sync.ui.settings.settings_map import (
     ScaleMapAction,
     ScaleMapCheck,
     ScaleMapCheckStatus,
-    ScaleMapDialog,
     ScaleMapEntry,
+    ScaleMapPage,
     scale_map_entries,
 )
 
@@ -56,7 +56,7 @@ def test_rows_show_saved_scales_and_disabled_state(qt: QApplication) -> None:
         ),
     )
     second = entry("back", enabled=False, state="Ошибка связи")
-    dialog = ScaleMapDialog([first, second])
+    dialog = ScaleMapPage([first, second])
     try:
         assert dialog.windowTitle() == "Карта выгрузки"
         assert dialog.table.rowCount() == 2
@@ -99,7 +99,7 @@ def test_details_and_selection_use_stable_ids(qt: QApplication) -> None:
         price_kind="Розничная",
         state="Ошибка связи",
     )
-    dialog = ScaleMapDialog([first, second])
+    dialog = ScaleMapPage([first, second])
     try:
         assert dialog.selected_entry == first
         assert "Сопоставление полей: Основной ассортимент" in dialog.details.text()
@@ -123,22 +123,25 @@ def test_details_and_selection_use_stable_ids(qt: QApplication) -> None:
 def test_choose_returns_action_for_selected_entry(qt: QApplication) -> None:
     first = entry("front")
     second = entry("back", enabled=False)
-    dialog = ScaleMapDialog([first, second])
+    dialog = ScaleMapPage([first, second])
+    choices = []
+    dialog.chosen.connect(choices.append)
     try:
         assert dialog.choose(ScaleMapAction.SOURCE)
-        assert dialog.result() == QDialog.DialogCode.Accepted
+        assert choices == [dialog.choice]
         assert dialog.choice is not None
         assert dialog.choice.action is ScaleMapAction.SOURCE
         assert dialog.choice.entry.id == "front"
     finally:
         dialog.deleteLater()
 
-    dialog = ScaleMapDialog([first, second])
+    dialog = ScaleMapPage([first, second])
+    dialog.chosen.connect(choices.append)
     try:
         dialog.table.selectRow(1)
         assert not dialog.choose(ScaleMapAction.PLAN)
         assert dialog.choice is None
-        assert dialog.result() != QDialog.DialogCode.Accepted
+        assert len(choices) == 1
     finally:
         dialog.deleteLater()
 
@@ -155,7 +158,7 @@ def test_uuid_price_kind_falls_back_to_selection(qt: QApplication) -> None:
         "Основной ассортимент",
         value,
     )
-    dialog = ScaleMapDialog([item])
+    dialog = ScaleMapPage([item])
     try:
         assert "Сопоставление полей: Основной ассортимент" in dialog.details.text()
         assert value not in dialog.details.text()
@@ -165,7 +168,7 @@ def test_uuid_price_kind_falls_back_to_selection(qt: QApplication) -> None:
 
 
 def test_geometry_buttons_fit_and_dialog_is_resizable(qt: QApplication) -> None:
-    dialog = ScaleMapDialog([entry("front"), entry("back", enabled=False)])
+    dialog = ScaleMapPage([entry("front"), entry("back", enabled=False)])
     try:
         dialog.show()
         qt.processEvents()
@@ -494,7 +497,7 @@ def test_check_status_controls_row_state_separately_from_text(
     assert entries["passed"].state == "Проверено"
     assert entries["label_ignored"].state == "Проверено"
 
-    dialog = ScaleMapDialog([entries["failed"], entries["stale"]])
+    dialog = ScaleMapPage([entries["failed"], entries["stale"]])
     try:
         assert "1С: Ошибка связи · 20.12.2026 10:00" in dialog.details.text()
         assert "Весы: Устарело · 20.12.2026 09:00" in dialog.details.text()
@@ -515,7 +518,7 @@ def test_narrow_580_table_has_no_horizontal_scroll_and_short_error(
             ScaleMapCheck("Весы", "Нет связи", status=ScaleMapCheckStatus.FAILED),
         ),
     )
-    dialog = ScaleMapDialog([failed, entry("back")])
+    dialog = ScaleMapPage([failed, entry("back")])
     try:
         dialog.resize(580, 420)
         dialog.show()
@@ -540,7 +543,7 @@ def test_narrow_580_table_has_no_horizontal_scroll_and_short_error(
 
 
 def test_empty_state_disables_actions(qt: QApplication) -> None:
-    dialog = ScaleMapDialog([])
+    dialog = ScaleMapPage([])
     try:
         assert dialog.table.rowCount() == 0
         assert not dialog.empty.isHidden()

@@ -41,7 +41,12 @@ from .maintenance import Maintenance
 from .profiles import Profiles
 from .scale_groups import ScaleGroups
 from .scales import Scales
-from .settings_map import ScaleMapAction, ScaleMapCheckStatus, ScaleMapChoice
+from .settings_map import (
+    ScaleMapAction,
+    ScaleMapCheckStatus,
+    ScaleMapChoice,
+    ScaleMapPage,
+)
 from .sources import Sources
 from .transfer import Transfer
 
@@ -145,8 +150,6 @@ class SettingsPage(QWidget, FormTools):
             open_groups=self._open_groups,
             last_report=lambda: self.maintenance._last_report,
             scroll=lambda: self._scales_scroll,
-            map_enabled=lambda: self._map_button.isEnabled(),
-            route=self._route_map,
         )
         self.profiles = Profiles(
             context=context,
@@ -184,6 +187,7 @@ class SettingsPage(QWidget, FormTools):
         )
 
     def open_section(self, section: str) -> None:
+        self._close_map()
         if section in ("source", "profiles", "scales"):
             self._tabs.setCurrentIndex(
                 {
@@ -251,7 +255,15 @@ class SettingsPage(QWidget, FormTools):
         self._map_button.setToolTip(
             "Открыть карту сохранённых весов и проверок без обращения к 1С и весам."
         )
-        self._map_button.clicked.connect(self.scales._open_scale_map)
+        self._map_button.clicked.connect(self._open_map)
+        self._map_id: str | None = None
+        self._map_page: ScaleMapPage | None = None
+        self._map_area = QScrollArea()
+        self._map_area.setWidgetResizable(True)
+        self._map_area.setFrameShape(QFrame.Shape.NoFrame)
+        self._map_area.hide()
+        layout.addWidget(self._map_area, 1)
+        self._heading = title
         heading.addWidget(self._map_button)
         editor.addWidget(self._setup_route)
         self._tabs = QTabWidget()
@@ -267,6 +279,8 @@ class SettingsPage(QWidget, FormTools):
             self.scales.with_plan(self._scales_scroll), glyph_icon("scale"), "Весы"
         )
         self._groups_scroll = self._scrollable_tab(self.scale_groups.build_panel())
+        self.scales.reports.returned.connect(self._return_from_plan)
+        self._map_origin = self._source_tab
         self.scales.reports.addWidget(self._groups_scroll)
         self.scale_groups.back.clicked.connect(self._close_groups)
         self._maintenance_tab = self._tabs.addTab(
@@ -861,6 +875,7 @@ class SettingsPage(QWidget, FormTools):
 
     def _access_changed(self, unlocked: bool) -> None:
         if not unlocked:
+            self._close_map()
             self._set_error(self._operation_error, "")
             self._status.setText("Есть несохранённые изменения." if self.dirty else "")
         if unlocked:
@@ -883,7 +898,53 @@ class SettingsPage(QWidget, FormTools):
     ) -> bool:
         return self.auth._secret_dialog(title, message, fields, action, apply)
 
+    def _open_map(self):
+        if (
+            not self.auth._unlocked
+            or not self._map_button.isEnabled()
+            or self._map_page
+        ):
+            return
+        entries = tuple(self.scales.map_entries())
+        self._map_origin = self._tabs.currentIndex()
+        page = ScaleMapPage(entries)
+        self._map_page = page
+        self._map_area.setWidget(page)
+        page.back.connect(self._close_map)
+        page.chosen.connect(self._route_map)
+        self._editor.hide()
+        self._heading.setText("Карта выгрузки")
+        self._map_button.hide()
+        self._map_area.show()
+        for row, entry in enumerate(entries):
+            if entry.id == self._map_id:
+                page.table.selectRow(row)
+                break
+        page.table.setFocus()
+
+    def _close_map(self):
+        page = self._map_page
+        if page is None:
+            return
+        if entry := page.selected_entry:
+            self._map_id = entry.id
+        self._map_page = None
+        self._map_area.hide()
+        self._map_area.takeWidget().deleteLater()
+        self._heading.setText("Настройки выгрузки")
+        self._editor.setVisible(self.auth._unlocked)
+        self._map_button.setVisible(self.auth._unlocked)
+        self._map_button.setFocus()
+
+    def _return_from_plan(self):
+        if self.scales.plan_from_map:
+            self._tabs.setCurrentIndex(self._map_origin)
+            self._open_map()
+
     def _route_map(self, choice: ScaleMapChoice) -> None:
+        self._close_map()
+        if not self.auth._unlocked or self._running or self.dirty:
+            return
         scale_id = choice.entry.id
         raw_scale = self.service.scales.get(scale_id)
         if not isinstance(raw_scale, Mapping):
@@ -893,7 +954,7 @@ class SettingsPage(QWidget, FormTools):
                 self._tabs.setCurrentIndex(self._scales_tab)
                 self._select_key(self.scales._scale_list, scale_id)
                 self._update_actions_enabled()
-                self.scales._run_write_plan()
+                self.scales._run_write_plan(from_map=True)
             return
         if choice.action is ScaleMapAction.SCALE:
             self._tabs.setCurrentIndex(self._scales_tab)

@@ -1,6 +1,6 @@
 """Просмотр отчёта с возвратом к исходному списку в том же окне."""
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QApplication,
     QHBoxLayout,
@@ -15,6 +15,8 @@ from .operator import label
 
 
 class ReportStack(QStackedWidget):
+    returned = Signal()
+
     def __init__(self, overview: QWidget, title: str, origin: QWidget):
         super().__init__()
         self.origin = origin
@@ -22,7 +24,8 @@ class ReportStack(QStackedWidget):
         self.report = QWidget()
         self.addWidget(self.report)
         layout = QVBoxLayout(self.report)
-        layout.addWidget(label(title, "subtitle"))
+        self.title = label(title, "subtitle")
+        layout.addWidget(self.title)
         self.text = QPlainTextEdit()
         self.text.setReadOnly(True)
         self.text.setAccessibleName(title)
@@ -45,9 +48,12 @@ class ReportStack(QStackedWidget):
         self.text.setFocus()
 
     def return_to_list(self):
+        if self.currentWidget() is not self.report:
+            return
         self.setCurrentIndex(0)
         self.text.clear()
         self.origin.setFocus()
+        self.returned.emit()
 
     def keyPressEvent(self, event):
         if self.currentWidget() is self.report and event.key() == Qt.Key.Key_Escape:

@@ -4,19 +4,17 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
-    QPlainTextEdit,
-    QPushButton,
     QScrollArea,
     QVBoxLayout,
     QWidget,
 )
 
-from .widgets.icons import glyph_icon
+from .widgets.icons import glyph_icon, icon_button
 from .widgets.operator import label, page_layout
+from .widgets.report import ReportStack
 
 UNKNOWN_VERSION = "не определена"
 NOTICES = Path(__file__).resolve().parents[1] / "THIRD-PARTY.txt"
@@ -175,32 +173,21 @@ class HelpPage(QWidget):
             panel = self._section(key, glyph, title, text)
             self.sections[key] = panel
             content_layout.addWidget(panel)
-        if NOTICES.is_file():
-            licenses = QPushButton("Лицензии и уведомления (Qt, LGPL v3)")
-            licenses.clicked.connect(self._show_licenses)
-            content_layout.addWidget(licenses)
+        licenses = icon_button("Лицензии и уведомления (Qt, LGPL v3)", "view")
+        licenses.clicked.connect(self._show_licenses)
+        content_layout.addWidget(licenses)
+        licenses.setVisible(NOTICES.is_file())
         content_layout.addStretch(1)
         self.scroll_area.setWidget(self.content)
-        layout.addWidget(self.scroll_area, 1)
+        self.reports = ReportStack(self.scroll_area, "Лицензии и уведомления", licenses)
+        layout.addWidget(self.reports, 1)
 
     def _show_licenses(self) -> None:
-        dialog = QDialog(self)
-        dialog.setWindowTitle("Лицензии и уведомления")
-        dialog.resize(640, 420)
-        layout = QVBoxLayout(dialog)
-        text = QPlainTextEdit()
-        text.setReadOnly(True)
-        text.setAccessibleName(dialog.windowTitle())
         try:
-            text.setPlainText(NOTICES.read_text(encoding="utf-8"))
+            text = NOTICES.read_text(encoding="utf-8")
         except (OSError, UnicodeError):
-            text.setPlainText("Не удалось прочитать файл лицензий.")
-        layout.addWidget(text)
-        close = QPushButton("Закрыть")
-        close.clicked.connect(dialog.accept)
-        layout.addWidget(close)
-        dialog.exec()
-        dialog.deleteLater()
+            text = "Не удалось прочитать файл лицензий."
+        self.reports.show_report(text)
 
     def _section(self, key: str, glyph: str, title: str, text: str) -> QFrame:
         panel = QFrame()

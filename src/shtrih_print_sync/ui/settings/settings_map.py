@@ -10,10 +10,9 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
-    QDialog,
     QGridLayout,
     QHBoxLayout,
     QHeaderView,
@@ -280,8 +279,11 @@ def scale_map_entries(
     return tuple(entries)
 
 
-class ScaleMapDialog(QDialog):
-    """Просмотр карты. Выбор запоминается в ``choice`` после ``accept``."""
+class ScaleMapPage(QWidget):
+    """Карта сохранённых привязок внутри настроек."""
+
+    chosen = Signal(object)
+    back = Signal()
 
     def __init__(
         self, entries: Iterable[ScaleMapEntry], parent: QWidget | None = None
@@ -323,7 +325,7 @@ class ScaleMapDialog(QDialog):
         if chosen is ScaleMapAction.PLAN and not entry.enabled:
             return False
         self._choice = ScaleMapChoice(chosen, entry)
-        self.accept()
+        self.chosen.emit(self._choice)
         return True
 
     def _build(self) -> None:
@@ -340,6 +342,7 @@ class ScaleMapDialog(QDialog):
 
         self.table = table(["Весы", "1С", "Ассортимент", "Состояние"], 3)
         self.table.setWordWrap(False)
+        self.table.setMinimumHeight(125)
         self.table.setAccessibleName("Сохранённые весы")
         self.table.setAccessibleDescription(
             "Стрелки выбирают весы. Кнопки ниже открывают выбранный раздел."
@@ -392,9 +395,9 @@ class ScaleMapDialog(QDialog):
         self.plan_button.clicked.connect(lambda: self.choose(ScaleMapAction.PLAN))
         actions.addWidget(self.plan_button)
         actions.addStretch(1)
-        self.close_button = icon_button("Закрыть", "back")
+        self.close_button = icon_button("Назад", "back")
         self.close_button.setToolTip("Закрыть карту без действий.")
-        self.close_button.clicked.connect(self.reject)
+        self.close_button.clicked.connect(self.back.emit)
         actions.addWidget(self.close_button)
         layout.addLayout(actions)
 
@@ -434,6 +437,7 @@ class ScaleMapDialog(QDialog):
             self.table.selectRow(0)
         else:
             self.empty.show()
+            self.table.hide()
             self.details.hide()
         self._selection_changed()
 
@@ -456,18 +460,8 @@ class ScaleMapDialog(QDialog):
         else:
             self.plan_button.setToolTip(PLAN_TOOLTIP)
 
-
-def show_scale_map(
-    entries: Iterable[ScaleMapEntry], parent: QWidget | None = None
-) -> ScaleMapChoice | None:
-    """Показать карту модально и вернуть выбранное действие или ``None``.
-
-    Контроллер вызывает функцию, а после её возврата открывает существующий
-    маршрут по ``choice.action`` и ``choice.entry.id``.
-    """
-    dialog = ScaleMapDialog(entries, parent)
-    try:
-        dialog.exec()
-        return dialog.choice
-    finally:
-        dialog.deleteLater()
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape:
+            self.back.emit()
+            return
+        super().keyPressEvent(event)

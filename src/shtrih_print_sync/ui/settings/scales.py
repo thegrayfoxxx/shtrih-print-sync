@@ -45,9 +45,7 @@ from .forms import FormTools, PanelContext
 from .settings_map import (
     ScaleMapCheck,
     ScaleMapCheckStatus,
-    ScaleMapChoice,
     scale_map_entries,
-    show_scale_map,
 )
 
 SCALE_FIELDS = (
@@ -74,18 +72,15 @@ class Scales(FormTools):
         open_groups: Callable[[], None],
         last_report: Callable[[], str],
         scroll: Callable[[], QScrollArea],
-        map_enabled: Callable[[], bool],
-        route: Callable[[ScaleMapChoice], None],
     ) -> None:
         self.context = context
         self._scale_report = ""
+        self.plan_from_map = False
         self._editing_scale: str | None = None
         self.directory = directory
         self.open_groups = open_groups
         self.last_report = last_report
         self.scroll = scroll
-        self.map_enabled = map_enabled
-        self.route = route
 
     def _build_scales_panel(self) -> QFrame:
         panel, layout = self._panel("Весы")
@@ -633,7 +628,7 @@ class Scales(FormTools):
             return None
         return settings.scales[key]
 
-    def _run_write_plan(self) -> None:
+    def _run_write_plan(self, *, from_map: bool = False) -> None:
         if not self._scale_plan.isEnabled():
             return
         key = self._selected_key(self._scale_list)
@@ -657,6 +652,7 @@ class Scales(FormTools):
                 if outcome.error
                 else "Данные на весах не изменились."
             )
+            self.plan_from_map = from_map
             self.reports.show_report(format_write_plan(outcome))
 
         self.context.start_read(
@@ -861,16 +857,11 @@ class Scales(FormTools):
             )
         return checks
 
-    def _open_scale_map(self) -> None:
-        if not self.map_enabled():
-            return
-        entries = scale_map_entries(
+    def map_entries(self):
+        return scale_map_entries(
             self.context.service.sources,
             self.context.service.mappings,
             self.context.service.profiles,
             self.context.service.scales,
             self._scale_map_checks(),
         )
-        choice = show_scale_map(entries, self.context.dialog_parent)
-        if choice is not None:
-            self.route(choice)

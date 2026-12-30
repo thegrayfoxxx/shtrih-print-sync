@@ -105,11 +105,12 @@ class OperatorWindow(QMainWindow):
             storage.path.parent,
             self._version,
             self.install_conditions,
+            self.pages,
         )
         content_layout.addLayout(self.updates.layout)
         self.automation = AutomationStatus(storage)
         content_layout.addWidget(self.automation)
-        content_layout.addWidget(self.pages, 1)
+        content_layout.addWidget(self.updates.reports, 1)
         self.close_notice = QFrame()
         self.close_notice.setObjectName("panel")
         notice_layout = QHBoxLayout(self.close_notice)
@@ -145,7 +146,12 @@ class OperatorWindow(QMainWindow):
             settings_busy=self.settings_busy,
             collecting_report=self.journal.report_busy,
             dirty=self.settings.dirty,
-            dialog_open=QApplication.activeModalWidget() is not None,
+            dialog_open=(
+                QApplication.activeModalWidget() is not None
+                or bool(self.updates.reports.currentIndex())
+                or self.exchange.reports.report.isVisible()
+                or self.help_page.reports.report.isVisible()
+            ),
             retry=self.exchange.pending_retry(),
             settings_open=self.pages.currentWidget() is self.settings,
         )
@@ -156,6 +162,7 @@ class OperatorWindow(QMainWindow):
             or not self.nav_buttons[index].isEnabled()
         ):
             return
+        self.updates.reports.return_to_list()
         if self.pages.currentIndex() == index:
             self._focus_section(index)
             return

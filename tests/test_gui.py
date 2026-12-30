@@ -3,7 +3,7 @@ import os
 import sqlite3
 import sys
 import time
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from contextlib import closing, nullcontext
 from dataclasses import replace
@@ -18,12 +18,10 @@ from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QApplication,
-    QDialog,
     QFileDialog,
     QLabel,
     QLineEdit,
     QMessageBox,
-    QPlainTextEdit,
     QPushButton,
 )
 
@@ -80,10 +78,7 @@ from shtrih_print_sync.ui.editors.profile_wizard import ProfileWizard
 from shtrih_print_sync.ui.exchange import ExchangePage, journal_target
 from shtrih_print_sync.ui.journal import JournalPage
 from shtrih_print_sync.ui.settings.settings_map import (
-    ScaleMapAction,
     ScaleMapCheckStatus,
-    ScaleMapChoice,
-    ScaleMapEntry,
 )
 from shtrih_print_sync.ui.widgets.operator import ActionRow
 from shtrih_print_sync.ui.window import OperatorWindow
@@ -1769,16 +1764,6 @@ def test_admin_scale_map_routes_saved_bindings_without_writes(
     storage.set_admin_password("test-password")
     write_json(storage.path, _canonical_two_source_config())
     before = storage.path.read_bytes()
-    map_calls: list[tuple[tuple[ScaleMapEntry, ...], object]] = []
-
-    def show_map(
-        entries: Iterable[ScaleMapEntry], parent: object = None
-    ) -> ScaleMapChoice:
-        current = tuple(entries)
-        map_calls.append((current, parent))
-        entry = next(item for item in current if item.id == "front")
-        action = ScaleMapAction.SOURCE if len(map_calls) == 1 else ScaleMapAction.PLAN
-        return ScaleMapChoice(action, entry)
 
     def forbidden(*args: object, **kwargs: object) -> None:
         raise AssertionError("Маршрут карты не должен обращаться к внешним данным.")
@@ -1789,7 +1774,6 @@ def test_admin_scale_map_routes_saved_bindings_without_writes(
         "profiles.preview_catalog",
     ):
         monkeypatch.setattr(f"shtrih_print_sync.ui.settings.{name}", forbidden)
-    monkeypatch.setattr("shtrih_print_sync.ui.settings.scales.show_scale_map", show_map)
     window = OperatorWindow(storage, None)
     window.show()
     try:
@@ -1801,6 +1785,11 @@ def test_admin_scale_map_routes_saved_bindings_without_writes(
         page._select_key(page.sources._source_list, "warehouse")
         assert page.sources._selected_source_id() == "warehouse"
         page._map_button.click()
+        assert page._map_page is not None and page._map_page.window() is window
+        assert not page._editor.isVisible()
+        entry = page._map_page.selected_entry
+        assert entry is not None
+        page._map_page.open_source_button.click()
         assert page._tabs.currentIndex() == page._source_tab
         assert page.sources._selected_source_id() == "shop"
         assert page.sources._source_label.text() == (
@@ -1810,17 +1799,16 @@ def test_admin_scale_map_routes_saved_bindings_without_writes(
         monkeypatch.setattr(
             page.scales,
             "_run_write_plan",
-            lambda: planned.append(page._selected_key(page.scales._scale_list)),
+            lambda **kwargs: planned.append(
+                page._selected_key(page.scales._scale_list)
+            ),
         )
         page._map_button.click()
+        assert page._map_page is not None and page._map_page.selected_entry == entry
+        page._map_page.plan_button.click()
         assert page._tabs.currentIndex() == page._scales_tab
         assert page._selected_key(page.scales._scale_list) == "front"
         assert planned == ["front"]
-        assert len(map_calls) == 2
-        entries, parent = map_calls[0]
-        assert parent is page
-        assert map_calls[1][0] == entries
-        (entry,) = entries
         assert (
             entry.id,
             entry.scale,
@@ -3456,20 +3444,17 @@ def test_offline_licenses(tmp_path, monkeypatch, qt):
     path.write_text(content, encoding="utf-8")
     monkeypatch.setattr(help_page, "NOTICES", path)
     page = help_page.HelpPage("test")
-    shown = []
-
-    def inspect(dialog):
-        area = dialog.findChild(QPlainTextEdit)
-        shown.append((area.toPlainText(), area.isReadOnly()))
-        return 0
-
-    monkeypatch.setattr(QDialog, "exec", inspect)
+    page.show()
     try:
         button = next(b for b in page.findChildren(QPushButton) if "LGPL" in b.text())
         button.click()
+        assert page.reports.text.window() is page and page.reports.text.isReadOnly()
+        assert page.reports.text.toPlainText() == content
+        page.reports.back.click()
+        assert page.scroll_area.isVisible()
         path.unlink()
         button.click()
-        assert shown == [(content, True), ("Не удалось прочитать файл лицензий.", True)]
+        assert page.reports.text.toPlainText() == "Не удалось прочитать файл лицензий."
     finally:
         page.deleteLater()
 
@@ -3904,17 +3889,18 @@ def test_manual_update_check_shows_banner_and_opens_release(
 
         window.updates.update_notes.click()
         wait_for(lambda: window.updates._notes_job is None)
-        assert window.updates._notes_dialog.isVisible()
+        assert window.updates.reports.report.isVisible()
+        assert window.updates.reports.text.window() is window
         assert (
             window.updates._notes_text.toPlainText()
             == "Изменения <b>показываются текстом</b>."
         )
-        window.updates._notes_dialog.accept()
+        window.updates.reports.back.click()
         page.maintenance._release_notes.click()
         wait_for(lambda: window.updates._notes_job is None)
         assert "GitHub не ответил" in window.updates._notes_text.toPlainText()
         assert page.maintenance._update_status.text() == "Доступна версия 0.2.0."
-        window.updates._notes_dialog.accept()
+        window.updates.reports.back.click()
         page.maintenance._open_release.click()
         window.updates.update_release.click()
         assert opened == [release_url, release_url]
@@ -4063,10 +4049,10 @@ def test_install_protects_retry_after_failed_job(tmp_path, monkeypatch, qt, manu
             window.updates._launch_verified_update(installer)
             assert not launched
             window.settings._edited_forms.clear()
-            window.updates._notes_dialog.open()
+            window.updates.reports.show_report("Описание")
             window.updates._launch_verified_update(installer)
             assert not launched
-            window.updates._notes_dialog.reject()
+            window.updates.reports.back.click()
             window.updates.try_install_update()
         wait_for(lambda: bool(launched))
         assert launched == [installer] and not window.updates._install_timer.isActive()
@@ -4164,7 +4150,7 @@ def test_update_job_cannot_apply_after_state_change(
             assert window.updates._downloaded_installer is None
             assert "0.2.8" in window.updates.update_message.text()
             assert "OLD NOTES" not in window.updates._notes_text.toPlainText()
-            assert not window.updates._notes_dialog.isVisible()
+            assert not window.updates.reports.report.isVisible()
             assert window.updates.update_install.isEnabled()
         else:
             assert not window.updates._install_timer.isActive()
