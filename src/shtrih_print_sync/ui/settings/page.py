@@ -539,6 +539,16 @@ class SettingsPage(QWidget, FormTools):
         self.scales._scale_plan.setEnabled(can_check and has_source)
         self.scales._scale_diagnose.setEnabled(can_check)
         scale = self.service.scales.get(scale_key) if scale_key is not None else None
+        browsing = self.scales._scale_form.isHidden()
+        self.scales._scale_groups_button.setVisible(browsing)
+        self.scales._scale_list.setVisible(browsing and bool(self.service.scales))
+        self.scales._selected_panel.setVisible(browsing and scale_key is not None)
+        if scale_key and isinstance(scale, dict):
+            check = self.scales._map_check("scale", scale_key, "Связь")
+            self.scales._selected_status.setText(
+                f"{scale.get('name', scale_key)} · {scale.get('host', '—')} · "
+                f"Связь: {check.state} {check.timestamp}".strip()
+            )
         self.scales._label_check.setEnabled(
             enabled
             and scale_key in self.service.checked_scales
@@ -695,7 +705,10 @@ class SettingsPage(QWidget, FormTools):
             batch = " · пакетный режим" if scale.get("batch_upload") is True else ""
             fast = " · быстрая загрузка" if scale.get("fast_load") is True else ""
             profile = self._profile_title(str(scale.get("profile", "")))
-            item = QListWidgetItem(f"{name} · {profile} · {mode}{batch}{fast}{state}")
+            item = QListWidgetItem(
+                f"{name}{state} · {scale.get('host', '—')} · {profile} · {mode}{batch}{fast}"
+            )
+            item.setToolTip(item.text())
             item.setData(Qt.ItemDataRole.UserRole, key)
             self.scales._scale_list.addItem(item)
 

@@ -57,7 +57,10 @@ def test_automation_editor_requires_admin_and_explicit_device(page, monkeypatch)
     assert panel.editor is None and not page.dirty
     assert not panel.buttons["Включить"].isEnabled()
     assert "23 мин" in panel.report.text()
-    key = panel.rules.currentData()
+    key = panel.selected_rule()
+    assert panel.rules.rowCount() == 1
+    assert panel.rules.item(0, 0).text() == "Утро"
+    assert "Весы (front)" in panel.report.text()
     panel.buttons["Отключить"].click()
     assert panel.store.read().rules[key].phase == "off"
     panel.buttons["Изменить"].click()
@@ -73,6 +76,34 @@ def test_automation_editor_requires_admin_and_explicit_device(page, monkeypatch)
     assert not panel.isEnabled() and not panel.isVisible()
     assert panel.pending is None
     assert key in panel.store.read().rules
+
+
+@pytest.mark.parametrize("count", [5, 30])
+def test_schedule_table_keeps_identity_and_handles_removed_rule(page, count):
+    page.open_section("automation")
+    panel = page.automation
+    with panel.store.edit() as state:
+        for index in range(count):
+            spec = automation.Schedule(
+                "Утро", "changes", scales=(f"scale{index}",), start=1320, end=120
+            )
+            state.rules[str(index)] = automation.Rule(spec, "test", phase="on")
+    panel._reload(None)
+    assert panel.rules.rowCount() == count
+    panel.rules.selectRow(3)
+    key = panel.selected_rule()
+    assert key is not None
+    assert f"scale{key}" in panel.report.text()
+    assert "Проверка" in panel.rules.item(3, 1).text()
+    panel._reload(key)
+    assert panel.selected_rule() == key
+    with panel.store.edit() as state:
+        del state.rules[key]
+    panel._reload(key)
+    assert panel.selected_rule() is None
+    assert not panel.buttons["Удалить"].isEnabled()
+    panel._reload(None)
+    assert panel.selected_rule() is None
 
 
 def test_automation_empty_target_links_to_scales_inside_settings(page):

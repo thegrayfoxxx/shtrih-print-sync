@@ -17,12 +17,14 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QPlainTextEdit,
     QSpinBox,
+    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
 from ...domain.schedule import Schedule
 from ...domain.settings import Settings
+from ...domain.timezones import iana_timezone
 from ...infrastructure.storage.automation import (
     AutomationStore,
     Rule,
@@ -34,7 +36,7 @@ from ...infrastructure.storage.files import operation_lock
 from ...infrastructure.storage.settings import SettingsStore
 from ...presentation.journal import local_time
 from ..widgets.icons import icon_button
-from ..widgets.operator import label
+from ..widgets.operator import label, table
 from .forms import FormTools
 from .service import ACTIONS, ServicePanel
 
@@ -335,12 +337,16 @@ class AutomationPanel(QWidget, FormTools):
         panel, content = self._panel("Расписания")
         layout.addWidget(panel)
         content.addWidget(self.status)
-        self.rules = QComboBox()
-        self.rules.setAccessibleName("Расписание")
-        self.rules.currentIndexChanged.connect(self._show_rule)
+        self.rules = table(["Расписание", "По плану", "Состояние", "Весы и группы"], 0)
+        self.rules.setAccessibleName("Расписания автовыгрузки")
+        self.rules.setColumnWidth(1, 120)
+        self.rules.setColumnWidth(2, 148)
+        self.rules.setColumnWidth(3, 175)
+        self.rules.setMinimumHeight(120)
+        self.rules.itemSelectionChanged.connect(self._show_rule)
         content.addWidget(self.rules)
         self.empty = label(
-            "Добавьте расписание, выберите весы и время. Сначала служба проверит данные без записи."
+            "Добавьте расписание, выберите весы и время. Проверка проходит без записи. Она начнётся, когда служба подключится."
         )
         content.addWidget(self.empty)
         self.setup = icon_button("Открыть весы", "scale", "secondaryButton")
@@ -410,11 +416,19 @@ class AutomationPanel(QWidget, FormTools):
         if any(rule.phase == "test" for rule in self.state.rules.values()):
             self._refresh()
 
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.rules.setColumnHidden(3, self.width() < 680)
+
+    def selected_rule(self) -> str | None:
+        items = self.rules.selectedItems()
+        return items[0].data(Qt.ItemDataRole.UserRole) if items else None
+
     def _show_rule(self) -> None:
-        rule = self.state.rules.get(self.rules.currentData())
-        self.rules.setVisible(bool(rule))
+        rule = self.state.rules.get(self.selected_rule())
+        self.rules.setVisible(bool(self.state.rules))
         self.report.setVisible(bool(rule))
-        self.empty.setVisible(not rule)
+        self.empty.setVisible(not self.state.rules)
         self.report.setText(self._details(rule) if rule else "")
         phase = rule.phase if rule else ""
         for name, visible in (
@@ -452,7 +466,17 @@ class AutomationPanel(QWidget, FormTools):
             else " ".join("Пн Вт Ср Чт Пт Сб Вс".split()[i] for i in spec.days)
         )
         deletion = " · УДАЛЕНИЕ ВКЛЮЧЕНО" if spec.delete_missing else ""
-        return f"{mode}: {days}, {timing} ({spec.timezone}){deletion}\n{rule.report}".strip()
+        reaction = {
+            "stop": "остановить",
+            "warn": "предупредить",
+            "log": "записать в журнал",
+        }[spec.reaction]
+        targets = self._targets(spec)
+        return (
+            f"{spec.name} · {PHASE[rule.phase]}\n{targets}\n"
+            f"{mode}: {days}, {timing} ({spec.timezone}){deletion}\n"
+            f"Изменение цены от {spec.percent}% у {spec.share}% товаров и более: {reaction}.\n{rule.report}"
+        ).strip()
 
     def _edit(self, key: str, rule: Rule | None) -> None:
         raw = self.storage.read()
@@ -518,13 +542,17 @@ class AutomationPanel(QWidget, FormTools):
                 return
             if name == "Обновить":
                 self.service.refresh()
-            key = selected or self.rules.currentData()
+            key = selected or self.selected_rule()
             rule = self.state.rules.get(key)
             if name == "Добавить":
                 return self._edit(uuid4().hex, None)
-            if name == "Изменить" and rule:
+            if name == "Изменить" and key and rule:
                 return self._edit(key, rule)
-            if rule and name in ("Проверить", "Включить", "Удалить", "Отключить"):
+            if (
+                key
+                and rule
+                and name in ("Проверить", "Включить", "Удалить", "Отключить")
+            ):
                 self._rule_action(name, key, rule)
                 if self.pending:
                     return
@@ -632,6 +660,53 @@ class AutomationPanel(QWidget, FormTools):
             review,
         )
 
+    def _targets(self, spec: Schedule) -> str:
+        names = []
+        for key in spec.scales:
+            scale = self._settings.scales.get(key) if self._settings else None
+            names.append(f"{scale.name} ({key})" if scale else f"Весы: {key}")
+        for key in spec.groups:
+            group = self._settings.scale_groups.get(key) if self._settings else None
+            names.append(f"Группа: {group.name} ({key})" if group else f"Группа: {key}")
+        return ", ".join(names)
+
+    def _fill_rules(self, key: str | None):
+        try:
+            self._settings = (
+                parse_settings(self.storage.read()) if self.state.rules else None
+            )
+        except ERRORS:
+            self._settings = None
+        now = datetime.now(UTC)
+        previous = self.rules.blockSignals(True)
+        first_load = self.rules.rowCount() == 0
+        try:
+            self.rules.setRowCount(0)
+            self.rules.setRowCount(len(self.state.rules))
+            for row, (ident, rule) in enumerate(self.state.rules.items()):
+                spec = rule.spec
+                future = spec.slots(now)[1] if rule.phase == "on" else None
+                timing = "—"
+                if future:
+                    timing = future.astimezone(iana_timezone(spec.timezone)).strftime(
+                        "%d.%m %H:%M"
+                    )
+                    if spec.mode == "changes":
+                        timing = f"Проверка {timing}"
+                for column, value in enumerate(
+                    (spec.name, timing, PHASE[rule.phase], self._targets(spec))
+                ):
+                    item = QTableWidgetItem(value)
+                    item.setData(Qt.ItemDataRole.UserRole, ident)
+                    item.setToolTip(
+                        f"{value} · {spec.timezone}" if column == 1 else value
+                    )
+                    self.rules.setItem(row, column, item)
+                if ident == key or (first_load and key is None and row == 0):
+                    self.rules.selectRow(row)
+        finally:
+            self.rules.blockSignals(previous)
+
     def _reload(self, key: str | None) -> None:
         self.state = self.store.read()
         self.setup.hide()
@@ -645,11 +720,13 @@ class AutomationPanel(QWidget, FormTools):
             not paused and any(r.phase == "on" for r in self.state.rules.values())
         )
         self.buttons["Возобновить"].setVisible(paused)
-        self.rules.clear()
-        for ident, rule in self.state.rules.items():
-            self.rules.addItem(f"{rule.spec.name} · {PHASE[rule.phase]}", ident)
-        self.rules.setCurrentIndex(max(0, self.rules.findData(key)))
+        self._fill_rules(key)
         self._show_rule()
+        if self.state.rules and self.selected_rule() is None:
+            self.status.setText(
+                "Расписание больше не доступно. Выберите строку в таблице."
+            )
+            self.status.show()
         details = []
         devices = self.store.devices()
         previous = self.held.currentData()

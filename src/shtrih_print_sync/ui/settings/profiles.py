@@ -82,6 +82,11 @@ class Profiles(FormTools):
         self._profile_hint.setWordWrap(True)
         self._profile_hint.setObjectName("subtitle")
         layout.addWidget(self._profile_hint)
+        self._connect_source = icon_button(
+            "Перейти к подключению 1С", "source", "primaryButton"
+        )
+        self._connect_source.clicked.connect(lambda: self.open_section("source"))
+        layout.addWidget(self._connect_source)
         self._wizard = ProfileWizard()
         self._wizard.preview_requested.connect(self._review_wizard)
         self._wizard.products_requested.connect(self._read_product_choices)
@@ -116,7 +121,6 @@ class Profiles(FormTools):
             "отборы цен сбрасываются. После смены проверьте ассортимент заново."
         )
         self._profile_source_change.clicked.connect(self._change_profile_source)
-        side.addWidget(self._profile_source_change)
         self._profile_open_source = icon_button("Открыть в 1С", "source")
         self._profile_open_source.setObjectName("profileOpenSourceButton")
         self._profile_open_source.setToolTip(
@@ -124,14 +128,13 @@ class Profiles(FormTools):
             "выбранного ассортимента."
         )
         self._profile_open_source.clicked.connect(self._open_selected_profile_source)
-        side.addWidget(self._profile_open_source)
         self._profile_copy = icon_button("Копировать ассортимент", "copy")
         self._profile_copy.clicked.connect(self._copy_profile)
-        side.addWidget(self._profile_copy)
         self._profile_list.itemSelectionChanged.connect(
             self.context.update_actions_enabled
         )
-        advanced_button = icon_button("Расширенные настройки", "settings")
+        advanced_button = icon_button("Ещё", "settings")
+        self._more = advanced_button
         advanced_button.setCheckable(True)
         side.addWidget(advanced_button)
         manual = QWidget()
@@ -146,8 +149,19 @@ class Profiles(FormTools):
         edit.clicked.connect(self._edit_profile_fields)
         remove = icon_button("Удалить из программы", "remove", "dangerButton")
         remove.clicked.connect(self._remove_profile)
+        self._selected_actions = (
+            self._profile_copy,
+            self._profile_open_source,
+            self._profile_source_change,
+            edit,
+            remove,
+        )
+        manual_layout.addWidget(self._profile_copy)
+        manual_layout.addWidget(self._profile_open_source)
+        manual_layout.addWidget(self._profile_source_change)
         manual_layout.addWidget(add)
         manual_layout.addWidget(edit)
+        manual_layout.addSpacing(10)
         manual_layout.addWidget(remove)
         side.addStretch(1)
         row.addLayout(side)
@@ -1298,7 +1312,19 @@ class Profiles(FormTools):
             "чтобы сменить привязку."
         )
         self._profile_copy.setEnabled(enabled and has_profile)
-        self._profile_wizard_button.setVisible(self._profile_form.isHidden())
+        browsing = self._profile_form.isHidden()
+        self._connect_source.setVisible(browsing and not has_source)
+        self._connect_source.setEnabled(enabled)
+        self._profile_list.setVisible(browsing and bool(self.context.service.profiles))
+        self._profile_wizard_button.setVisible(browsing and has_source)
+        self._profile_edit_button.setVisible(browsing and has_profile)
+        self._preview_button.setVisible(browsing and has_profile)
+        self._more.setVisible(browsing and (has_source or has_profile))
+        self._more.setEnabled(enabled)
+        if not browsing:
+            self._more.setChecked(False)
+        for button in self._selected_actions:
+            button.setVisible(has_profile)
 
     def refresh(self) -> None:
         has_source = bool(self.context.service.sources)

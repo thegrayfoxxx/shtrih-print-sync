@@ -98,7 +98,6 @@ class Scales(FormTools):
         management.addWidget(self._scale_add)
         self._scale_edit = icon_button("Изменить…", "edit", "secondaryButton")
         self._scale_edit.clicked.connect(self._edit_scale)
-        management.addWidget(self._scale_edit)
         self._scale_groups_button = icon_button(
             "Группы весов…", "select", "secondaryButton"
         )
@@ -109,12 +108,28 @@ class Scales(FormTools):
         self._scale_groups_button.clicked.connect(self.open_groups)
         management.addWidget(self._scale_groups_button)
         management.addStretch(1)
+        layout.addLayout(actions)
+        self._scale_list = QListWidget()
+        self._scale_list.setAccessibleName("Весы")
+        self._scale_list.setMinimumHeight(110)
+        self._scale_list.itemSelectionChanged.connect(
+            self.context.update_actions_enabled
+        )
+        layout.addWidget(self._scale_list, 1)
+        self._selected_panel = QWidget()
+        actions = QVBoxLayout(self._selected_panel)
+        actions.setContentsMargins(0, 0, 0, 0)
+        self._selected_status = QLabel()
+        self._selected_status.setTextFormat(Qt.TextFormat.PlainText)
+        self._selected_status.setWordWrap(True)
+        actions.addWidget(self._selected_status)
 
         checks = self._actions(actions)
         self._scale_check = icon_button("Проверить связь", "diagnostics")
         self._scale_check.setToolTip("Проверить, отвечают ли весы. Данные не меняются.")
         self._scale_check.clicked.connect(self._check_selected_scale)
         checks.addWidget(self._scale_check)
+        checks.addWidget(self._scale_edit)
         self._scale_plan = icon_button("План записи…", "view", "secondaryButton")
         self._scale_plan.setToolTip(
             "Сравнить товары и цены из 1С с каталогом выбранных весов без записи."
@@ -126,10 +141,10 @@ class Scales(FormTools):
             "Прочитать существующий ПЛУ без записи и получить подробный отчёт."
         )
         self._scale_diagnose.clicked.connect(self._open_scale_diagnostics)
-        checks.addWidget(self._scale_diagnose)
         checks.addStretch(1)
 
         confirmation = self._actions(actions)
+        confirmation.addWidget(self._scale_diagnose)
         self._label_check = icon_button("Подтвердить этикетку…", "success")
         self._label_check.clicked.connect(self._confirm_control_label)
         confirmation.addWidget(self._label_check)
@@ -138,16 +153,8 @@ class Scales(FormTools):
             "Удалить из программы", "remove", "dangerButton"
         )
         self._scale_remove.clicked.connect(self._remove_scale)
-        confirmation.addWidget(self._scale_remove)
-        layout.addLayout(actions)
-
-        self._scale_list = QListWidget()
-        self._scale_list.setAccessibleName("Весы")
-        self._scale_list.setMinimumHeight(110)
-        self._scale_list.itemSelectionChanged.connect(
-            self.context.update_actions_enabled
-        )
-        layout.addWidget(self._scale_list, 1)
+        actions.addWidget(self._scale_remove, 0, Qt.AlignmentFlag.AlignRight)
+        layout.addWidget(self._selected_panel)
         self._build_scale_form(layout)
         self._build_diagnostics(layout)
         return panel
