@@ -206,7 +206,6 @@ class JournalPage(QWidget):
     def reload(self) -> None:
         self._runs = []
         self._visible_runs = []
-        self._selected_run = None
         self._empty_message = "Операций пока нет."
         if self.history is None:
             self._empty_message = (
@@ -241,10 +240,13 @@ class JournalPage(QWidget):
             ):
                 continue
             visible.append(run)
+        previous = self._selected_run
         self._visible_runs = visible
         self._fill_entries()
         if visible:
-            self.entries.selectRow(0)
+            self.entries.selectRow(
+                visible.index(previous) if previous in visible else 0
+            )
             self.show_entry()
         else:
             self.entries.clearSelection()

@@ -472,7 +472,7 @@ class ExchangePage(QWidget):
         self.empty_space.setVisible(not self.rows)
         self.selection_bar.setVisible(bool(self.rows) and not confirm)
         groups_available = self.scale_group.count() > 1
-        self.selection_label.setVisible(not groups_available)
+        self.selection_label.setVisible(True)
         self.scale_group.setVisible(groups_available)
         self.scale_group.setToolTip(
             f"{self.scale_group.currentText()}\nВыбрано: {len(selected)}"

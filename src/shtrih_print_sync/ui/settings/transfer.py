@@ -122,7 +122,7 @@ class Transfer(FormTools):
             return
         if self.request_secrets(
             "Проверка импорта",
-            self._review_message(review),
+            f"Файл: {path.name}\n{self._review_message(review)}",
             self._credential_fields(review),
             "Заменить настройки",
             lambda values: review.apply(self.service, values, self.persist),

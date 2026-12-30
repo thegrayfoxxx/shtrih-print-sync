@@ -119,7 +119,7 @@ class SettingsPage(QWidget, FormTools):
             storage=storage,
             status=self._status,
             dialog_parent=self.steps,
-            request_secrets=lambda *args: self._secret_dialog(*args),
+            request_secrets=lambda *args: self.auth._secret_dialog(*args),
             access_changed=self._access_changed,
         )
         context = PanelContext(
@@ -221,6 +221,55 @@ class SettingsPage(QWidget, FormTools):
     def leave(self) -> None:
         """Блокирует страницу, сохраняя черновик и открытые формы до возврата."""
         self.auth._lock()
+
+    def keyPressEvent(self, event):
+        if event.key() != Qt.Key.Key_Escape or self._running or not self.auth._unlocked:
+            super().keyPressEvent(event)
+            return
+        if event.isAutoRepeat():
+            return
+        if self.automation.prompt.isVisible():
+            self.automation.back.click()
+            return
+        if self.profiles._wizard.isVisible():
+            self.profiles._request_cancel_wizard()
+            return
+        if self.profiles._more.isVisible() and self.profiles._more.isChecked():
+            self.profiles._more.setChecked(False)
+            self.profiles._more.setFocus()
+            return
+        mapping = self.sources._mapping_dialog
+        editor = self.automation.editor
+        if mapping is not None and mapping.isVisible():
+            cancel, changed = mapping.reject, True
+        elif editor is not None and editor.isVisible():
+            cancel, changed = self.automation._close_editor, True
+        elif self._groups_scroll.isVisible():
+            cancel, changed = self._close_groups, self.scale_groups.dirty
+        elif self.sources._source_form.isVisible():
+            cancel, changed = (
+                self.sources._cancel_source,
+                "source" in self._edited_forms,
+            )
+        elif self.profiles._profile_form.isVisible():
+            cancel, changed = (
+                self.profiles._cancel_profile,
+                "profile" in self._edited_forms,
+            )
+        elif self.scales._scale_form.isVisible():
+            cancel, changed = self.scales._cancel_scale, "scale" in self._edited_forms
+        else:
+            super().keyPressEvent(event)
+            return
+        if not changed or question(
+            self.steps,
+            "Закрыть редактор",
+            "Несохранённые изменения в этой форме будут потеряны.",
+            "Отменить изменения",
+            danger=True,
+            cancel_text="Продолжить редактирование",
+        ):
+            cancel()
 
     def _build(self) -> None:
         outer = QVBoxLayout(self)
@@ -921,7 +970,9 @@ class SettingsPage(QWidget, FormTools):
         action: str,
         apply: Callable[[list[str]], None],
     ) -> bool:
-        return self.auth._secret_dialog(title, message, fields, action, apply)
+        return self.auth._secret_dialog(
+            title, message, fields, action, apply, review=True
+        )
 
     def _open_map(self):
         if (

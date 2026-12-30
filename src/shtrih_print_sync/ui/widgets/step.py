@@ -61,7 +61,13 @@ class Step(QWidget):
 
 
 def question(
-    host: QStackedWidget, title: str, message: str, action: str, *, danger: bool = False
+    host: QStackedWidget,
+    title: str,
+    message: str,
+    action: str,
+    *,
+    danger: bool = False,
+    cancel_text: str = "Отмена",
 ) -> bool:
     step = Step(host, title)
     scroll = QScrollArea()
@@ -71,7 +77,7 @@ def question(
     scroll.setWidget(text)
     step.body.addWidget(scroll, 1)
     buttons = QHBoxLayout()
-    cancel = icon_button("Отмена", "back", "secondaryButton")
+    cancel = icon_button(cancel_text, "back", "secondaryButton")
     cancel.clicked.connect(step.reject)
     buttons.addWidget(cancel)
     buttons.addStretch()

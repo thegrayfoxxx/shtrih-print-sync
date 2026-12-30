@@ -7,6 +7,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QScrollArea,
     QVBoxLayout,
     QWidget,
@@ -148,6 +149,11 @@ class HelpPage(QWidget):
         version_font.setBold(True)
         self.version_label.setFont(version_font)
         layout.addWidget(self.version_label)
+        self.search = QLineEdit()
+        self.search.setAccessibleName("Поиск по справке")
+        self.search.setPlaceholderText("Поиск по справке")
+        self.search.setClearButtonEnabled(True)
+        layout.addWidget(self.search)
 
         self.scroll_area = QScrollArea()
         self.scroll_area.setObjectName("helpScroll")
@@ -169,6 +175,11 @@ class HelpPage(QWidget):
         content_layout.setContentsMargins(0, 0, 6, 0)
         content_layout.setSpacing(10)
         self.sections: dict[str, QFrame] = {}
+        self.no_results = label(
+            "Разделов не найдено. Измените запрос или очистите поиск."
+        )
+        self.no_results.hide()
+        content_layout.addWidget(self.no_results)
         for key, glyph, title, text in SECTIONS:
             panel = self._section(key, glyph, title, text)
             self.sections[key] = panel
@@ -180,7 +191,21 @@ class HelpPage(QWidget):
         content_layout.addStretch(1)
         self.scroll_area.setWidget(self.content)
         self.reports = ReportStack(self.scroll_area, "Лицензии и уведомления", licenses)
+        self.search.textChanged.connect(self._filter)
+        self.reports.currentChanged.connect(
+            lambda index: self.search.setVisible(index == 0)
+        )
         layout.addWidget(self.reports, 1)
+
+    def _filter(self, value: str):
+        needle = value.strip().casefold().replace("ё", "е")
+        matches = 0
+        for key, _, title, body in SECTIONS:
+            found = needle in f"{title} {body}".casefold().replace("ё", "е")
+            self.sections[key].setVisible(found)
+            matches += int(found)
+        self.no_results.setVisible(matches == 0)
+        self.scroll_area.verticalScrollBar().setValue(0)
 
     def _show_licenses(self) -> None:
         try:

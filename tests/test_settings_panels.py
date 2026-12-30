@@ -1,8 +1,9 @@
 import os
 
 import pytest
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QAccessible
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QComboBox, QScrollArea
 
 from shtrih_print_sync.domain.settings import Scale, Settings
@@ -28,6 +29,26 @@ def page(tmp_path):
     page.close()
     page.deleteLater()
     app.processEvents()
+
+
+def test_escape_keeps_draft_and_lock_clears_credentials(page):
+    page.open_section("source")
+    source = page.sources
+    source._source_button.click()
+    QTest.keyClicks(source._source_title_edit, "Shop")
+    source._source_password.setText("secret")
+    source._source_user.setText("reader")
+    assert page.dirty
+    QTimer.singleShot(
+        0, lambda: QTest.keyClick(page.steps.currentWidget(), Qt.Key.Key_Escape)
+    )
+    QTest.keyClick(source._source_title_edit, Qt.Key.Key_Escape)
+    assert source._source_form.isVisible() and page.dirty
+    page.leave()
+    assert not source._source_password.text() and not source._source_user.text()
+    page.auth._auth_password.setText("test-password")
+    page.auth._auth_button.click()
+    assert source._source_title_edit.text().endswith("Shop")
 
 
 def test_automation_editor_requires_admin_and_explicit_device(page, monkeypatch):

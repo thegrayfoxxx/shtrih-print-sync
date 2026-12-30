@@ -213,6 +213,8 @@ class Access(FormTools):
         fields: list[tuple[str, bool]],
         action: str,
         apply: Callable[[list[str]], None],
+        *,
+        review: bool = False,
     ) -> bool:
         dialog = Step(self.dialog_parent, title)
         layout = dialog.body
@@ -241,9 +243,16 @@ class Access(FormTools):
         layout.addWidget(error)
 
         def submit() -> None:
+            if (
+                not dialog.isVisible()
+                or self.dialog_parent.currentWidget() is not dialog
+            ):
+                return
             try:
                 apply([edit.text() for edit in edits])
             except (OSError, ValueError) as failure:
+                if review:
+                    show_review(False)
                 self.set_error(error, describe_error(failure))
                 return
             except Timeout:
@@ -251,8 +260,38 @@ class Access(FormTools):
                 return
             dialog.accept()
 
-        layout.addWidget(self._form_buttons(action, submit, dialog.reject))
-        accepted = dialog.run(edits[0])
+        if review:
+
+            def show_review(confirming: bool):
+                self.set_error(error, "")
+                for edit in edits:
+                    form.setRowVisible(edit, not confirming)
+                scroll.verticalScrollBar().setValue(0)
+                next_step.setVisible(not confirming)
+                final.setVisible(confirming)
+                if confirming:
+                    back.setFocus()
+                elif edits:
+                    edits[0].setFocus()
+
+            next_step = self._form_buttons(
+                "Проверить замену", lambda: show_review(True), dialog.reject
+            )
+            layout.addWidget(next_step)
+            final = QWidget()
+            buttons = QHBoxLayout(final)
+            back = icon_button("Назад", "back", "secondaryButton")
+            back.clicked.connect(lambda: show_review(False))
+            buttons.addWidget(back)
+            buttons.addStretch()
+            replace = icon_button(action, "save", "dangerButton")
+            replace.clicked.connect(submit)
+            buttons.addWidget(replace)
+            layout.addWidget(final)
+            final.hide()
+        else:
+            layout.addWidget(self._form_buttons(action, submit, dialog.reject))
+        accepted = dialog.run(edits[0] if edits else scroll)
         for edit in edits:
             edit.clear()
         dialog.deleteLater()

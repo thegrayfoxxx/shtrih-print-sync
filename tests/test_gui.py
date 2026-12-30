@@ -3129,6 +3129,10 @@ def test_journal_search_and_filters_include_preparation_failures(
     journal = JournalPage(history)
     journal.reload()
     assert journal.entries.rowCount() == 2
+    journal.entries.selectRow(1)
+    selected = journal._selected_run
+    journal.reload()
+    assert journal._selected_run == selected and journal.entries.currentRow() == 1
     journal.search.setText("нет цен для склада")
     assert journal.entries.rowCount() == 1
     assert "Записано" in journal.details.toPlainText()
@@ -3484,6 +3488,14 @@ def test_offline_help_keyboard_navigation_and_version(
         assert window.pages.currentWidget() is window.help_page
         assert window.help_page.version_label.text() == "Установленная версия: 0.2.8"
         assert window.help_page.scroll_area.hasFocus()
+        help_page = window.help_page
+        help_page.search.setText("сверка ПЛУ")
+        assert help_page.sections["automation"].isVisible()
+        assert not help_page.sections["upload"].isVisible()
+        help_page.search.setText("zzzz")
+        assert help_page.no_results.isVisible()
+        help_page.search.clear()
+        assert help_page.sections["upload"].isVisible()
         assert not window.settings.auth._unlocked
         assert window.updates._update_job is None
 
