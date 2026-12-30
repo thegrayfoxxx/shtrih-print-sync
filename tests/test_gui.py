@@ -2545,7 +2545,7 @@ def test_admin_recovery_requires_login_with_new_password(
             apply([code, "new-password", "new-password"])
             return True
 
-        monkeypatch.setattr(page, "_secret_dialog", confirm)
+        monkeypatch.setattr(page.auth, "_secret_dialog", confirm)
         page.auth._recovery_button.click()
         assert page._auth_panel.isVisible() and not page._editor.isVisible()
         assert storage.read() == config
