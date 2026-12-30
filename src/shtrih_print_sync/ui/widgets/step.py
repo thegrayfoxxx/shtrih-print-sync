@@ -2,7 +2,6 @@
 
 from PySide6.QtCore import QEventLoop, Qt
 from PySide6.QtWidgets import (
-    QApplication,
     QHBoxLayout,
     QScrollArea,
     QStackedWidget,
@@ -26,7 +25,6 @@ class Step(QWidget):
     def run(self, focus: QWidget) -> bool:
         if not self.host.isVisible() or isinstance(self.host.currentWidget(), Step):
             return False
-        origin = QApplication.focusWidget()
         previous = self.host.currentWidget()
         if previous is None:
             return False
@@ -38,9 +36,10 @@ class Step(QWidget):
         finally:
             if self.host.currentWidget() is self:
                 self.host.setCurrentWidget(previous)
+                origin = previous.focusWidget()
+                if origin and origin.isVisible():
+                    origin.setFocus()
             self.host.removeWidget(self)
-            if origin and origin.isVisible() and self.host.isVisible():
-                origin.setFocus()
 
     def accept(self):
         if self.isVisible() and self.host.currentWidget() is self:
