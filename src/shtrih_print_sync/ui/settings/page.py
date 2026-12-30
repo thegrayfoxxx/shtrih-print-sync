@@ -278,6 +278,7 @@ class SettingsPage(QWidget, FormTools):
         self.overview = QWidget()
         self.steps.addWidget(self.overview)
         layout = QVBoxLayout(self.overview)
+        self._overview_layout = layout
         layout.setContentsMargins(26, 22, 26, 22)
         layout.setSpacing(14)
 
@@ -968,6 +969,15 @@ class SettingsPage(QWidget, FormTools):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        compact = self.height() < 480
+        self._overview_layout.setContentsMargins(
+            *((14, 6, 14, 6) if compact else (26, 22, 26, 22))
+        )
+        self._overview_layout.setSpacing(6 if compact else 14)
+        if self._map_page is None:
+            self._heading.setText(
+                "Настройки" if self.width() < 640 else "Настройки выгрузки"
+            )
         self._setup_route.setVisible(self.height() >= 540)
 
     def _secret_dialog(
@@ -1028,7 +1038,9 @@ class SettingsPage(QWidget, FormTools):
         self._map_page = None
         self._map_area.hide()
         self._map_area.takeWidget().deleteLater()
-        self._heading.setText("Настройки выгрузки")
+        self._heading.setText(
+            "Настройки" if self.width() < 640 else "Настройки выгрузки"
+        )
         self._editor.setVisible(self.auth._unlocked)
         self._map_button.setVisible(self.auth._unlocked)
         self._map_button.setFocus()

@@ -630,7 +630,7 @@ class Profiles(FormTools):
             )
             return
         if not self.context.confirm_removal(
-            "Удалить выбранный ассортимент из программы?"
+            f"Удалить ассортимент «{self.context.profile_title(key)}» ({key}) из программы?"
         ):
             return
         try:

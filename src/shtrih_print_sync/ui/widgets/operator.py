@@ -74,6 +74,16 @@ def page_layout(widget: QWidget, title: str, description: str) -> QVBoxLayout:
     return layout
 
 
+def fit_page(layout: QVBoxLayout, height: int, *, description: bool = True):
+    compact = height < 480
+    layout.setContentsMargins(*((14, 6, 14, 6) if compact else (26, 22, 26, 22)))
+    layout.setSpacing(6 if compact else 14)
+    for index in range(2 if description else 1):
+        item = layout.itemAt(index)
+        if item and (widget := item.widget()):
+            widget.setVisible(not compact)
+
+
 def table(columns: list[str], stretch_column: int) -> QTableWidget:
     widget = QTableWidget(0, len(columns))
     widget.setHorizontalHeaderLabels(columns)

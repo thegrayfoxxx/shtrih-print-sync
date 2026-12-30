@@ -63,6 +63,7 @@ from .widgets.operator import (
     RESULT_COLOR,
     ActionRow,
     announce,
+    fit_page,
     label,
     page_layout,
     table,
@@ -103,6 +104,7 @@ class ExchangePage(QWidget):
         self.setup_section: str | None = None
 
         page = page_layout(self, "Выгрузка", "")
+        self._page_layout = page
         overview = QWidget()
         self.summary_button = icon_button("Подробности…", "view", "secondaryButton")
         self.reports = ReportStack(
@@ -238,6 +240,10 @@ class ExchangePage(QWidget):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.collect_results)
         self.reload_settings()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        fit_page(self._page_layout, self.height(), description=False)
 
     def _refresh_pending(self) -> bool:
         try:
@@ -383,8 +389,9 @@ class ExchangePage(QWidget):
     def _show_ready_status(self) -> None:
         if self.rows:
             self.status.setText(
-                f"Включено устройств: {len(self.rows)}. "
-                "Отметьте весы и нажмите «Выгрузить на выбранные весы»."
+                "Весы уже отмечены. Проверьте ассортимент и запустите выгрузку."
+                if len(self.rows) == 1
+                else f"Включено устройств: {len(self.rows)}. Отметьте нужные весы в первом столбце."
             )
         elif self.setup_section == "source":
             if self.settings is not None and self.settings.sources:

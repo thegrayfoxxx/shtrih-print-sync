@@ -757,6 +757,9 @@ class AutomationStatus(QWidget):
         self.text = label("")
         row.addWidget(self.text, 1)
         self.pause = icon_button("Пауза 30 мин", "later")
+        self.pause.setToolTip(
+            "Приостановить новые запуски на 30 минут. Начатая запись завершится."
+        )
         self.pause.clicked.connect(self._pause)
         row.addWidget(self.pause)
         timer = QTimer(self)
@@ -783,8 +786,10 @@ class AutomationStatus(QWidget):
                 return
             text = _summary(state)
             devices = self.store.devices()
-            if any(d.hold for d in devices.values()):
-                text += " Требуется сверка ПЛУ."
+            if held := [address for address, device in devices.items() if device.hold]:
+                text += f" Требуется сверка ПЛУ: {held[0]}."
+                if len(held) > 1:
+                    text += f" Ещё устройств: {len(held) - 1}."
             elif failed := next((d for d in devices.values() if d.failed), None):
                 text += " Ошибка: " + failed.message.partition("\n")[0][:130]
             elif state.notices:

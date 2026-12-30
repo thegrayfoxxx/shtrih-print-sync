@@ -3460,6 +3460,26 @@ def test_offline_licenses(tmp_path, monkeypatch, qt):
         page.deleteLater()
 
 
+def test_operator_view_resizes_without_losing_checked_scale(tmp_path, qt):
+    storage = LocalSettings(tmp_path)
+    write_json(storage.path, _canonical_two_source_config())
+    window = OperatorWindow(storage, History(tmp_path / "history.sqlite3"))
+    window.show()
+    try:
+        page = window.exchange
+        page.scales.selectRow(0)
+        for width, height in ((1080, 680), (660, 360), (660, 440), (1366, 768)):
+            window.resize(width, height)
+            qt.processEvents()
+            assert window.width() <= width + 1 and window.height() <= height + 1
+            assert page.scales.viewport().height() >= page.scales.rowHeight(0)
+            assert page.selected_keys() == ["front"] and page.job is None
+            assert_visible_button(page.upload_button)
+            assert_visible_button(page.check_button)
+    finally:
+        window.discard_and_close()
+
+
 def test_offline_help_keyboard_navigation_and_version(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qt: QApplication
 ) -> None:

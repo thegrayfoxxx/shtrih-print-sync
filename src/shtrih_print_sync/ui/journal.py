@@ -39,7 +39,7 @@ from ..presentation.journal import (
     status_text,
 )
 from .widgets.icons import glyph_icon, icon_button
-from .widgets.operator import label, page_layout, table
+from .widgets.operator import fit_page, label, page_layout, table
 
 CLIPBOARD_LIMIT = 5 * MIB
 OK_COLOR = QColor("#457B6D")
@@ -139,6 +139,7 @@ class JournalPage(QWidget):
         self._selected_run: JournalRun | None = None
         self._empty_message = "Операций пока нет."
         layout = page_layout(self, "Журнал", "Последние выгрузки и проверки связи")
+        self._page_layout = layout
 
         filters = QHBoxLayout()
         filters.setSpacing(8)
@@ -202,6 +203,10 @@ class JournalPage(QWidget):
         body.setCollapsible(0, False)
         body.setCollapsible(1, False)
         layout.addWidget(body, 1)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        fit_page(self._page_layout, self.height())
 
     def reload(self) -> None:
         self._runs = []

@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (
 )
 
 from .widgets.icons import glyph_icon, icon_button
-from .widgets.operator import label, page_layout
+from .widgets.operator import fit_page, label, page_layout
 from .widgets.report import ReportStack
 
 UNKNOWN_VERSION = "не определена"
@@ -138,6 +138,7 @@ class HelpPage(QWidget):
             "Памятка кассира без интернета.",
         )
         layout.setSpacing(10)
+        self._page_layout = layout
 
         self.version_label = label(
             f"Установленная версия: {self.version or UNKNOWN_VERSION}"
@@ -196,6 +197,10 @@ class HelpPage(QWidget):
             lambda index: self.search.setVisible(index == 0)
         )
         layout.addWidget(self.reports, 1)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        fit_page(self._page_layout, self.height())
 
     def _filter(self, value: str):
         needle = value.strip().casefold().replace("ё", "е")

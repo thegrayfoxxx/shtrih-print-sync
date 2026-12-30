@@ -584,7 +584,12 @@ class Scales(FormTools):
         key = self._selected_key(self._scale_list)
         if key is None:
             return
-        if not self.context.confirm_removal("Удалить выбранные весы из программы?"):
+        entry = self.context.service.scales.get(key)
+        name = entry.get("name", key) if isinstance(entry, dict) else key
+        if not self.context.confirm_removal(
+            f"Удалить весы «{name}» ({key}) из программы и всех групп? "
+            "Товары на самих весах сохранятся. Проверьте расписания после удаления."
+        ):
             return
         try:
             self.context.persist(
