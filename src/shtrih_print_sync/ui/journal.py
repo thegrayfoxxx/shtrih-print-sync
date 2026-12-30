@@ -161,6 +161,12 @@ class JournalPage(QWidget):
         self.operation_filter.currentIndexChanged.connect(self.apply_filters)
         filters.addWidget(self.operation_filter)
         layout.addLayout(filters)
+        self.restore_filters = icon_button(
+            "Вернуться к фильтрам", "back", "secondaryButton"
+        )
+        self.restore_filters.hide()
+        self.restore_filters.clicked.connect(self.apply_filters)
+        layout.addWidget(self.restore_filters)
 
         body = QSplitter(Qt.Orientation.Horizontal)
         self.entries = table(["Дата и весы", "Итог"], 0)
@@ -226,7 +232,31 @@ class JournalPage(QWidget):
             return
         self.apply_filters()
 
+    def open_run(self, key: str):
+        match = next((run for run in self._runs if run.run_key == key), None)
+        if match is not None and match in self._visible_runs:
+            self.entries.selectRow(self._visible_runs.index(match))
+        else:
+            self.restore_filters.show()
+            self._visible_runs = [match] if match else []
+            self._fill_entries()
+            if match:
+                self.entries.selectRow(0)
+            else:
+                self._selected_run = None
+                self.copy_report.setEnabled(False)
+                self.details.setPlainText(
+                    self._empty_message
+                    if not self._runs
+                    else "Этого запуска уже нет в последних записях."
+                )
+        if match:
+            self.entries.setFocus()
+        else:
+            self.restore_filters.setFocus()
+
     def apply_filters(self, *_: object) -> None:
+        self.restore_filters.hide()
         needle = self.search.text().strip().casefold()
         status_code = self.status_filter.currentData()
         operation = self.operation_filter.currentData()
@@ -249,9 +279,11 @@ class JournalPage(QWidget):
         self._visible_runs = visible
         self._fill_entries()
         if visible:
-            self.entries.selectRow(
-                visible.index(previous) if previous in visible else 0
+            previous_key = previous.run_key if previous else None
+            row = next(
+                (i for i, run in enumerate(visible) if run.run_key == previous_key), 0
             )
+            self.entries.selectRow(row)
             self.show_entry()
         else:
             self.entries.clearSelection()

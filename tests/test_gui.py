@@ -2630,6 +2630,61 @@ def test_partial_write_is_an_error_in_details_and_journal(tmp_path, qt):
         page.deleteLater()
 
 
+def test_error_opens_exact_journal_run_without_losing_filters(tmp_path, qt):
+    storage = LocalSettings(tmp_path)
+    write_json(storage.path, _diagnostics_settings_data())
+    history = History(tmp_path / "writes.sqlite3")
+    window = OperatorWindow(storage, history)
+    window.resize(660, 360)
+    window.show()
+    try:
+        page = window.exchange
+        page.session.begin(["front"])
+        page.session.complete({"p": CatalogResult([], [])}, {"front": "p"}, {})
+        assert page.session.start_upload(["front"])
+        page.show_outcome(Outcome("front", "Весы", OutcomeStatus.ERROR, "Ошибка А"))
+        history.record(
+            "sync",
+            Outcome("front", "Весы", OutcomeStatus.ERROR, "Ошибка Б"),
+            "front",
+            run_id="other",
+        )
+        journal = window.journal
+        journal.search.setText("Ошибка Б")
+        page.scales.selectRow(page.rows["front"])
+        page.summary_button.click()
+        assert page.reports.journal.isVisible()
+        page.reports.journal.click()
+        assert window.pages.currentWidget() is journal
+        assert "Ошибка А" in journal.details.toPlainText()
+        assert "Ошибка Б" not in journal.details.toPlainText()
+        assert journal.restore_filters.isVisible()
+        journal.restore_filters.click()
+        assert journal.search.text() == "Ошибка Б"
+        assert "Ошибка Б" in journal.details.toPlainText()
+        journal.search.clear()
+        history.record(
+            "sync",
+            Outcome("front", "Весы", OutcomeStatus.SUCCESS, "Повтор"),
+            "front",
+            run_id="other",
+            attempt=1,
+        )
+        history.record(
+            "check",
+            Outcome("front", "Весы", OutcomeStatus.SUCCESS, "На связи"),
+            "front",
+            run_id="newer",
+        )
+        journal.reload()
+        assert "Повтор" in journal.details.toPlainText()
+        journal.open_run("run:removed")
+        assert not journal.copy_report.isEnabled() and journal.entries.rowCount() == 0
+        assert page.session.retry_keys == ["front"] and page.job is None
+    finally:
+        window.discard_and_close()
+
+
 def test_stop_upload_button_is_visible_only_during_sync_write(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qt: QApplication
 ) -> None:

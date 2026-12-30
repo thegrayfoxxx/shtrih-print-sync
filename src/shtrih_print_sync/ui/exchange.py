@@ -78,6 +78,7 @@ def journal_target(key: str, scale: Scale) -> str:
 class ExchangePage(QWidget):
     busy_changed = Signal(bool)
     settings_requested = Signal(str)
+    journal_requested = Signal(str)
 
     def __init__(self, storage: LocalSettings, history: History | None):
         super().__init__()
@@ -119,6 +120,8 @@ class ExchangePage(QWidget):
         self.summary_label = label("", "subtitle")
         summary_row.addWidget(self.summary_label, 1)
         self.summary_button.clicked.connect(self.show_write_summary)
+        self.reports.journal.clicked.connect(self._open_journal)
+        self._report_key = ""
         summary_row.addWidget(self.summary_button)
         layout.addLayout(summary_row)
         self.upload_actions = ActionRow()
@@ -545,9 +548,17 @@ class ExchangePage(QWidget):
             return
         self.reports.title.setText("Подробности выгрузки")
         self.reports.origin = self.summary_button
+        selected = self.scales.selectedItems()
+        item = self.scales.item(selected[0].row(), 3) if detail and selected else None
+        self._report_key = (item.data(Qt.ItemDataRole.UserRole) or "") if item else ""
+        self.reports.journal.setVisible(bool(self._report_key))
         self.reports.show_report(
             "\n\n".join(section for section in (self.write_summary, detail) if section)
         )
+
+    def _open_journal(self):
+        if self._report_key and self.reports.journal.isVisible() and self.job is None:
+            self.journal_requested.emit(self._report_key)
 
     def _write_summary_text(
         self, ready_keys: list[str], retry_keys: list[str], selected: list[str]
@@ -1260,6 +1271,14 @@ class ExchangePage(QWidget):
                 attempt=attempt,
                 **snapshot,
             )
+            if (
+                run_id
+                and outcome.key in self.rows
+                and (not outcome.ok or outcome.partial)
+            ):
+                item = self.scales.item(self.rows[outcome.key], 3)
+                if item is not None:
+                    item.setData(Qt.ItemDataRole.UserRole, f"run:{run_id}")
         except (sqlite3.Error, OSError):
             self.history_failed = True
 

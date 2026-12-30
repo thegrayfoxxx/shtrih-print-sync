@@ -38,6 +38,9 @@ class ReportStack(QStackedWidget):
         self.back.clicked.connect(self.return_to_list)
         actions.addWidget(self.back)
         actions.addStretch()
+        self.journal = icon_button("В журнал", "journal", "secondaryButton")
+        self.journal.hide()
+        actions.addWidget(self.journal)
         copy = icon_button("Скопировать", "copy", "secondaryButton")
         copy.clicked.connect(
             lambda: QApplication.clipboard().setText(self.text.toPlainText())
@@ -86,6 +89,7 @@ class ReportStack(QStackedWidget):
         self.setCurrentIndex(0)
         self.text.clear()
         self.confirm.hide()
+        self.journal.hide()
         self.copy.show()
         self.back.setText("Назад")
 

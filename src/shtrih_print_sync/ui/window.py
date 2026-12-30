@@ -137,6 +137,7 @@ class OperatorWindow(QMainWindow):
         self.settings.busy_changed.connect(self.settings_busy_changed)
         self.exchange.busy_changed.connect(self.exchange_busy_changed)
         self.exchange.settings_requested.connect(self.open_settings_section)
+        self.exchange.journal_requested.connect(self.open_journal_run)
         self.settings_busy = False
         self.discard_confirmed = False
 
@@ -195,6 +196,11 @@ class OperatorWindow(QMainWindow):
             self.journal.search.setFocus()
         elif index == 3:
             self.help_page.scroll_area.setFocus()
+
+    def open_journal_run(self, key: str):
+        self.navigate(1)
+        if self.pages.currentWidget() is self.journal:
+            self.journal.open_run(key)
 
     def open_settings_section(self, section: str) -> None:
         self.navigate(2)

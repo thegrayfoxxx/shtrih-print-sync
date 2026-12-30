@@ -35,6 +35,7 @@ class JournalEntry:
 class JournalRun:
     started_at: str
     entries: tuple[JournalEntry, ...]
+    run_key: str = ""
 
 
 OPERATION_ACTIONS = ("sync", "check")

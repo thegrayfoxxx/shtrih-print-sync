@@ -245,8 +245,8 @@ class History:
         grouped: dict[str, tuple[int, list[JournalEntry]]] = {}
         for run_key, last_id, *values in rows:
             grouped.setdefault(run_key, (last_id, []))[1].append(JournalEntry(*values))
-        ordered = sorted(grouped.values(), key=lambda item: item[0], reverse=True)
+        ordered = sorted(grouped.items(), key=lambda item: item[1][0], reverse=True)
         return [
-            JournalRun(entries[0].completed_at, tuple(entries))
-            for _, entries in ordered
+            JournalRun(entries[0].completed_at, tuple(entries), key)
+            for key, (_, entries) in ordered
         ]
