@@ -6,16 +6,17 @@ from PySide6.QtWidgets import (
     QComboBox,
     QFormLayout,
     QGroupBox,
-    QHBoxLayout,
     QLabel,
     QLineEdit,
     QScrollArea,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
 from ...application.mapping import _text
 from ..widgets.icons import icon_button
+from ..widgets.operator import ActionRow
 from .mapping_options import SHELF_LIFE_UNITS
 
 HINT = (
@@ -258,7 +259,9 @@ class MappingEditorForm(QWidget):
         body.addWidget(self.sample_error)
 
     def _build_actions(self, layout: QVBoxLayout) -> None:
-        actions = QHBoxLayout()
+        row = ActionRow()
+        row.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        actions = row.controls
         actions.setSpacing(6)
         self.check_button = icon_button("Проверить поля", "view", "secondaryButton")
         self.check_button.setToolTip(
@@ -272,4 +275,4 @@ class MappingEditorForm(QWidget):
         actions.addWidget(self.save_button)
         self.cancel_button = icon_button("Отмена", "back", "secondaryButton")
         actions.addWidget(self.cancel_button)
-        layout.addLayout(actions)
+        layout.addWidget(row)

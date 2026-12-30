@@ -601,8 +601,15 @@ def test_mapping_from_other_source_is_not_silently_reassigned(
 def test_compact_keyboard_reachable_controls(qt: QApplication) -> None:
     dialog = MappingEditorDialog(priced_schema(), "shop", "Основная 1С")
     try:
+        dialog.resize(460, 320)
         dialog.show()
+        qt.processEvents()
         assert dialog.minimumWidth() <= 460
+        for button in (dialog.check_button, dialog.save_button, dialog.cancel_button):
+            assert button.width() >= button.minimumSizeHint().width()
+            assert dialog.rect().contains(
+                button.mapTo(dialog, button.rect().bottomRight())
+            )
         assert dialog.scroll_area.widgetResizable()
         assert dialog.title_edit.focusPolicy() & Qt.FocusPolicy.TabFocus
         assert dialog.catalog.focusPolicy() & Qt.FocusPolicy.TabFocus
