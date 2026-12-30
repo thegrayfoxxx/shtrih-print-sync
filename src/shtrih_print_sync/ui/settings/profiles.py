@@ -8,15 +8,12 @@ from uuid import uuid4
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QComboBox,
-    QDialog,
     QFrame,
     QHBoxLayout,
-    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
-    QMessageBox,
     QScrollArea,
     QVBoxLayout,
     QWidget,
@@ -43,6 +40,7 @@ from ..editors.catalog_preview import CatalogPreview
 from ..editors.price_policy_fields import PricePolicyFields
 from ..editors.profile_wizard import ProfileWizard
 from ..widgets.icons import icon_button
+from ..widgets.step import Step, question
 from .forms import FormTools, PanelContext
 from .settings_map import ScaleMapCheckStatus
 from .sources import Sources
@@ -645,11 +643,9 @@ class Profiles(FormTools):
             return None
         if len(self.context.service.sources) == 1:
             return next(iter(self.context.service.sources))
-        dialog = QDialog(self.context.dialog_parent)
+        dialog = Step(self.context.dialog_parent, title)
         dialog.setObjectName("sourceChoiceDialog")
-        dialog.setWindowTitle(title)
-        dialog.resize(460, 170)
-        layout = QVBoxLayout(dialog)
+        layout = dialog.body
         hint = QLabel(
             "Выберите источник 1С. Поля, товары и цены будут прочитаны именно из него."
         )
@@ -683,7 +679,7 @@ class Profiles(FormTools):
             dialog.accept()
 
         layout.addWidget(self._form_buttons("Продолжить", submit, dialog.reject))
-        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        accepted = dialog.run(combo)
         chosen = combo.currentData() if accepted else None
         dialog.deleteLater()
         return chosen if isinstance(chosen, str) else None
@@ -700,15 +696,20 @@ class Profiles(FormTools):
         if len(set(labels)) != len(labels):
             labels = [f"{self.sources._mapping_title(key)} ({key})" for key in ids]
         index = ids.index(current) if current in ids else 0
-        choice, accepted = QInputDialog.getItem(
-            self.context.dialog_parent,
-            title,
-            "Сопоставление полей 1С",
-            labels,
-            index,
-            False,
-        )
-        return ids[labels.index(choice)] if accepted and choice in labels else None
+        step = Step(self.context.dialog_parent, title)
+        combo = QComboBox()
+        self._describe_combo(combo, "Сопоставление полей 1С")
+        for caption, key in zip(labels, ids, strict=True):
+            combo.addItem(caption, key)
+        combo.setCurrentIndex(index)
+        step.body.addWidget(QLabel("Сопоставление полей 1С"))
+        step.body.addWidget(combo)
+        step.body.addStretch()
+        step.body.addWidget(self._form_buttons("Продолжить", step.accept, step.reject))
+        try:
+            return combo.currentData() if step.run(combo) else None
+        finally:
+            step.deleteLater()
 
     def _start_wizard(
         self,
@@ -1141,16 +1142,12 @@ class Profiles(FormTools):
 
     def _request_cancel_wizard(self) -> None:
         if self._wizard.has_changes:
-            yes, no = QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No
-            if (
-                QMessageBox.question(
-                    self.context.dialog_parent,
-                    "Закрыть мастер",
-                    "Отменить несохранённые изменения ассортимента?",
-                    yes | no,
-                    no,
-                )
-                != yes
+            if not question(
+                self.context.dialog_parent,
+                "Закрыть мастер",
+                "Отменить несохранённые изменения ассортимента?",
+                "Отменить изменения",
+                danger=True,
             ):
                 return
         self._cancel_wizard()

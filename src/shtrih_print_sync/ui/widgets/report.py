@@ -1,5 +1,7 @@
 """Просмотр отчёта с возвратом к исходному списку в том же окне."""
 
+from collections.abc import Callable
+
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QApplication,
@@ -20,6 +22,7 @@ class ReportStack(QStackedWidget):
     def __init__(self, overview: QWidget, title: str, origin: QWidget):
         super().__init__()
         self.origin = origin
+        self.pending: Callable[[], None] | None = None
         self.addWidget(overview)
         self.report = QWidget()
         self.addWidget(self.report)
@@ -40,9 +43,33 @@ class ReportStack(QStackedWidget):
             lambda: QApplication.clipboard().setText(self.text.toPlainText())
         )
         actions.addWidget(copy)
+        self.copy = copy
+        self.confirm = icon_button("Подтвердить", "success", "primaryButton")
+        self.confirm.clicked.connect(self._apply)
+        self.confirm.hide()
+        actions.addWidget(self.confirm)
         layout.addLayout(actions)
 
+    def ask(self, title: str, text: str, action: str, callback: Callable[[], None]):
+        if self.pending is not None:
+            return
+        self.pending = callback
+        self.title.setText(title)
+        self.confirm.setText(action)
+        self.confirm.show()
+        self.copy.hide()
+        self.back.setText("Отмена")
+        self.show_report(text)
+        self.back.setFocus()
+
+    def _apply(self):
+        callback = self.pending
+        if callback is not None and self.report.isVisible():
+            self.return_to_list()
+            callback()
+
     def show_report(self, text: str):
+        self.text.setAccessibleName(self.title.text())
         self.text.setPlainText(text)
         self.setCurrentWidget(self.report)
         self.text.setFocus()
@@ -50,10 +77,17 @@ class ReportStack(QStackedWidget):
     def return_to_list(self):
         if self.currentWidget() is not self.report:
             return
+        self._reset()
+        self.returned.emit()
+        self.origin.setFocus()
+
+    def _reset(self):
+        self.pending = None
         self.setCurrentIndex(0)
         self.text.clear()
-        self.origin.setFocus()
-        self.returned.emit()
+        self.confirm.hide()
+        self.copy.show()
+        self.back.setText("Назад")
 
     def keyPressEvent(self, event):
         if self.currentWidget() is self.report and event.key() == Qt.Key.Key_Escape:
@@ -63,6 +97,5 @@ class ReportStack(QStackedWidget):
 
     def hideEvent(self, event):
         if self.currentWidget() is self.report:
-            self.setCurrentIndex(0)
-            self.text.clear()
+            self._reset()
         super().hideEvent(event)

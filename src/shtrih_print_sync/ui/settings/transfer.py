@@ -134,7 +134,9 @@ class Transfer(FormTools):
     def _review_message(self, review: ImportReview) -> str:
         sources, profiles, scales = review.sources, review.profiles, review.scales
         groups, disabled_errors = review.groups, review.disabled_errors
-        lines: list[str] = []
+        lines: list[str] = [
+            "Импорт заменит настройки. Расписания не входят в файл. После замены проверьте их привязки."
+        ]
         if review.legacy:
             lines.append(
                 "Файл старого формата (версия 1): его единственный источник "

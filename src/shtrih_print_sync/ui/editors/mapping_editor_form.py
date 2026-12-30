@@ -4,7 +4,6 @@ from PySide6.QtCore import QSignalBlocker, Qt
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
-    QDialog,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
@@ -37,7 +36,7 @@ def _form(parent: QWidget | None = None) -> QFormLayout:
     return form
 
 
-class MappingEditorForm(QDialog):
+class MappingEditorForm(QWidget):
     def _build_form(self) -> None:
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 16, 16, 16)
@@ -52,7 +51,6 @@ class MappingEditorForm(QDialog):
         hint.setObjectName("subtitle")
         hint.setTextFormat(Qt.TextFormat.PlainText)
         hint.setWordWrap(True)
-        layout.addWidget(hint)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -61,6 +59,7 @@ class MappingEditorForm(QDialog):
         body = QVBoxLayout(content)
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(10)
+        body.addWidget(hint)
 
         general = _form()
         self.title_edit = QLineEdit()

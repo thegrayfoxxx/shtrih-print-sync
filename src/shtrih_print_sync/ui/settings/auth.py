@@ -6,12 +6,12 @@ from filelock import Timeout
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QApplication,
-    QDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QScrollArea,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 from ...infrastructure.jobs import describe_error
 from ...infrastructure.storage.local import LocalSettings
 from ..widgets.icons import icon_button
+from ..widgets.step import Step
 from .forms import FormTools
 
 
@@ -31,7 +32,7 @@ class Access(FormTools):
         ensure_loaded: Callable[[], str | None],
         storage: LocalSettings,
         status: QLabel,
-        dialog_parent: QWidget,
+        dialog_parent: QStackedWidget,
         request_secrets: Callable[..., bool],
         access_changed: Callable[[bool], None],
     ) -> None:
@@ -213,18 +214,16 @@ class Access(FormTools):
         action: str,
         apply: Callable[[list[str]], None],
     ) -> bool:
-        dialog = QDialog(self.dialog_parent)
-        dialog.setWindowTitle(title)
-        dialog.resize(495, 285)
-        layout = QVBoxLayout(dialog)
-        hint = QLabel(message)
-        hint.setTextFormat(Qt.TextFormat.PlainText)
-        hint.setWordWrap(True)
-        layout.addWidget(hint)
+        dialog = Step(self.dialog_parent, title)
+        layout = dialog.body
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         content = QWidget()
         form = self._form(content)
+        hint = QLabel(message)
+        hint.setTextFormat(Qt.TextFormat.PlainText)
+        hint.setWordWrap(True)
+        form.addRow(hint)
         edits = []
         for caption, hidden in fields:
             field = QLabel(caption)
@@ -253,8 +252,7 @@ class Access(FormTools):
             dialog.accept()
 
         layout.addWidget(self._form_buttons(action, submit, dialog.reject))
-        edits[0].setFocus()
-        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        accepted = dialog.run(edits[0])
         for edit in edits:
             edit.clear()
         dialog.deleteLater()
@@ -278,9 +276,8 @@ class Access(FormTools):
             issue,
         ):
             return
-        dialog = QDialog(self.dialog_parent)
-        dialog.setWindowTitle("Код восстановления")
-        layout = QVBoxLayout(dialog)
+        dialog = Step(self.dialog_parent, "Код восстановления")
+        layout = dialog.body
         hint = QLabel(
             "Сохраните одноразовый код в защищённом месте. Повторно он не показывается."
         )
@@ -300,7 +297,7 @@ class Access(FormTools):
         buttons.addStretch(1)
         buttons.addWidget(close)
         layout.addLayout(buttons)
-        dialog.exec()
+        dialog.run(close)
         output.clear()
         dialog.deleteLater()
 

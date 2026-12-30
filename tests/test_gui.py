@@ -21,7 +21,6 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QLabel,
     QLineEdit,
-    QMessageBox,
     QPushButton,
 )
 
@@ -612,15 +611,13 @@ def test_stale_retry_prepares_all_original_scales_instead_of_writing_old_prices(
         front = page.scales.item(page.rows["front"], 0)
         assert front is not None
         front.setCheckState(Qt.CheckState.Unchecked)
-        monkeypatch.setattr(
-            QMessageBox, "exec", lambda self: QMessageBox.StandardButton.No
-        )
+        page.show()
         page.retry_button.click()
+        assert page.reports.confirm.isVisible()
+        page.reports.back.click()
         assert runs == [(["front", "back"], 12990)]
-        monkeypatch.setattr(
-            QMessageBox, "exec", lambda self: QMessageBox.StandardButton.Yes
-        )
         page.retry_button.click()
+        page.reports.confirm.click()
         wait_for(lambda: page.job is None)
         assert preparations == [["front", "back"], ["front", "back"]]
         assert runs[-1] == (["front", "back"], 11990)
@@ -1299,7 +1296,8 @@ def test_unf_wizard_previews_selected_price_before_saving(
             wizard.profile_name.setText("Фрукты для кассы")
             with monkeypatch.context() as dialog:
                 dialog.setattr(
-                    QMessageBox, "question", lambda *args: QMessageBox.StandardButton.No
+                    "shtrih_print_sync.ui.settings.profiles.question",
+                    lambda *args, **kwargs: False,
                 )
                 page.profiles._request_cancel_wizard()
             assert wizard.isVisible()
@@ -1344,9 +1342,9 @@ def test_unf_wizard_previews_selected_price_before_saving(
             assert page.sources._mapping_delete.isEnabled()
             with monkeypatch.context() as dialog:
                 dialog.setattr(
-                    QMessageBox,
-                    "question",
-                    lambda *args: QMessageBox.StandardButton.Yes,
+                    page,
+                    "_confirm_removal",
+                    lambda *args: True,
                 )
                 page.sources._mapping_delete.click()
             assert "использу" in page.sources._mapping_error.text()
@@ -2390,10 +2388,6 @@ def test_admin_multi_source_import_requires_all_credentials_and_cancel_keeps_con
             return True
 
         monkeypatch.setattr(page, "_secret_dialog", confirm)
-        warnings = []
-        monkeypatch.setattr(
-            QMessageBox, "warning", lambda _, title, text: warnings.append(text)
-        )
         if cleanup_error:
 
             def refuse_delete(*args):
@@ -2474,12 +2468,15 @@ def test_admin_multi_source_import_requires_all_credentials_and_cancel_keeps_con
         assert page._tabs.currentIndex() == page._source_tab
         assert page.sources._source_list.count() == 2
         if cleanup_error:
-            (warning,) = warnings
+            warning = page._credential_warning.text()
             assert "сохранены" in warning and "удалить" in warning
             assert "PRIVATE" not in warning and "old-password" not in warning
             assert original_secrets.items() <= secrets.items()
         else:
-            assert not warnings and not original_secrets.keys() & secrets.keys()
+            assert (
+                not page._credential_warning.text()
+                and not original_secrets.keys() & secrets.keys()
+            )
     finally:
         window.discard_and_close()
 
@@ -2513,7 +2510,7 @@ def test_admin_label_confirmation_is_invalidated_by_scale_edit(
         assert page.scales._label_check.isEnabled()
         assert page.scales._label_check.text() == "Подтвердить этикетку…"
         monkeypatch.setattr(
-            QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Yes
+            "shtrih_print_sync.ui.settings.scales.question", lambda *args: True
         )
         page.scales._label_check.click()
         assert "Контрольная этикетка: Проверено" in page._setup_route.text()
@@ -3564,8 +3561,10 @@ def test_keyboard_recovery_error_and_cancel(tmp_path, qt):
         result = []
 
         def exercise():
-            dialog = qt.activeModalWidget()
+            dialog = window.settings.steps.currentWidget()
+            assert dialog is not None
             try:
+                assert qt.activeModalWidget() is None and dialog.window() is window
                 edits = dialog.findChildren(QLineEdit)
                 result.append([edit.accessibleName() for edit in edits])
                 assert edits[0].hasFocus()
@@ -3580,6 +3579,7 @@ def test_keyboard_recovery_error_and_cancel(tmp_path, qt):
                 assert_visible_button(submit)
                 QTest.keyClick(submit, Qt.Key.Key_Space)
                 error = dialog.findChild(QLabel, "inlineError")
+                assert error is not None
                 assert error.isVisible() and "не совпадают" in error.text()
                 assert_visible_button(submit)
                 result.append("error")
@@ -3625,6 +3625,8 @@ def test_unexpected_background_errors_do_not_expose_payload(tmp_path, qt):
         page.maintenance._copy_last_report()
         text = qt.clipboard().text()
         assert "Чтение данных" in text and "RuntimeError" in text
+        window.show()
+        window.updates.reports.show_report("Загружаем список изменений…")
         window.updates._notes_job = failed_job(KeyError("SECRET"))
         window.updates._update_job = failed_job(RuntimeError("PRIVATE"))
         window.updates._download_job = failed_job(OSError("PRIVATE"))
@@ -3743,18 +3745,16 @@ def test_pending_upload_warns_without_automatic_retry(tmp_path, qt, monkeypatch)
         assert not page.pending_warning.isHidden()
         assert page.job is None and not page.session.retry_keys
         history.begin_sync("back", "Весы Б", "new", 0)
-        monkeypatch.setattr(
-            QMessageBox, "exec", lambda self: QMessageBox.StandardButton.No
-        )
+        page.show()
         page.pending_warning.click()
+        page.reports.back.click()
         assert len(history.pending_syncs()) == 2
-        monkeypatch.setattr(
-            QMessageBox, "exec", lambda self: QMessageBox.StandardButton.Yes
-        )
         page.pending_warning.click()
+        page.reports.confirm.click()
         assert not page.pending_warning.isHidden()
         assert len(history.pending_syncs()) == 1
         page.pending_warning.click()
+        page.reports.confirm.click()
         assert page.pending_warning.isHidden()
         assert not history.last_successes() and len(history.recent()) == 2
         assert page.job is None and not page.session.retry_keys
@@ -4012,10 +4012,9 @@ def test_install_protects_retry_after_failed_job(tmp_path, monkeypatch, qt, manu
         window.updates.try_install_update()
         assert window.updates._download_job is None and not downloads
         if manual:
-            monkeypatch.setattr(
-                QMessageBox, "exec", lambda _: QMessageBox.StandardButton.No
-            )
             window.updates.update_install.click()
+            assert window.updates.reports.confirm.isVisible()
+            window.updates.reports.back.click()
             assert (
                 not window.updates._manual_install
                 and window.updates._download_job is None
@@ -4023,10 +4022,8 @@ def test_install_protects_retry_after_failed_job(tmp_path, monkeypatch, qt, manu
             window.updates.defer_update()
             assert not window.updates._install_timer.isActive()
             assert page.session.retry_keys == ["back"]
-            monkeypatch.setattr(
-                QMessageBox, "exec", lambda _: QMessageBox.StandardButton.Yes
-            )
             window.updates.install_update()
+            window.updates.reports.confirm.click()
             wait_for(lambda: window.updates._download_job is None)
             assert downloads == [installer]
             # Новая выгрузка во время обновления требует нового согласия.
@@ -4036,6 +4033,7 @@ def test_install_protects_retry_after_failed_job(tmp_path, monkeypatch, qt, manu
             window.updates._launch_verified_update(installer)
             assert not launched and "повтор" in window.updates._install_wait_reason()
             window.updates.update_install.click()
+            window.updates.reports.confirm.click()
         else:
             window.updates._launch_verified_update(installer)
             assert not launched

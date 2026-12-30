@@ -18,7 +18,6 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QMainWindow,
-    QMessageBox,
     QProgressBar,
     QVBoxLayout,
     QWidget,
@@ -304,9 +303,10 @@ class UpdateController:
                 body = f"Не удалось загрузить список изменений.\n{error}"
             except Exception as error:
                 body = unexpected_error("Загрузка списка изменений", error)
-            self._notes_text.setPlainText(
-                body or "Для этой версии список изменений не опубликован."
-            )
+            if self.reports.report.isVisible() and self.reports.pending is None:
+                self._notes_text.setPlainText(
+                    body or "Для этой версии список изменений не опубликован."
+                )
         job = self._update_job
         if job is not None and job.done():
             self._update_job = None
@@ -500,22 +500,33 @@ class UpdateController:
             return
         retry = self.conditions().retry
         if retry is not None:
-            yes, no = QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No
-            message = QMessageBox(self.parent)
-            message.setWindowTitle("Установка обновления")
-            message.setText(
+            self._manual_install = False
+            self._confirmed_retry_loss = None
+
+            def approved():
+                if (
+                    self._updates_closed
+                    or self._update != update
+                    or self.conditions().retry != retry
+                ):
+                    return
+                self._begin_install()
+
+            self.reports.origin = self.update_install
+            self.reports.ask(
+                "Установка обновления",
                 "После перезапуска повторить выгрузку на весы с ошибками "
                 "по подготовленным ценам будет нельзя. Потребуется заново "
-                "прочитать данные из 1С.\n\nУстановить обновление сейчас?"
+                "прочитать данные из 1С.\n\nУстановить обновление сейчас?",
+                "Установить сейчас",
+                approved,
             )
-            message.setStandardButtons(yes | no)
-            message.setDefaultButton(no)
-            if message.exec() != yes or self._updates_closed or self._update != update:
-                self._manual_install = False
-                self._confirmed_retry_loss = None
-                self.refresh()
-                return
-        self._confirmed_retry_loss = retry
+            self.refresh()
+            return
+        self._begin_install()
+
+    def _begin_install(self):
+        self._confirmed_retry_loss = self.conditions().retry
         self._manual_install = True
         self._deferred_version = None
         self._failed_update = None

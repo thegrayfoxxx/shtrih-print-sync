@@ -29,6 +29,7 @@ from .settings.page import SettingsPage
 from .update_controller import UpdateController
 from .widgets.icons import app_icon, icon_button
 from .widgets.operator import label
+from .widgets.step import Step
 
 TITLE = "Выгрузка в весы ШТРИХ-ПРИНТ"
 
@@ -148,6 +149,8 @@ class OperatorWindow(QMainWindow):
             dirty=self.settings.dirty,
             dialog_open=(
                 QApplication.activeModalWidget() is not None
+                or isinstance(self.settings.steps.currentWidget(), Step)
+                or self.settings.automation.pending is not None
                 or bool(self.updates.reports.currentIndex())
                 or self.exchange.reports.report.isVisible()
                 or self.help_page.reports.report.isVisible()

@@ -12,8 +12,8 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QListWidgetItem,
-    QMessageBox,
     QScrollArea,
+    QStackedWidget,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -34,6 +34,7 @@ from ...infrastructure.storage.decoding import load_scale
 from ...infrastructure.storage.local import LocalSettings
 from ...infrastructure.storage.migrations import normalize_mappings
 from ..widgets.icons import glyph_icon, icon_button
+from ..widgets.step import Step, question
 from .auth import Access
 from .automation import AutomationPanel
 from .forms import FormTools, PanelContext
@@ -69,6 +70,7 @@ class SettingsPage(QWidget, FormTools):
     def __init__(self, storage: LocalSettings, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.storage = storage
+        self.steps = QStackedWidget()
         self._executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="settings"
         )
@@ -116,7 +118,7 @@ class SettingsPage(QWidget, FormTools):
             ensure_loaded=self._ensure_loaded,
             storage=storage,
             status=self._status,
-            dialog_parent=self,
+            dialog_parent=self.steps,
             request_secrets=lambda *args: self._secret_dialog(*args),
             access_changed=self._access_changed,
         )
@@ -136,7 +138,7 @@ class SettingsPage(QWidget, FormTools):
             profile_title=self._profile_title,
             edited_forms=self._edited_forms,
             status=self._status,
-            dialog_parent=self,
+            dialog_parent=self.steps,
         )
         self.sources = Sources(
             context=context,
@@ -184,6 +186,7 @@ class SettingsPage(QWidget, FormTools):
             or not self.profiles._wizard.isHidden()
             or self.automation.editor is not None
             or self.scale_groups.dirty
+            or self.sources._mapping_dialog is not None
         )
 
     def open_section(self, section: str) -> None:
@@ -220,7 +223,12 @@ class SettingsPage(QWidget, FormTools):
         self.auth._lock()
 
     def _build(self) -> None:
-        layout = QVBoxLayout(self)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(self.steps)
+        self.overview = QWidget()
+        self.steps.addWidget(self.overview)
+        layout = QVBoxLayout(self.overview)
         layout.setContentsMargins(26, 22, 26, 22)
         layout.setSpacing(14)
 
@@ -291,6 +299,8 @@ class SettingsPage(QWidget, FormTools):
             "Пароль, автовыгрузка, технические журналы, обновления и перенос.",
         )
         editor.addWidget(self._tabs, 1)
+        self._credential_warning = self._error_label()
+        editor.addWidget(self._credential_warning)
         self._operation_error.setAlignment(
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop
         )
@@ -401,10 +411,7 @@ class SettingsPage(QWidget, FormTools):
 
     def _reset_forms(self) -> None:
         if self.sources._mapping_dialog is not None:
-            dialog = self.sources._mapping_dialog
-            self.sources._mapping_dialog = None
-            dialog.reject()
-            dialog.deleteLater()
+            self.sources._mapping_dialog.reject()
         self.sources._editing_mapping = None
         self.sources._mapping_source = None
         self.sources._mapping_draft_proposal = None
@@ -458,10 +465,8 @@ class SettingsPage(QWidget, FormTools):
             self.scales._scale_groups_button.setFocus()
 
     def _confirm_removal(self, text: str) -> bool:
-        yes, no = QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No
-        return (
-            QMessageBox.question(self, "Подтвердите удаление", text, yes | no, no)
-            == yes
+        return question(
+            self.steps, "Подтвердите удаление", text, "Удалить", danger=True
         )
 
     def _mark_form_edited(self, form: str) -> None:
@@ -492,13 +497,11 @@ class SettingsPage(QWidget, FormTools):
         self._map_button.setEnabled(enabled and not self.dirty)
         self.automation.setEnabled(available and not self._edited_forms)
         self.automation.navigation.setEnabled(self.automation.isEnabled())
-        self.sources._source_button.setVisible(self.sources._source_form.isHidden())
+        self.sources.show_actions(has_source, selected_source, selected_mapping)
         self.sources._source_button.setEnabled(
             enabled and (selected_source or not self.service.sources)
         )
-        self.sources._source_add.setVisible(self.sources._source_form.isHidden())
         self.sources._source_add.setEnabled(enabled and has_source)
-        self.sources._source_delete.setVisible(self.sources._source_form.isHidden())
         self.sources._source_delete.setEnabled(enabled and selected_source)
         self.sources._source_list.setEnabled(
             self.auth._unlocked
@@ -819,12 +822,12 @@ class SettingsPage(QWidget, FormTools):
             warning = self.service.save(reviewed_disabled=reviewed_disabled, **changes)
         except (OSError, ValueError) as error:
             if CLEANUP_WARNING in getattr(error, "__notes__", ()):
-                QMessageBox.warning(self, "Откат настроек", CLEANUP_WARNING)
+                self._set_error(self._credential_warning, CLEANUP_WARNING)
             raise
-        if warning:
-            QMessageBox.warning(
-                self, "Учётные данные", f"Настройки сохранены. {warning}"
-            )
+        self._set_error(
+            self._credential_warning,
+            f"Настройки сохранены. {warning}" if warning else "",
+        )
 
     def _saved(self, message: str) -> None:
         self._refresh()
@@ -875,11 +878,20 @@ class SettingsPage(QWidget, FormTools):
 
     def _access_changed(self, unlocked: bool) -> None:
         if not unlocked:
+            self.sources._source_password.clear()
+            self.sources._source_user.clear()
+            self.scales._scale_password.clear()
+            current = self.steps.currentWidget()
+            if isinstance(current, Step):
+                current.reject()
+            self.steps.setCurrentWidget(self.overview)
             self._close_map()
             self._set_error(self._operation_error, "")
             self._status.setText("Есть несохранённые изменения." if self.dirty else "")
         if unlocked:
             self._update_actions_enabled()
+            if self.sources._mapping_dialog is not None:
+                self.steps.setCurrentWidget(self.sources._mapping_dialog)
         self._editor.setVisible(unlocked)
         self._map_button.setVisible(unlocked)
         self._auth_panel.setVisible(not unlocked)

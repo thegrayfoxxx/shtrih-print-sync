@@ -14,7 +14,6 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QListWidget,
-    QMessageBox,
     QPlainTextEdit,
     QScrollArea,
     QVBoxLayout,
@@ -41,6 +40,7 @@ from ...infrastructure.storage.files import operation_lock
 from ...presentation.formatting import format_write_plan
 from ..widgets.icons import icon_button
 from ..widgets.report import ReportStack
+from ..widgets.step import question
 from .forms import FormTools, PanelContext
 from .settings_map import (
     ScaleMapCheck,
@@ -708,20 +708,15 @@ class Scales(FormTools):
         key = self._selected_key(self._scale_list)
         if not self._label_check.isEnabled() or key is None:
             return
-        yes, no = QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No
-        if (
-            QMessageBox.question(
-                self.context.dialog_parent,
-                "Подтверждение контрольной этикетки",
-                "Программа не печатает этикетки. Выгрузите тестовый ассортимент "
-                "обычной кнопкой, затем напечатайте этикетку на выбранных весах. "
-                "Сверьте название и цену за кг, отсканируйте этикетку на кассе и "
-                "проверьте, что распознан тот же товар.\n\n"
-                "Вы выполнили эту проверку для выбранных весов?",
-                yes | no,
-                no,
-            )
-            == yes
+        if question(
+            self.context.dialog_parent,
+            "Подтверждение контрольной этикетки",
+            "Программа не печатает этикетки. Выгрузите тестовый ассортимент "
+            "обычной кнопкой, затем напечатайте этикетку на выбранных весах. "
+            "Сверьте название и цену за кг, отсканируйте этикетку на кассе и "
+            "проверьте, что распознан тот же товар.\n\n"
+            "Вы выполнили эту проверку для выбранных весов?",
+            "Этикетка проверена",
         ):
             self.context.service.checked_labels.add(key)
             self.context.record_check("label", key, ScaleMapCheckStatus.PASSED)

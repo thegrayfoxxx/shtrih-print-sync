@@ -17,7 +17,6 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QComboBox,
     QHBoxLayout,
-    QMessageBox,
     QProgressBar,
     QPushButton,
     QTableWidgetItem,
@@ -254,32 +253,27 @@ class ExchangePage(QWidget):
         if not self.pending or self.history is None:
             return
         shown = self.pending.copy()
-        dialog = QMessageBox(self)
-        dialog.setWindowTitle("Неизвестен результат выгрузки")
-        dialog.setTextFormat(Qt.TextFormat.PlainText)
-        dialog.setText(
-            "В журнале нет итога. Убедитесь, что обмен завершён. Перед повтором "
-            "сверьте план и фактические ПЛУ. Подробности — в списке ниже.\n\n"
-            "Отметить предупреждение как прочитанное? Записи останутся в журнале."
-        )
-        dialog.setDetailedText(
-            "\n".join(
-                f"{local_time(date)} · {name} · {target}"
-                for _, _, date, name, target in shown
-            )
-        )
-        yes, no = QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No
-        dialog.setStandardButtons(yes | no)
-        dialog.setDefaultButton(no)
-        answer = dialog.exec()
-        dialog.deleteLater()
-        if answer == yes:
+        history = self.history
+
+        def acknowledge():
             try:
-                self.history.acknowledge_syncs([(row[0], row[1]) for row in shown])
+                history.acknowledge_syncs([(row[0], row[1]) for row in shown])
             except sqlite3.Error:
                 self.status.setText("Не удалось сохранить отметку в журнале.")
                 return
             self._refresh_pending()
+
+        self.reports.origin = self.pending_warning
+        self.reports.ask(
+            "Неизвестен результат выгрузки",
+            "Перед повтором сверьте план и фактические ПЛУ. Отметка о прочтении не снимает блокировку автовыгрузки. Записи останутся в журнале.\n\n"
+            + "\n".join(
+                f"{local_time(date)} · {name} · {target}"
+                for _, _, date, name, target in shown
+            ),
+            "Отметить прочитанным",
+            acknowledge,
+        )
 
     def reload_settings(self) -> None:
         self.loading = True
@@ -542,6 +536,8 @@ class ExchangePage(QWidget):
         detail = self._selected_detail()
         if not (self.write_summary or detail):
             return
+        self.reports.title.setText("Подробности выгрузки")
+        self.reports.origin = self.summary_button
         self.reports.show_report(
             "\n\n".join(section for section in (self.write_summary, detail) if section)
         )
@@ -767,21 +763,26 @@ class ExchangePage(QWidget):
         if settings is None:
             return
         keys = self.session.snapshot_keys.copy()
-        yes, no = QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No
-        message = QMessageBox(self)
-        message.setWindowTitle("Цены устарели")
-        message.setTextFormat(Qt.TextFormat.PlainText)
-        message.setText(
+
+        def prepare():
+            if (
+                self.job is not None
+                or self.settings is not settings
+                or keys != self.session.snapshot_keys
+            ):
+                return
+            self.scale_group.setCurrentIndex(0)
+            self._replace_checked(set(keys))
+            self._start_prepare(keys)
+
+        self.reports.origin = self.retry_button
+        self.reports.ask(
+            "Цены устарели",
             "Заново прочитать цены из 1С и обновить всю исходную группу?\n\n"
-            + "\n".join(settings.scales[key].name for key in keys)
+            + "\n".join(settings.scales[key].name for key in keys),
+            "Обновить всю группу",
+            prepare,
         )
-        message.setStandardButtons(yes | no)
-        message.setDefaultButton(no)
-        if message.exec() != yes:
-            return
-        self.scale_group.setCurrentIndex(0)
-        self._replace_checked(set(keys))
-        self._start_prepare(keys)
 
     def _start_upload(
         self, keys: list[str], *, continuing: bool = False, retry: bool = False

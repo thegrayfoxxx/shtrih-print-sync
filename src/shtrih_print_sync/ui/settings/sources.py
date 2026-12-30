@@ -16,7 +16,6 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
-    QMessageBox,
     QPlainTextEdit,
     QVBoxLayout,
     QWidget,
@@ -37,6 +36,7 @@ from ...infrastructure.odata.discovery import discover_schema
 from ...infrastructure.storage.decoding import load_source
 from ..editors.mapping_editor import MappingEditorDialog
 from ..widgets.icons import icon_button
+from ..widgets.step import question
 from .forms import FormTools, PanelContext
 from .settings_map import ScaleMapCheckStatus
 
@@ -65,11 +65,8 @@ class Sources(FormTools):
 
     def _build_source_panel(self) -> QFrame:
         panel, layout = self._panel("Подключение к 1С")
-        hint = QLabel(
-            "Каждый источник 1С хранится отдельно. Ассортимент явно выбирает "
-            "свой источник, поэтому проверки и выгрузка не зависят от того, "
-            "какой источник открыт последним."
-        )
+        hint = QLabel()
+        self._source_hint = hint
         hint.setObjectName("subtitle")
         hint.setWordWrap(True)
         layout.addWidget(hint)
@@ -199,6 +196,7 @@ class Sources(FormTools):
         layout.addWidget(self._source_check)
 
         advanced_button = icon_button("Расширенные настройки", "settings")
+        self._advanced_button = advanced_button
         advanced_button.setCheckable(True)
         layout.addWidget(advanced_button)
         advanced = QWidget()
@@ -230,6 +228,31 @@ class Sources(FormTools):
         self._metadata_box.hide()
         advanced_layout.addWidget(self._metadata_box)
         return panel
+
+    def show_actions(self, has_source: bool, selected: bool, mapping: bool):
+        browsing = self._source_form.isHidden()
+        self._source_hint.setText(
+            "Выберите базу для проверки связи и настройки полей. Привязка ассортимента при этом не меняется."
+            if has_source
+            else "Укажите адрес публикации 1С и данные для входа. Затем проверьте подключение."
+        )
+        self._source_button.setVisible(browsing)
+        self._source_label.setVisible(browsing and has_source)
+        self._source_list.setVisible(browsing and has_source)
+        self._source_add.setVisible(browsing and has_source)
+        self._source_delete.setVisible(browsing and selected)
+        self._connection_result.setVisible(selected or not browsing)
+        self._source_check.setVisible(selected or not browsing)
+        self._mapping_hint.setVisible(browsing and selected)
+        self._mapping_list.setVisible(
+            browsing and selected and self._mapping_list.count() > 0
+        )
+        self._mapping_add.setVisible(browsing and selected)
+        self._mapping_edit.setVisible(browsing and mapping)
+        self._mapping_delete.setVisible(browsing and mapping)
+        self._advanced_button.setVisible(browsing and selected)
+        if not browsing or not selected:
+            self._advanced_button.setChecked(False)
 
     def _selected_source_id(self) -> str | None:
         return self._selected_key(self._source_list)
@@ -494,8 +517,7 @@ class Sources(FormTools):
         self, key: str | None = None, *, source_id: str | None = None
     ) -> None:
         if self._mapping_dialog is not None:
-            self._mapping_dialog.raise_()
-            self._mapping_dialog.activateWindow()
+            self.context.dialog_parent.setCurrentWidget(self._mapping_dialog)
             return
         if self.context.form_open():
             self.context.set_error(
@@ -562,9 +584,9 @@ class Sources(FormTools):
         )
         dialog.accepted.connect(lambda: self._save_mapping(dialog, source_id))
         dialog.rejected.connect(lambda: self._close_mapping_form(dialog))
-        dialog.show()
-        dialog.raise_()
-        dialog.activateWindow()
+        self.context.dialog_parent.addWidget(dialog)
+        self.context.dialog_parent.setCurrentWidget(dialog)
+        dialog.title_edit.setFocus()
         self.context.update_actions_enabled()
 
     def _close_mapping_form(self, dialog: MappingEditorDialog) -> None:
@@ -575,8 +597,10 @@ class Sources(FormTools):
         self._mapping_source = None
         self._mapping_draft_proposal = None
         self._mapping_draft_check = None
+        self.context.dialog_parent.removeWidget(dialog)
         dialog.deleteLater()
         self.context.update_actions_enabled()
+        self._mapping_list.setFocus()
 
     def _check_mapping_sample(
         self, dialog: MappingEditorDialog, source_id: str
@@ -682,20 +706,14 @@ class Sources(FormTools):
                 dialog.show()
                 return
             if usage and dict(old) != mapping:
-                yes, no = QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No
-                if (
-                    QMessageBox.question(
-                        self.context.dialog_parent,
-                        "Изменить общее сопоставление",
-                        f"Сопоставление «{self._mapping_title(key)}» используется "
-                        f"({usage}). Изменение технических полей сразу затронет "
-                        "зависимые ассортименты и весы. Сохранить изменения?",
-                        yes | no,
-                        no,
-                    )
-                    != yes
+                if not question(
+                    self.context.dialog_parent,
+                    "Изменить общее сопоставление",
+                    f"Сопоставление «{self._mapping_title(key)}» используется "
+                    f"({usage}). Изменение технических полей сразу затронет "
+                    "зависимые ассортименты и весы. Сохранить изменения?",
+                    "Сохранить",
                 ):
-                    dialog.show()
                     return
         mapping_id = key or f"mapping_{uuid4().hex}"
         draft_proposal = self._mapping_draft_proposal
@@ -717,12 +735,7 @@ class Sources(FormTools):
                 timestamp=timestamp,
                 state=state,
             )
-        self._mapping_dialog = None
-        self._editing_mapping = None
-        self._mapping_source = None
-        self._mapping_draft_proposal = None
-        self._mapping_draft_check = None
-        dialog.deleteLater()
+        self._close_mapping_form(dialog)
         self.context.set_error(self._mapping_error, "")
         self.context.saved("Сопоставление полей сохранено.")
         self._select_key(self._mapping_list, mapping_id)

@@ -85,6 +85,8 @@ class MappingEditorDialog(MappingEditorForm):
     """Редактор одного сопоставления полей для уже выбранного источника 1С."""
 
     sample_requested = Signal()
+    accepted = Signal()
+    rejected = Signal()
 
     def __init__(
         self,
@@ -117,7 +119,6 @@ class MappingEditorDialog(MappingEditorForm):
         self._sample_stale = False
         self._accepted_mapping: dict[str, object] | None = None
         self.setWindowTitle(TITLE)
-        self.setMinimumSize(460, 320)
         self.resize(600, 680)
         self._build()
         self._load()
@@ -790,8 +791,8 @@ class MappingEditorDialog(MappingEditorForm):
         self._set_validation_error("")
         self._finish_sample()
         self._accepted_mapping = mapping
-        super().accept()
+        self.accepted.emit()
 
     def reject(self) -> None:
         self._finish_sample()
-        super().reject()
+        self.rejected.emit()

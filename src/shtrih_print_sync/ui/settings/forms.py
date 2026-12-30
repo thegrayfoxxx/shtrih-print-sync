@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QListWidget,
     QSizePolicy,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -43,7 +44,7 @@ class PanelContext:
     profile_title: Callable[[str], str]
     edited_forms: set[str]
     status: QLabel
-    dialog_parent: QWidget
+    dialog_parent: QStackedWidget
 
 
 class SettingsActions(ActionRow):

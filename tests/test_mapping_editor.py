@@ -5,7 +5,7 @@ from typing import Any, cast
 
 import pytest
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication, QDialog
+from PySide6.QtWidgets import QApplication
 from python_1c_odata import Infobase
 
 from shtrih_print_sync.application.mapping import validate_mapping
@@ -562,14 +562,12 @@ def test_missing_existing_field_is_explained_and_can_be_reselected(
         with pytest.raises(ValueError, match="отсутствует"):
             dialog.proposal()
         dialog.accept()
-        assert dialog.result() != QDialog.DialogCode.Accepted
         assert dialog.accepted_mapping is None
 
         dialog.plu.setCurrentIndex(dialog.plu.findData("PLU"))
         assert dialog.error.isHidden()
         assert dialog.proposal()["plu"] == "PLU"
         dialog.accept()
-        assert dialog.result() == QDialog.DialogCode.Accepted
         assert dialog.accepted_mapping is not None
         assert dialog.accepted_mapping["plu"] == "PLU"
     finally:
@@ -1132,7 +1130,7 @@ def test_optional_missing_custom_field_is_explained_and_can_be_reselected(
         with pytest.raises(ValueError, match="отсутствует"):
             dialog.proposal()
         dialog.accept()
-        assert dialog.result() != QDialog.DialogCode.Accepted
+        assert dialog.accepted_mapping is None
         assert dialog.accepted_mapping is None
 
         dialog.description_field.setCurrentIndex(
