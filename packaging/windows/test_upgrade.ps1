@@ -33,9 +33,9 @@ $settingsHash = (Get-FileHash -LiteralPath $settings).Hash
 
 # Synthetic local settings: no real credentials or secrets are written to disk.
 $fixtureSettings = Join-Path $data 'settings.json'
-# Patch releases keep the 0.11.0 settings and journal formats. Still install
+# These releases keep the 0.11.0 settings and journal formats. Still install
 # and verify the exact baseline executable for each upgrade and rollback.
-$fixtureVersion = if ($BaselineVersion -like '0.11.*') { '0.11.0' } else { $BaselineVersion }
+$fixtureVersion = if ($BaselineVersion -in '0.11.1', '0.11.2', '0.12.0') { '0.11.0' } else { $BaselineVersion }
 $fixtureShape = if ($fixtureVersion -in '0.6.0', '0.7.0', '0.8.0', '0.9.0', '0.10.0', '0.11.0') { '0.5.0' } else { $fixtureVersion }
 switch ($fixtureShape) {
     '0.4.1' {
