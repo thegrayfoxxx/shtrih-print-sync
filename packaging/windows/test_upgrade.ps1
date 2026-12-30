@@ -33,7 +33,10 @@ $settingsHash = (Get-FileHash -LiteralPath $settings).Hash
 
 # Synthetic local settings: no real credentials or secrets are written to disk.
 $fixtureSettings = Join-Path $data 'settings.json'
-$fixtureShape = if ($BaselineVersion -in '0.6.0', '0.7.0', '0.8.0', '0.9.0', '0.10.0', '0.11.0') { '0.5.0' } else { $BaselineVersion }
+# Patch releases keep the 0.11.0 settings and journal formats. Still install
+# and verify the exact baseline executable for each upgrade and rollback.
+$fixtureVersion = if ($BaselineVersion -like '0.11.*') { '0.11.0' } else { $BaselineVersion }
+$fixtureShape = if ($fixtureVersion -in '0.6.0', '0.7.0', '0.8.0', '0.9.0', '0.10.0', '0.11.0') { '0.5.0' } else { $fixtureVersion }
 switch ($fixtureShape) {
     '0.4.1' {
         # 0.4.1-era local settings: one legacy source, no credentials in the file.
@@ -193,18 +196,18 @@ switch ($fixtureShape) {
         throw "No synthetic settings fixture is defined for baseline version '$BaselineVersion'."
     }
 }
-if ($BaselineVersion -in '0.6.0', '0.7.0', '0.8.0', '0.9.0', '0.10.0', '0.11.0') {
+if ($fixtureVersion -in '0.6.0', '0.7.0', '0.8.0', '0.9.0', '0.10.0', '0.11.0') {
     $fixture = $fixtureSettingsJson | ConvertFrom-Json -AsHashtable
     $fixture.mappings.north_catalog.entity = 'Catalog_Номенклатура'
     $fixture.profiles.north_shop.excluded_products = @('00000000-0000-0000-0000-000000000001')
     $fixture.profiles.south_shop.allow_zero_price = $true
-    if ($BaselineVersion -in '0.7.0', '0.8.0', '0.9.0', '0.10.0', '0.11.0') {
+    if ($fixtureVersion -in '0.7.0', '0.8.0', '0.9.0', '0.10.0', '0.11.0') {
         $fixture.mappings.north_catalog.description_field = 'LabelText'
         $fixture.mappings.north_catalog.shelf_life_field = 'ShelfDays'
         $fixture.mappings.north_catalog.shelf_life_unit = 'days'
         $fixture.scales.north_scale.upload_shelf_life = $false
     }
-        if ($BaselineVersion -in '0.8.0', '0.9.0', '0.10.0', '0.11.0') {
+        if ($fixtureVersion -in '0.8.0', '0.9.0', '0.10.0', '0.11.0') {
         $fixture.sources.north.Remove('timezone')
     }
     $fixtureSettingsJson = $fixture | ConvertTo-Json -Depth 10
@@ -216,7 +219,7 @@ if ($BaselineVersion -in '0.6.0', '0.7.0', '0.8.0', '0.9.0', '0.10.0', '0.11.0')
 )
 $fixtureSettingsHash = (Get-FileHash -LiteralPath $fixtureSettings).Hash
 $env:SHTRIH_TEST_DATA = $data
-$env:SHTRIH_TEST_FIXTURE = $BaselineVersion
+$env:SHTRIH_TEST_FIXTURE = $fixtureVersion
 $env:SHTRIH_TEST_SECRETS = $fixtureSecrets | ConvertTo-Json -Compress
 $env:SHTRIH_TEST_JOURNAL = Join-Path $data 'history.sqlite3'
 $exe = Join-Path $install 'ShtrihPrintSync.exe'
@@ -331,7 +334,7 @@ if os.environ["SHTRIH_TEST_FIXTURE"] == "0.11.0":
         throw 'Launching the baseline modified the settings fixture.'
     }
 
-    if ($BaselineVersion -in '0.8.0', '0.9.0', '0.10.0', '0.11.0') {
+    if ($fixtureVersion -in '0.8.0', '0.9.0', '0.10.0', '0.11.0') {
         # Interrupt only this test's installer, while it waits for the old app.
         $interrupted = Start-Setup $Candidate (
             $handoffArgs + "/UPDATEPID=$($child.ProcessId)" + "/UPDATEPARENTPID=$($app.Id)"
@@ -565,7 +568,7 @@ if os.environ["SHTRIH_TEST_FIXTURE"] == "0.11.0":
         throw 'The restarted candidate application exited during the settings checks.'
     }
     Write-Host "Installed upgrade $BaselineVersion -> $ExpectedVersion passed."
-    if ($BaselineVersion -in '0.8.0', '0.9.0', '0.10.0', '0.11.0') {
+    if ($fixtureVersion -in '0.8.0', '0.9.0', '0.10.0', '0.11.0') {
         $parent = Get-TestAppProcess | Where-Object { $_.ProcessId -eq $restarted.ParentProcessId }
         if (!$parent) { throw 'Missing test candidate parent.' }
         taskkill.exe /PID $parent.ProcessId /T /F | Out-Null
