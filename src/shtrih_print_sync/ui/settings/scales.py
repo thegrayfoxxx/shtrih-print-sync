@@ -88,6 +88,10 @@ class Scales(FormTools):
         self._scale_hint.setWordWrap(True)
         self._scale_hint.setObjectName("subtitle")
         layout.addWidget(self._scale_hint)
+        self._setup_profiles = icon_button(
+            "Перейти к ассортименту", "catalog", "primaryButton"
+        )
+        layout.addWidget(self._setup_profiles)
         actions = QVBoxLayout()
         actions.setContentsMargins(0, 0, 0, 0)
         actions.setSpacing(6)

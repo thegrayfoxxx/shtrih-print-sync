@@ -336,6 +336,9 @@ class SettingsPage(QWidget, FormTools):
             self.scales.with_plan(self._scales_scroll), glyph_icon("scale"), "Весы"
         )
         self._groups_scroll = self._scrollable_tab(self.scale_groups.build_panel())
+        self.scales._setup_profiles.clicked.connect(
+            lambda: self.open_section("profiles")
+        )
         self.scales.reports.returned.connect(self._return_from_plan)
         self._map_origin = self._source_tab
         self.scales.reports.addWidget(self._groups_scroll)
@@ -577,7 +580,12 @@ class SettingsPage(QWidget, FormTools):
         self._update_setup_route()
 
     def _update_scale_actions(self, enabled: bool, has_source: bool) -> None:
-        self.scales._scale_add.setVisible(self.scales._scale_form.isHidden())
+        needs_profiles = not self.service.profiles and not self.service.scales
+        self.scales._setup_profiles.setVisible(needs_profiles)
+        self.scales._setup_profiles.setEnabled(enabled)
+        self.scales._scale_add.setVisible(
+            self.scales._scale_form.isHidden() and not needs_profiles
+        )
         self.scales._scale_add.setEnabled(enabled and bool(self.service.profiles))
         self.scales._scale_groups_button.setEnabled(enabled)
         scale_key = self._selected_key(self.scales._scale_list)
@@ -992,6 +1000,19 @@ class SettingsPage(QWidget, FormTools):
         self._heading.setText("Карта выгрузки")
         self._map_button.hide()
         self._map_area.show()
+        if not entries:
+            if not self.service.sources:
+                section, caption = "source", "Перейти к подключению 1С"
+            elif not self.service.profiles:
+                section, caption = "profiles", "Перейти к ассортименту"
+            else:
+                section, caption = "scales", "Перейти к весам"
+            page.empty.setText("Сохранённых весов пока нет.")
+            page.setup.setText(caption)
+            page.setup.clicked.connect(lambda: self.open_section(section))
+            page.setup.show()
+            page.setup.setFocus()
+            return
         for row, entry in enumerate(entries):
             if entry.id == self._map_id:
                 page.table.selectRow(row)
@@ -1018,6 +1039,8 @@ class SettingsPage(QWidget, FormTools):
             self._open_map()
 
     def _route_map(self, choice: ScaleMapChoice) -> None:
+        if self._map_page is None or self._map_page.selected_entry != choice.entry:
+            return
         self._close_map()
         if not self.auth._unlocked or self._running or self.dirty:
             return
@@ -1065,4 +1088,12 @@ class SettingsPage(QWidget, FormTools):
         if isinstance(source_id, str) and source_id in self.service.sources:
             self._tabs.setCurrentIndex(self._source_tab)
             self._select_key(self.sources._source_list, source_id)
+            if isinstance(mapping_id, str):
+                self._select_key(self.sources._mapping_list, mapping_id)
             self._update_actions_enabled()
+        else:
+            self.open_section("profiles")
+            self._select_key(self.profiles._profile_list, str(profile_id))
+            self._status.setText(
+                "Источник 1С не найден. Проверьте привязку ассортимента."
+            )

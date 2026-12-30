@@ -176,11 +176,22 @@ class Sources(FormTools):
         ):
             field.textChanged.connect(self._source_edited)
         form.addRow("Название источника", self._source_title_edit)
-        form.addRow("Идентификатор источника", self._source_id_view)
         form.addRow("HTTPS-адрес публикации 1С", self._source_url)
         form.addRow("Логин (пусто — оставить прежний)", self._source_user)
         form.addRow("Пароль (пусто — оставить прежний)", self._source_password)
         form.addRow("Часовой пояс 1С", self._source_timezone)
+        zone_hint = QLabel(self._source_timezone.toolTip())
+        zone_hint.setObjectName("subtitle")
+        zone_hint.setWordWrap(True)
+        form.addRow(zone_hint)
+        self._show_identifier = icon_button("Дополнительно", "settings")
+        self._show_identifier.setCheckable(True)
+        form.addRow(self._show_identifier)
+        form.addRow("Идентификатор источника", self._source_id_view)
+        form.setRowVisible(self._source_id_view, False)
+        self._show_identifier.toggled.connect(
+            lambda visible: form.setRowVisible(self._source_id_view, visible)
+        )
         form.addRow(
             self._form_buttons(
                 "Сохранить подключение", self._save_source, self._cancel_source
@@ -837,6 +848,7 @@ class Sources(FormTools):
         self._source_id_view.setText(
             target if target is not None else "Будет назначен автоматически"
         )
+        self._show_identifier.setChecked(False)
         self._source_form_checked = False
         self.context.edited_forms.discard("source")
         self.context.set_error(self._source_error, "")
@@ -1027,7 +1039,11 @@ class Sources(FormTools):
             )
         self.context.edited_forms.discard("source")
         self.context.set_error(self._source_error, "")
-        self.context.saved("Подключение сохранено.")
+        self.context.saved(
+            "Подключение сохранено. Настройте сопоставление полей."
+            if not self._mapping_ids_for_source(key)
+            else "Подключение сохранено. Проверьте сопоставление полей."
+        )
         self._select_key(self._source_list, key)
         self._source_selected()
 

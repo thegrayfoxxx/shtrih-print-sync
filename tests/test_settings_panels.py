@@ -4,7 +4,13 @@ import pytest
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QAccessible
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QComboBox, QScrollArea
+from PySide6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QLineEdit,
+    QPushButton,
+    QScrollArea,
+)
 
 from shtrih_print_sync.domain.settings import Scale, Settings
 from shtrih_print_sync.infrastructure.storage.automation import Device
@@ -29,6 +35,52 @@ def page(tmp_path):
     page.close()
     page.deleteLater()
     app.processEvents()
+
+
+def test_empty_setup_routes_and_map_escape(page):
+    page.open_section("scales")
+    page.scales._setup_profiles.click()
+    assert page.profiles._connect_source.isVisible()
+    assert not page.profiles._profile_list.isVisible()
+    page._map_button.click()
+    assert page._map_page.setup.isVisible()
+    QTest.keyClick(page._map_page.setup, Qt.Key.Key_Escape)
+    assert page._map_page is None and page.profiles._connect_source.isVisible()
+    page._map_button.click()
+    page._map_page.setup.click()
+    assert page.sources._source_button.isVisible() and page._map_page is None
+    assert page._job is None and not page.dirty
+
+
+@pytest.mark.parametrize("confirm", [False, True])
+def test_import_requires_final_review(page, confirm):
+    applied = []
+    seen = []
+
+    def exercise():
+        step = page.steps.currentWidget()
+        try:
+            edit = step.findChild(QLineEdit)
+            edit.setText("test")
+            buttons = {b.text(): b for b in step.findChildren(QPushButton)}
+            buttons["Проверить замену"].click()
+            seen.append((edit.isVisible(), bool(applied)))
+            buttons["Назад"].click()
+            seen.append((edit.isVisible(), bool(applied)))
+            buttons["Проверить замену"].click()
+            if confirm:
+                buttons["Заменить настройки"].click()
+        finally:
+            if not applied:
+                QTest.keyClick(step, Qt.Key.Key_Escape)
+
+    QTimer.singleShot(0, exercise)
+    accepted = page._secret_dialog(
+        "Импорт", "Проверка", [("Пароль", True)], "Заменить настройки", applied.append
+    )
+    assert seen == [(False, False), (True, False)]
+    assert accepted == confirm
+    assert applied == ([["test"]] if confirm else [])
 
 
 def test_escape_keeps_draft_and_lock_clears_credentials(page):

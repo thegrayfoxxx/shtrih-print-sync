@@ -1,8 +1,6 @@
 """Карта выгрузки: только просмотр сохранённых весов и их привязок.
 
-Компонент не читает настройки, 1С и весы и ничего не записывает. Администратор
-передаёт готовый снимок строк, а после закрытия окна сам открывает выбранный
-раздел существующими маршрутами.
+Компонент получает готовый снимок строк. Переходы выполняет страница настроек.
 """
 
 import re
@@ -13,6 +11,7 @@ from enum import StrEnum
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
+    QBoxLayout,
     QGridLayout,
     QHBoxLayout,
     QHeaderView,
@@ -354,12 +353,17 @@ class ScaleMapPage(QWidget):
         header.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
         self.table.setColumnWidth(3, 156)
         self.table.itemSelectionChanged.connect(self._selection_changed)
-        layout.addWidget(self.table, 1)
+        self.overview = QBoxLayout(QBoxLayout.Direction.TopToBottom)
+        layout.addLayout(self.overview, 1)
+        self.overview.addWidget(self.table, 1)
 
         self.details = label(NO_SELECTION_TEXT, "detail")
         self.details.setAccessibleName("Привязка выбранных весов")
         self._allow_narrow_wrap(self.details)
-        layout.addWidget(self.details)
+        self.overview.addWidget(self.details)
+        self.setup = icon_button("Продолжить настройку", "settings", "primaryButton")
+        self.setup.hide()
+        layout.addWidget(self.setup)
 
         routes = QGridLayout()
         routes.setSpacing(6)
@@ -401,6 +405,17 @@ class ScaleMapPage(QWidget):
         actions.addWidget(self.close_button)
         layout.addLayout(actions)
 
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        wide = self.width() >= 820
+        self.overview.setDirection(
+            QBoxLayout.Direction.LeftToRight
+            if wide
+            else QBoxLayout.Direction.TopToBottom
+        )
+        self.overview.setStretch(1, 1 if wide else 0)
+        self.overview.setStretch(0, 2 if wide else 1)
+
     @staticmethod
     def _allow_narrow_wrap(widget: QWidget) -> None:
         policy = widget.sizePolicy()
@@ -439,6 +454,13 @@ class ScaleMapPage(QWidget):
             self.empty.show()
             self.table.hide()
             self.details.hide()
+            for button in (
+                self.open_source_button,
+                self.open_assortment_button,
+                self.open_scale_button,
+                self.plan_button,
+            ):
+                button.hide()
         self._selection_changed()
 
     def _selection_changed(self) -> None:
